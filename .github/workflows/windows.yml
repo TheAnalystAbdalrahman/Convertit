@@ -1,0 +1,91 @@
+name: Windows build
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-build-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_INCREMENTAL: 0
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: short
+  NPM_CONFIG_AUDIT: false
+  NPM_CONFIG_FUND: false
+  NPM_CONFIG_UPDATE_NOTIFIER: false
+
+jobs:
+  build:
+    name: Build (windows-2025)
+    runs-on: windows-2025
+    timeout-minutes: 45
+    defaults:
+      run:
+        # Git Bash passes `--` separators through to npm and the Tauri CLI unchanged
+        # and runs each step with `set -eo pipefail`.
+        shell: bash
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
+      - name: Set up Node.js from .node-version
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version-file: .node-version
+          package-manager-cache: false
+
+      - name: Install pinned Rust toolchain
+        # rust-toolchain.toml selects the channel, profile and components (clippy, rustfmt).
+        run: |
+          rustup toolchain install --no-self-update
+          rustc --version --verbose
+          cargo --version
+          node --version
+          npm --version
+          if ! rustc --version --verbose | grep -qx 'host: x86_64-pc-windows-msvc'; then
+            echo '::error::Expected the x86_64-pc-windows-msvc Rust host. Tauri on Windows requires the MSVC toolchain.'
+            exit 1
+          fi
+
+      - name: Check Rust formatting
+        run: |
+          if ! cargo fmt --manifest-path src-tauri/Cargo.toml --all --check; then
+            echo '::error::Rust sources are not formatted. Run `cargo fmt --manifest-path src-tauri/Cargo.toml --all` and commit the result.'
+            exit 1
+          fi
+
+      - name: Verify Cargo.lock is up to date
+        run: |
+          if ! cargo fetch --manifest-path src-tauri/Cargo.toml --locked --target x86_64-pc-windows-msvc; then
+            echo '::error::src-tauri/Cargo.lock does not match src-tauri/Cargo.toml, or a locked dependency could not be fetched. Update the lockfile locally and commit it.'
+            exit 1
+          fi
+
+      - name: Install npm dependencies
+        run: npm ci
+
+      - name: Build desktop executable (release, no bundle)
+        # beforeBuildCommand runs `npm run build` (tsc && vite build), so the frontend
+        # is type-checked and bundled exactly once, here.
+        run: npm run tauri -- build --no-bundle -- --locked
+
+      - name: Confirm executable was produced
+        run: |
+          if ! test -f src-tauri/target/release/convertit.exe; then
+            echo '::error::The release build finished but src-tauri/target/release/convertit.exe was not found.'
+            exit 1
+          fi
+          ls -l src-tauri/target/release/convertit.exe
+
+      - name: Lint Rust with Clippy
+        # Runs after the release build so ../dist exists for tauri::generate_context!.
+        run: cargo clippy --manifest-path src-tauri/Cargo.toml --locked --all-targets -- -D warnings
