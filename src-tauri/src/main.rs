@@ -6,6 +6,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use tauri_plugin_dialog::DialogExt;
 
+// Conversion jobs start using the planner when output reservation lands (#8, #15).
+#[cfg_attr(not(test), allow(dead_code))]
+mod output_path;
+
 #[derive(serde::Serialize)]
 struct AppInfo {
     name: String,
