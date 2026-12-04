@@ -18,6 +18,67 @@ const TOOLS = [
 
 type Tool = (typeof TOOLS)[number];
 
+function countLabel(count: number) {
+  return `${count} file${count === 1 ? '' : 's'}`;
+}
+
+function InputPicker({ desktop }: { desktop: boolean }) {
+  const [names, setNames] = useState<string[]>([]);
+  const [picking, setPicking] = useState(false);
+  const [status, setStatus] = useState(
+    desktop ? 'No files chosen.' : 'Open the desktop app to choose files.',
+  );
+
+  async function chooseFiles() {
+    if (picking) return;
+    setPicking(true);
+    setStatus('Waiting for the file dialog…');
+    try {
+      const chosen = await invoke<string[] | null>('choose_input_files');
+      if (chosen === null) {
+        setStatus(
+          names.length
+            ? `Dialog cancelled. Still ${countLabel(names.length)} chosen.`
+            : 'Dialog cancelled. No files chosen.',
+        );
+      } else {
+        setNames(chosen);
+        setStatus(`${countLabel(chosen.length)} chosen.`);
+      }
+    } catch (error) {
+      setStatus(
+        `${typeof error === 'string' ? error : 'Could not choose files.'} Previous selection kept.`,
+      );
+    } finally {
+      setPicking(false);
+    }
+  }
+
+  return (
+    <section className="picker" aria-labelledby="picker-title" aria-busy={picking}>
+      <div className="picker-head">
+        <h3 id="picker-title">Input files</h3>
+        <button
+          type="button"
+          className="btn"
+          disabled={!desktop || picking}
+          onClick={chooseFiles}
+        >
+          {picking ? 'Choosing…' : 'Choose files'}
+        </button>
+      </div>
+      <p role="status">{status}</p>
+      {names.length > 0 && (
+        <ol className="files" tabIndex={0} aria-label={`Chosen files, ${countLabel(names.length)}`}>
+          {names.map((name, index) => (
+            <li key={index}>{name}</li>
+          ))}
+        </ol>
+      )}
+    </section>
+  );
+}
+
 function App() {
   const desktop = isTauri();
   const [checking, setChecking] = useState(false);
@@ -38,6 +99,8 @@ function App() {
       setChecking(false);
     }
   }
+
+  const isConvert = active.name === 'Convert';
 
   return (
     <div className="app">
@@ -80,8 +143,13 @@ function App() {
       <main className="workspace" data-tool={active.name.toLowerCase()}>
         <h2>{active.name}</h2>
         <p className="plan">Planned: {active.plan}</p>
+        <div hidden={!isConvert}>
+          <InputPicker desktop={desktop} />
+        </div>
         <p className="note">
-          Not available in this build. Convertit does not open, change or save any files yet.
+          {isConvert
+            ? 'Conversion is not available yet.'
+            : 'Not available in this build. Convertit does not open, change or save any files yet.'}
         </p>
       </main>
     </div>
