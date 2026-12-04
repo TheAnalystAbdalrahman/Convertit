@@ -22,3 +22,19 @@ npm run tauri -- dev
 Select **Check connection** in the desktop window. The status should report the app name and version returned by Rust.
 
 To type-check and bundle the frontend, run `npm run build`. To compile the desktop executable with embedded frontend assets, run `npm run tauri -- build --no-bundle`. The executable is `src-tauri/target/release/convertit.exe`.
+
+## Continuous integration
+
+`.github/workflows/windows.yml` runs on pull requests targeting `main` and on pushes to `main`. It uses a `windows-2025` runner, Node.js from `.node-version`, and the Rust toolchain pinned in `rust-toolchain.toml`. It checks formatting and the Cargo lockfile, compiles the release executable without bundling, and runs Clippy. It does not produce installers or upload artifacts.
+
+To reproduce the checks locally, run these from the repository root in the same order:
+
+```powershell
+cargo fmt --manifest-path src-tauri/Cargo.toml --all --check
+cargo fetch --manifest-path src-tauri/Cargo.toml --locked --target x86_64-pc-windows-msvc
+npm ci
+npm run tauri -- build --no-bundle -- --locked
+cargo clippy --manifest-path src-tauri/Cargo.toml --locked --all-targets -- -D warnings
+```
+
+The release build runs `npm run build` itself, so you don't need a separate frontend build. If the formatting check fails, run `cargo fmt --manifest-path src-tauri/Cargo.toml --all` and commit the result.
