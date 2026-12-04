@@ -1,6 +1,71 @@
+<div align="center">
+
 # Convertit
 
-Convertit is an offline desktop file toolkit under development. This scaffold opens a single desktop window and lets you verify the connection between React and Rust.
+**Your everyday file toolkit. Entirely on your computer.**
+
+Convert · Compress · Merge · Split · Rename
+
+[![Windows build](https://github.com/TheAnalystAbdalrahman/Convertit/actions/workflows/windows.yml/badge.svg?branch=main)](https://github.com/TheAnalystAbdalrahman/Convertit/actions/workflows/windows.yml)
+![Version](https://img.shields.io/badge/version-0.1.0-blue)
+![Status](https://img.shields.io/badge/status-in%20development-orange)
+![Platform](https://img.shields.io/badge/platform-Windows%20x64-0078D6)
+
+</div>
+
+## Why
+
+Converting, shrinking and renaming files shouldn't need a subscription, an account or an upload to someone else's server. Convertit is a free desktop app that does this everyday file work on your own computer. It is the first in a series of free, open-source apps built to replace software people are used to paying for every month.
+
+## Principles
+
+- **Offline.** No account, no upload, no telemetry. Your files never leave your computer.
+- **Safe.** Originals are never overwritten. New files get new names.
+- **One workflow.** Five tools that share the same steps: choose files, preview, run, check the result.
+- **Free and open.** No price and no subscription. The source is public on GitHub.
+
+## Status
+
+**Version 0.1.0 · in development.** The desktop app opens and you can choose files, but it does not change or save any files yet.
+
+| Feature | Status |
+|---|---|
+| Desktop app with Convert, Compress, Merge, Split and Rename tools | ✅ Available |
+| Choose MP4, M4A and WAV files in Convert (up to 1,000 at once) | ✅ Available |
+| Drag and drop files into Convert | 🚧 In progress |
+| See details of each media file (length, audio and video tracks) | 🚧 In progress |
+| Turn the audio in an MP4 into MP3 or M4A | 🚧 In progress |
+| New files never replace existing ones | 🚧 In progress |
+| Preview a bulk rename and spot name clashes before anything changes | 🚧 In progress |
+| Apply and undo bulk renames | 📋 Planned |
+| Progress and cancel for running jobs | 📋 Planned |
+| Large batches with per-file results, resumed after a crash | 📋 Planned |
+| Convert and compress JPEG, PNG and WebP images | 📋 Planned |
+| Merge, split and slim down PDFs | 📋 Planned |
+| Compress audio with simple quality presets | 📋 Planned |
+| Convert and compress common video formats | 📋 Planned |
+| Merge and split audio and video | 📋 Planned |
+| Saved presets and watched folders | 📋 Planned |
+| Windows installer | 📋 Planned |
+| macOS and Linux | 📋 Planned |
+
+## What's next
+
+1. **Drop files in and see what they are.** Drag media into Convert and see each file's length and tracks.
+2. **Your first real conversion.** Turn the audio in an MP4 into an MP3 or M4A, with your original left untouched and no existing file replaced.
+3. **Rename with a preview.** Set up a bulk rename and see every new name, and any clash, before a single file changes.
+
+## Changelog
+
+### 0.1.0 (in development, not released)
+
+- The desktop app opens with five tools: Convert, Compress, Merge, Split and Rename.
+- Convert lets you choose MP4, M4A and WAV files with the Windows file dialog.
+- Every change to `main` is built and checked on Windows automatically.
+
+## Download
+
+There is no installer yet. To try the current build, follow [Windows development](#windows-development) below.
 
 ## Windows development
 
@@ -19,7 +84,7 @@ npm ci
 npm run tauri -- dev
 ```
 
-Select **Check connection** in the desktop window. The status should report the app name and version returned by Rust.
+Select **Check connection** in the desktop window. The status should report the app name and version returned by Rust. In **Convert**, select **Choose files** to pick MP4, M4A or WAV files; their names are listed, and nothing is changed.
 
 To type-check and bundle the frontend, run `npm run build`. To compile the desktop executable with embedded frontend assets, run `npm run tauri -- build --no-bundle`. The executable is `src-tauri/target/release/convertit.exe`.
 
