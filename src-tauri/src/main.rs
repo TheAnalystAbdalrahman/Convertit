@@ -6,6 +6,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use tauri_plugin_dialog::DialogExt;
 
+// Probing (#14) and conversion jobs (#15, #16) run their engine through this module.
+#[cfg_attr(not(test), allow(dead_code))]
+mod engine_process;
+
 #[derive(serde::Serialize)]
 struct AppInfo {
     name: String,
