@@ -17,6 +17,7 @@
 body,
 h1,
 h2,
+h3,
 p {
   margin: 0;
 }
@@ -204,6 +205,41 @@ button {
 .plan {
   max-width: 46ch;
   margin-top: 0.5rem;
+}
+
+.picker {
+  display: grid;
+  gap: 0.5rem;
+  margin-top: 1.25rem;
+  padding: 1rem;
+  border: 1px solid var(--ink);
+  border-radius: 1rem;
+}
+
+.picker-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem 1rem;
+}
+
+.picker h3 {
+  font-size: 1.125rem;
+}
+
+.files {
+  max-height: 12rem;
+  margin: 0;
+  padding: 0.5rem 0.75rem 0.5rem 2.25rem;
+  overflow-y: auto;
+  border: 1px solid var(--ink);
+  border-radius: 0.75rem;
+  background: var(--sky);
+}
+
+.files li {
+  padding: 0.125rem 0;
 }
 
 .note {
