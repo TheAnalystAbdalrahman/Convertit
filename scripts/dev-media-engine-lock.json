@@ -1,0 +1,25 @@
+{
+  "purpose": "Development-only FFmpeg/FFprobe engine; distribution and notices are tracked in issue #10",
+  "source": {
+    "release": "https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/tag/autobuild-2026-12-04-12-45",
+    "tag": "autobuild-2026-12-04-12-45",
+    "asset": "ffmpeg-n9.1-10-g918444b930-win64-lgpl-shared-9.1.zip"
+  },
+  "archive": {
+    "bytes": 82802849,
+    "sha256": "a10520afb9358a049ced472f598f4bbefbdf57ae38e0c49e6474518375e264cd"
+  },
+  "version": "n9.1-10-g918444b930-20261204",
+  "total_file_bytes": 162174976,
+  "files": [
+    {"name": "avcodec-63.dll", "bytes": 94887424, "sha256": "f1e708279e1dbd7c02f71a4d20960f2b81d060c726c711b556d267ff21f30de3"},
+    {"name": "avdevice-63.dll", "bytes": 4950528, "sha256": "2bf0b8878e2962074a6145b36fc61e2d43211fd3e3ba0dfb05e9f5cfbaff97f8"},
+    {"name": "avfilter-12.dll", "bytes": 32261120, "sha256": "29af8c7fd2b04c5cb11b31154be523af6da24fda724e6d236ebc012582081bbb"},
+    {"name": "avformat-63.dll", "bytes": 22988288, "sha256": "1a48b9b2591111be7f5ff3ba3426167a05df52d2d65513dec3f9ba75be4690fb"},
+    {"name": "avutil-61.dll", "bytes": 3055616, "sha256": "740587e15084d9f99644ca8823881a1a8e0646fb7e8de0940017e60b4a984df6"},
+    {"name": "ffmpeg.exe", "bytes": 575488, "sha256": "e146c699a705bf923b1a3e6c9ce2b79695211dacddde0e29125d04ae32bf8162"},
+    {"name": "ffprobe.exe", "bytes": 279040, "sha256": "e90261208a250fc9e8141f52576300c915d760f05648d24def095ba9f1824ecf"},
+    {"name": "swresample-7.dll", "bytes": 754688, "sha256": "1d3a1185503f540ae9eea6d23b21c86892013c9b01e36e980795b1acff76849d"},
+    {"name": "swscale-10.dll", "bytes": 2422784, "sha256": "b08ac06e5c70f4e253cfd18f874ee9298da2297d8a99df0625bc459e7a784eb3"}
+  ]
+}
