@@ -1,5 +1,5 @@
-import { invoke, isTauri } from '@tauri-apps/api/core';
-import { StrictMode, useState } from 'react';
+import { Channel, invoke, isTauri } from '@tauri-apps/api/core';
+import { StrictMode, useEffect, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import './styles.css';
 
@@ -18,6 +18,12 @@ const TOOLS = [
 
 type Tool = (typeof TOOLS)[number];
 
+/** Sent by Rust for native drops. Paths never leave Rust; only names and a skip summary. */
+type DropUpdate =
+  | { kind: 'enter' | 'leave' }
+  | { kind: 'accepted'; names: string[]; skipped: string | null }
+  | { kind: 'rejected'; message: string };
+
 function countLabel(count: number) {
   return `${count} file${count === 1 ? '' : 's'}`;
 }
@@ -25,9 +31,29 @@ function countLabel(count: number) {
 function InputPicker({ desktop }: { desktop: boolean }) {
   const [names, setNames] = useState<string[]>([]);
   const [picking, setPicking] = useState(false);
+  const [dragging, setDragging] = useState(false);
   const [status, setStatus] = useState(
     desktop ? 'No files chosen.' : 'Open the desktop app to choose files.',
   );
+
+  useEffect(() => {
+    if (!desktop) return;
+    // Rust keeps only the latest channel, so a StrictMode re-run simply replaces it.
+    const channel = new Channel<DropUpdate>((update) => {
+      setDragging(update.kind === 'enter');
+      if (update.kind === 'accepted') {
+        setNames(update.names);
+        setStatus(
+          `${countLabel(update.names.length)} chosen from the drop.${update.skipped ? ` ${update.skipped}.` : ''}`,
+        );
+      } else if (update.kind === 'rejected') {
+        setStatus(`${update.message} Previous selection kept.`);
+      }
+    });
+    invoke('watch_input_drops', { channel }).catch(() =>
+      setStatus('Dropping files is unavailable. Use Choose files instead.'),
+    );
+  }, [desktop]);
 
   async function chooseFiles() {
     if (picking) return;
@@ -56,8 +82,9 @@ function InputPicker({ desktop }: { desktop: boolean }) {
 
   return (
     <section className="picker" aria-labelledby="picker-title" aria-busy={picking}>
-      <div className="picker-head">
-        <h3 id="picker-title">Input files</h3>
+      <h3 id="picker-title">Input files</h3>
+      <div className="dropzone" data-dragging={dragging || undefined}>
+        <p>{dragging ? 'Release to add the dropped files.' : 'Drop MP4, M4A or WAV files here, or'}</p>
         <button
           type="button"
           className="btn"
@@ -154,6 +181,11 @@ function App() {
       </main>
     </div>
   );
+}
+
+// Rust receives dropped files natively; never let the webview open a dropped file.
+for (const type of ['dragover', 'drop'] as const) {
+  window.addEventListener(type, (event) => event.preventDefault());
 }
 
 const root = document.getElementById('root');
