@@ -1,0 +1,76 @@
+:root {
+  --canvas: #dceeff;
+  --surface: #fff;
+  --brand: #4da2ff;
+  --ink: #000;
+  --disabled: #e9e9e9;
+  font: 16px/1.5 system-ui, sans-serif;
+  color: var(--ink);
+  background: var(--canvas);
+}
+
+body {
+  margin: 0;
+}
+
+.app {
+  max-width: 36rem;
+  margin: clamp(1rem, 7vh, 4rem) auto;
+  padding-inline: 1rem;
+}
+
+.title,
+.connection {
+  padding: 1.5rem;
+  border: 1px solid var(--ink);
+  border-radius: 1.25rem;
+}
+
+.title {
+  background: var(--brand);
+}
+
+h1,
+h2 {
+  margin: 0;
+  line-height: 1.2;
+}
+
+h1 {
+  font-size: clamp(2rem, 6vw, 2.5rem);
+}
+
+h2 {
+  font-size: 1.25rem;
+}
+
+.connection {
+  margin-top: 0.75rem;
+  background: var(--surface);
+}
+
+p {
+  margin: 0.5rem 0 1rem;
+}
+
+button {
+  padding: 0.5rem 1rem;
+  border: 1px solid var(--ink);
+  border-radius: 999px;
+  color: var(--surface);
+  background: var(--ink);
+  font: inherit;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+button:focus-visible {
+  outline: 2px solid var(--ink);
+  outline-offset: 3px;
+}
+
+button:disabled {
+  cursor: default;
+  color: var(--ink);
+  background: var(--disabled);
+}
