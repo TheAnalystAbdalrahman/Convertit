@@ -6,6 +6,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use tauri_plugin_dialog::DialogExt;
 
+// Convert starts inspecting selected files once the probe runner lands (#14).
+#[cfg_attr(not(test), allow(dead_code))]
+mod media_probe;
 // Conversion jobs start using the planner when output reservation lands (#8, #15).
 #[cfg_attr(not(test), allow(dead_code))]
 mod output_path;
