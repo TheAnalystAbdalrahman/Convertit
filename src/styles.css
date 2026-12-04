@@ -216,12 +216,29 @@ button {
   border-radius: 1rem;
 }
 
-.picker-head {
+.dropzone {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  justify-content: space-between;
+  justify-content: center;
   gap: 0.5rem 1rem;
+  min-height: 6rem;
+  padding: 1rem;
+  border: 2px dashed var(--ink);
+  border-radius: 1rem;
+  background: var(--sky);
+  text-align: center;
+}
+
+.dropzone:has(:focus-visible) {
+  outline: 3px solid var(--blue);
+  outline-offset: 2px;
+}
+
+.dropzone[data-dragging] {
+  border-style: solid;
+  background: var(--blue);
+  font-weight: 700;
 }
 
 .picker h3 {
@@ -262,7 +279,8 @@ button {
 }
 
 @media (forced-colors: active) {
-  .tool[aria-pressed='true'] {
+  .tool[aria-pressed='true'],
+  .dropzone[data-dragging] {
     text-decoration: underline;
   }
 }
