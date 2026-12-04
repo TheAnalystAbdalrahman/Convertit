@@ -6,6 +6,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use tauri_plugin_dialog::DialogExt;
 
+// Conversion jobs (#15) reserve and publish their outputs through this module.
+#[cfg_attr(not(test), allow(dead_code))]
+mod output_file;
+
 #[derive(serde::Serialize)]
 struct AppInfo {
     name: String,
