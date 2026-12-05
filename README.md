@@ -15,22 +15,22 @@ Convert · Compress · Merge · Split · Rename
 
 ## Why
 
-Converting, shrinking and renaming files shouldn't need a subscription, an account or an upload to someone else's server. Convertit is a free desktop app that does this everyday file work on your own computer. It is the first in a series of free, open-source apps built to replace software people are used to paying for every month.
+Converting, shrinking and renaming files shouldn't need a subscription, an account or an upload to someone else's server. Convertit is a free desktop app being built to do this everyday file work on your own computer. Today it opens, lets you switch between its five sections and choose files; the file operations themselves are still being built. It is the first in a series of free, open-source apps built to replace software people are used to paying for every month.
 
 ## Principles
 
 - **Offline.** No account, no upload, no telemetry. Your files never leave your computer.
-- **Safe.** Originals are never overwritten. New files get new names.
-- **One workflow.** Five tools that share the same steps: choose files, preview, run, check the result.
+- **Safe.** Design goal: originals are never overwritten and new files get new names. This is not yet implemented, because the app does not write files yet.
+- **One workflow.** Five tools designed to share the same steps: choose files, preview, run, check the result.
 - **Free and open.** No price and no subscription. The source is public on GitHub.
 
 ## Status
 
-**Version 0.1.0 · in development.** The desktop app opens and you can choose files, but it does not change or save any files yet.
+**Version 0.1.0 · in development.** The desktop app opens, you can switch between its Convert, Compress, Merge, Split and Rename sections, and you can choose files in Convert. None of the sections performs its operation yet, and the app does not change or save any files.
 
 | Feature | Status |
 |---|---|
-| Desktop app with Convert, Compress, Merge, Split and Rename tools | ✅ Available |
+| Desktop app with navigation between Convert, Compress, Merge, Split and Rename sections | ✅ Available |
 | Choose MP4, M4A and WAV files in Convert (up to 1,000 at once) | ✅ Available |
 | Drag and drop files into Convert | 🚧 In progress |
 | See details of each media file (length, audio and video tracks) | 🚧 In progress |
@@ -59,7 +59,7 @@ Converting, shrinking and renaming files shouldn't need a subscription, an accou
 
 ### 0.1.0 (in development, not released)
 
-- The desktop app opens with five tools: Convert, Compress, Merge, Split and Rename.
+- The desktop app opens with navigation between five sections: Convert, Compress, Merge, Split and Rename. The sections do not perform their operations yet.
 - Convert lets you choose MP4, M4A and WAV files with the Windows file dialog.
 - Every change to `main` is built and checked on Windows automatically.
 
