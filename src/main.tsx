@@ -2,6 +2,7 @@ import { Channel, invoke, isTauri } from '@tauri-apps/api/core';
 import { StrictMode, useEffect, useRef, useState } from 'react';
 import { flushSync } from 'react-dom';
 import { createRoot } from 'react-dom/client';
+import { describe, type FileDetail, type InspectUpdate } from './convert/inspection';
 import { RenameWorkspace } from './rename/RenameWorkspace';
 import './styles.css';
 
@@ -73,6 +74,55 @@ function InputPicker({
   const [status, setStatus] = useState(
     desktop ? 'No files chosen.' : 'Open the desktop app to choose files.',
   );
+  const [details, setDetails] = useState<(FileDetail | undefined)[]>([]);
+  const [inspectStatus, setInspectStatus] = useState('');
+  const inspectRun = useRef(0);
+
+  /** Reads the newly chosen files with FFprobe. Updates from an older run are ignored. */
+  function inspect(count: number) {
+    const run = ++inspectRun.current;
+    setDetails([]);
+    setInspectStatus(`Reading ${countLabel(count)}…`);
+    let read = 0;
+    let failed = 0;
+    const channel = new Channel<InspectUpdate>((update) => {
+      if (run !== inspectRun.current) return;
+      switch (update.kind) {
+        case 'engineUnavailable':
+          setInspectStatus(`Files could not be read. ${update.message}`);
+          break;
+        case 'file': {
+          read += 1;
+          const detail: FileDetail = update.summary
+            ? { summary: update.summary }
+            : { error: update.error ?? 'This file could not be read.' };
+          if (!update.summary) failed += 1;
+          setDetails((previous) => {
+            const next = [...previous];
+            next[update.index] = detail;
+            return next;
+          });
+          setInspectStatus(`Read ${read} of ${countLabel(count)}…`);
+          break;
+        }
+        case 'done':
+          setInspectStatus(
+            failed
+              ? `Read ${countLabel(count)}. ${failed} could not be read; the others are ready.`
+              : `Read ${countLabel(count)}.`,
+          );
+          break;
+        case 'started':
+        case 'superseded':
+          break;
+      }
+    });
+    invoke('inspect_inputs', { channel }).catch((error) => {
+      if (run === inspectRun.current) {
+        setInspectStatus(typeof error === 'string' ? error : 'Files could not be read.');
+      }
+    });
+  }
 
   useEffect(() => {
     if (!desktop) return;
@@ -89,6 +139,7 @@ function InputPicker({
           break;
         case 'accepted':
           setNames(update.names);
+          inspect(update.names.length);
           setStatus(
             `${countLabel(update.names.length)} chosen from the drop.${skippedSuffix(update.skipped)}`,
           );
@@ -127,6 +178,7 @@ function InputPicker({
           break;
         case 'chosen':
           setNames(outcome.names);
+          inspect(outcome.names.length);
           setStatus(`${countLabel(outcome.names.length)} chosen.${skippedSuffix(outcome.skipped)}`);
           break;
       }
@@ -154,11 +206,22 @@ function InputPicker({
         </button>
       </div>
       <p role="status">{status}</p>
+      {names.length > 0 && <p role="status">{inspectStatus}</p>}
       {names.length > 0 && (
         <ol className="files" tabIndex={0} aria-label={`Chosen files, ${countLabel(names.length)}`}>
-          {names.map((name, index) => (
-            <li key={index}>{name}</li>
-          ))}
+          {names.map((name, index) => {
+            const detail = details[index];
+            return (
+              <li key={index}>
+                <span className="file-name">{name}</span>
+                {detail && (
+                  <span className="file-detail" data-error={'error' in detail || undefined}>
+                    {'error' in detail ? detail.error : describe(detail.summary)}
+                  </span>
+                )}
+              </li>
+            );
+          })}
         </ol>
       )}
     </section>

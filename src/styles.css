@@ -456,3 +456,20 @@ button {
 .preview-row[data-status='unchanged'] {
   color: #444;
 }
+
+.files li {
+  display: grid;
+}
+
+.file-name {
+  font-weight: 600;
+}
+
+.file-detail {
+  font-size: 0.875rem;
+}
+
+.file-detail[data-error] {
+  font-weight: 600;
+  text-decoration: underline dotted;
+}

@@ -24,7 +24,8 @@
             "allow-set-input-workspace",
             "allow-watch-input-drops",
             "allow-choose-rename-files",
-            "allow-preview-renames"
+            "allow-preview-renames",
+            "allow-inspect-inputs"
           ]
         }
       ],

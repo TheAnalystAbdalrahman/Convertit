@@ -7,6 +7,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "watch_input_drops",
             "choose_rename_files",
             "preview_renames",
+            "inspect_inputs",
         ]),
     ))?;
     Ok(())
