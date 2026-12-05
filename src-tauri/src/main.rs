@@ -15,6 +15,9 @@ mod output_path;
 // The Rename workspace starts using the preview engine in the UI PR for #11.
 #[cfg_attr(not(test), allow(dead_code))]
 mod rename_preview;
+// Probing (#14) and conversion jobs (#15, #16) run their engine through this module.
+#[cfg_attr(not(test), allow(dead_code))]
+mod engine_process;
 
 #[derive(serde::Serialize)]
 struct AppInfo {
