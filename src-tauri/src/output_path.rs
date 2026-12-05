@@ -2,8 +2,10 @@
 //!
 //! The planner turns a source path and a target extension into a file name in one
 //! destination folder. That name never matches an existing entry, an earlier plan or
-//! the source itself. Comparisons are case-insensitive, matching NTFS. Reserving and
-//! publishing the file without overwriting is a separate, later step.
+//! the source itself, as far as a case-insensitive planning key can tell (see `fold`).
+//! The key approximates NTFS and is not guaranteed to match it. Reserving and
+//! publishing the file without overwriting is a separate, later step, and that step
+//! must reject collisions on its own.
 
 use std::collections::HashSet;
 use std::ffi::OsStr;
@@ -41,8 +43,10 @@ impl std::error::Error for PlanError {}
 
 /// Plans unique output names for one destination folder.
 ///
-/// `dir` and source paths are expected to be absolute and normalized. Two spellings
-/// of one folder, such as a junction and its target, are not detected here.
+/// Precondition: `dir` and source paths are absolute and normalized. Aliases of one
+/// folder are not detected here. Examples are a junction and its target, a mapped
+/// drive and its UNC path, and a short 8.3 name and its long name. The source check
+/// is therefore best-effort, and publication must still refuse to overwrite.
 #[derive(Debug)]
 pub struct OutputPlanner {
     dir: PathBuf,
@@ -90,9 +94,12 @@ impl OutputPlanner {
     }
 }
 
-/// Case-insensitive key. Full Unicode uppercasing folds at least as much as NTFS,
-/// so it can only report extra collisions, never miss one. Lossy decoding of
-/// unpaired surrogates behaves the same way.
+/// Case-insensitive planning key from Rust's Unicode uppercasing.
+///
+/// This is a heuristic. It is not proven to match the upcase table of Windows or of
+/// any given volume, and lossy decoding can merge distinct unpaired surrogates. A
+/// planned name may still collide on disk, so publication must refuse to overwrite
+/// and detect collisions on its own.
 fn fold(name: &OsStr) -> String {
     name.to_string_lossy().to_uppercase()
 }
@@ -144,10 +151,14 @@ fn candidate(stem: &str, n: u32, extension: &str) -> String {
     if stem.is_empty() {
         stem = FALLBACK_STEM.into();
     }
-    if n == 0 && is_reserved_device(&stem) {
-        stem.insert(0, '_');
+    let name = format!("{stem}{suffix}.{extension}");
+    // Checked on the whole candidate: a suffix after a dot, as in `aux.backup (1)`,
+    // leaves the reserved first component in place.
+    if is_reserved_device(&name) {
+        format!("_{name}")
+    } else {
+        name
     }
-    format!("{stem}{suffix}.{extension}")
 }
 
 fn truncate_utf16(s: &str, max_units: usize) -> &str {
@@ -253,6 +264,19 @@ mod tests {
         ] {
             assert_eq!(plan_one(&[], source, "mp3"), expected, "{source}");
         }
+    }
+
+    #[test]
+    fn numbered_names_for_reserved_dotted_stems_stay_escaped() {
+        assert_eq!(
+            plan_one(&["_aux.backup.mp3"], r"D:\In\aux.backup.mp4", "mp3"),
+            "_aux.backup (1).mp3"
+        );
+        // A suffix after the device name already makes it safe, so no escape is added.
+        assert_eq!(
+            plan_one(&["_con.mp3"], r"D:\In\con.mp4", "mp3"),
+            "con (1).mp3"
+        );
     }
 
     #[test]
