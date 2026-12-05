@@ -3,20 +3,34 @@
 //! The module never touches the filesystem; callers pass each source folder's current
 //! names. Names are `String`s, so callers convert `OsStr` names with `to_string_lossy`.
 //!
-//! Case-insensitive comparisons use [`fold_key`], full Unicode `to_uppercase`. That
-//! over-folds compared with the NTFS upcase table (for example `ß` folds to `SS`), which
-//! is the safe direction: it may report an extra collision but never misses one.
+//! Case-insensitive comparisons use [`fold_key`], full Unicode `to_uppercase`. This is a
+//! planning approximation of the NTFS upcase table, not a copy of it: it over-folds some
+//! names (for example `ß` folds to `SS`), and it can still differ from a volume's table in
+//! the other direction, so a filesystem alias may go unreported. Rows marked `Ready` or
+//! `NeedsStagedRename` are a plan, not a guarantee; the code that performs the renames
+//! must still detect collisions when it renames.
 //! Unicode normalization is deliberately not applied: NTFS treats NFC and NFD spellings
 //! as different names, so an NFC/NFD pair is a known limitation reported as distinct.
+//!
+//! Rule execution is bounded by [`MAX_RULE_STEM_BYTES`]; see [`apply_rules`].
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 
-/// Explorer's `MAX_PATH` is 260 UTF-16 units including the terminating NUL, leaving 259
-/// for the full path. Long-path-aware APIs accept more, but Explorer and many apps fail.
+/// This preview's Explorer compatibility policy, not a universal Windows limit: Explorer's
+/// `MAX_PATH` is 260 UTF-16 units including the terminating NUL, leaving 259 for the full
+/// path. Long-path-aware (`\\?\`) APIs accept far longer paths, but Explorer and many apps
+/// cannot open them, so the preview rejects them. The future UI integration should state
+/// this policy at its boundary, and revisit it if rename execution gains long-path support.
 pub const MAX_PATH_UTF16: usize = 259;
 /// Longest single NTFS name component, in UTF-16 code units.
 pub const MAX_NAME_UTF16: usize = 255;
+/// Execution bound for rules, in UTF-8 bytes. The source name, every rule string and the stem
+/// after each rule must fit, or the row is `Invalid` with [`InvalidReason::RuleOutputTooLong`].
+/// A valid final name needs at most 765 bytes (255 UTF-16 units, at most 3 bytes each), so an
+/// intermediate stem can grow well past the final limit and still be shortened by later rules.
+/// This is separate from the final [`MAX_NAME_UTF16`] check.
+pub const MAX_RULE_STEM_BYTES: usize = 2048;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SourceFile {
@@ -77,7 +91,8 @@ pub enum ConflictReason {
     DuplicateSource,
     /// Another row in the batch targets the same name in the same folder.
     DuplicateTarget,
-    /// The target is held by a file that is not being renamed away.
+    /// The target is held by a file that is not being renamed away: a file outside the
+    /// batch, or a batch file whose own rename is unchanged, invalid or blocked.
     ExistingFile,
 }
 
@@ -89,6 +104,8 @@ pub enum InvalidReason {
     TrailingDotOrSpace,
     NameTooLong,
     PathTooLong,
+    /// Applying the rules would exceed [`MAX_RULE_STEM_BYTES`]; the rules stopped early.
+    RuleOutputTooLong,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -132,6 +149,10 @@ impl fmt::Display for InvalidReason {
             Self::TrailingDotOrSpace => f.write_str("The name ends with a dot or space"),
             Self::NameTooLong => write!(f, "The name exceeds {MAX_NAME_UTF16} characters"),
             Self::PathTooLong => write!(f, "The full path exceeds {MAX_PATH_UTF16} characters"),
+            Self::RuleOutputTooLong => write!(
+                f,
+                "The rename rules build a name longer than {MAX_RULE_STEM_BYTES} bytes"
+            ),
         }
     }
 }
@@ -170,20 +191,50 @@ fn folded_prefix_len(hay: &str, needle: &[char]) -> Option<usize> {
     (matched == needle.len()).then_some(hay.len())
 }
 
-fn replace_folded(stem: &str, find: &str, replace: &str) -> String {
+/// Appends `s` unless that would take `out` past [`MAX_RULE_STEM_BYTES`].
+fn push_bounded(out: &mut String, s: &str) -> Result<(), InvalidReason> {
+    if out.len() + s.len() > MAX_RULE_STEM_BYTES {
+        return Err(InvalidReason::RuleOutputTooLong);
+    }
+    out.push_str(s);
+    Ok(())
+}
+
+fn concat_bounded(parts: &[&str]) -> Result<String, InvalidReason> {
+    let mut out = String::new();
+    for part in parts {
+        push_bounded(&mut out, part)?;
+    }
+    Ok(out)
+}
+
+/// Same matches as `str::replace`, but stops as soon as the output passes the bound.
+fn replace_exact(stem: &str, find: &str, replace: &str) -> Result<String, InvalidReason> {
+    let mut out = String::with_capacity(stem.len());
+    let mut last = 0;
+    for (i, found) in stem.match_indices(find) {
+        push_bounded(&mut out, &stem[last..i])?;
+        push_bounded(&mut out, replace)?;
+        last = i + found.len();
+    }
+    push_bounded(&mut out, &stem[last..])?;
+    Ok(out)
+}
+
+fn replace_folded(stem: &str, find: &str, replace: &str) -> Result<String, InvalidReason> {
     let needle: Vec<char> = find.chars().flat_map(char::to_uppercase).collect();
     let mut out = String::with_capacity(stem.len());
     let mut i = 0;
     while let Some(c) = stem[i..].chars().next() {
         if let Some(len) = folded_prefix_len(&stem[i..], &needle) {
-            out.push_str(replace);
+            push_bounded(&mut out, replace)?;
             i += len;
         } else {
-            out.push(c);
+            push_bounded(&mut out, &stem[i..i + c.len_utf8()])?;
             i += c.len_utf8();
         }
     }
-    out
+    Ok(out)
 }
 
 fn title_case(s: &str) -> String {
@@ -204,42 +255,75 @@ fn title_case(s: &str) -> String {
 }
 
 impl Rule {
-    fn apply(&self, stem: &str, index: usize) -> String {
+    fn has_oversized_string(&self) -> bool {
+        let over = |s: &String| s.len() > MAX_RULE_STEM_BYTES;
         match self {
-            Self::Replace { find, .. } if find.is_empty() => stem.to_owned(),
+            Self::Replace { find, replace, .. } => over(find) || over(replace),
+            Self::Prefix(s) | Self::Suffix(s) => over(s),
+            Self::Number(n) => over(&n.separator),
+            Self::Case(_) => false,
+        }
+    }
+
+    /// `stem` is within the bound; so is the result, or this returns an error.
+    fn apply(&self, stem: &str, index: usize) -> Result<String, InvalidReason> {
+        match self {
+            Self::Replace { find, .. } if find.is_empty() => Ok(stem.to_owned()),
             Self::Replace {
                 find,
                 replace,
                 case_sensitive: true,
-            } => stem.replace(find.as_str(), replace),
+            } => replace_exact(stem, find, replace),
             Self::Replace { find, replace, .. } => replace_folded(stem, find, replace),
-            Self::Prefix(prefix) => format!("{prefix}{stem}"),
-            Self::Suffix(suffix) => format!("{stem}{suffix}"),
+            Self::Prefix(prefix) => concat_bounded(&[prefix.as_str(), stem]),
+            Self::Suffix(suffix) => concat_bounded(&[stem, suffix.as_str()]),
             Self::Number(n) => {
                 let offset = n
                     .step
                     .saturating_mul(u64::try_from(index).unwrap_or(u64::MAX));
                 let value = n.start.saturating_add(offset);
                 let number = format!("{value:0width$}", width = n.pad_width.min(MAX_NAME_UTF16));
+                let (number, separator) = (number.as_str(), n.separator.as_str());
                 match n.position {
-                    NumberPosition::Prefix => format!("{number}{}{stem}", n.separator),
-                    NumberPosition::Suffix => format!("{stem}{}{number}", n.separator),
+                    NumberPosition::Prefix => concat_bounded(&[number, separator, stem]),
+                    NumberPosition::Suffix => concat_bounded(&[stem, separator, number]),
                 }
             }
-            Self::Case(CaseChange::Lower) => stem.to_lowercase(),
-            Self::Case(CaseChange::Upper) => stem.to_uppercase(),
-            Self::Case(CaseChange::Title) => title_case(stem),
+            Self::Case(change) => {
+                // Case mapping grows UTF-8 at most threefold, so this temporary buffer may
+                // briefly exceed the bound (by that factor at most) before the check below.
+                let out = match change {
+                    CaseChange::Lower => stem.to_lowercase(),
+                    CaseChange::Upper => stem.to_uppercase(),
+                    CaseChange::Title => title_case(stem),
+                };
+                if out.len() > MAX_RULE_STEM_BYTES {
+                    return Err(InvalidReason::RuleOutputTooLong);
+                }
+                Ok(out)
+            }
         }
     }
 }
 
 /// Applies `rules` in order to the stem of `name`; `index` is the row's position in the batch.
-pub fn apply_rules(rules: &[Rule], name: &str, index: usize) -> String {
+///
+/// Execution is bounded by [`MAX_RULE_STEM_BYTES`]: an oversized `name` or rule string is
+/// rejected up front. Replace, prefix, suffix and number rules stop building as soon as
+/// their output would pass the bound. Case rules convert the whole stem first and then
+/// check it, so Unicode case mapping can temporarily allocate up to about three times the
+/// bound before the result is rejected. Exceeding the bound returns
+/// [`InvalidReason::RuleOutputTooLong`]. Work per call scales with the number of supplied
+/// `rules`, which is not capped here. The final name still needs [`validate_name`].
+pub fn apply_rules(rules: &[Rule], name: &str, index: usize) -> Result<String, InvalidReason> {
+    if name.len() > MAX_RULE_STEM_BYTES || rules.iter().any(Rule::has_oversized_string) {
+        return Err(InvalidReason::RuleOutputTooLong);
+    }
     let (stem, extension) = split_extension(name);
     let stem = rules
         .iter()
-        .fold(stem.to_owned(), |stem, rule| rule.apply(&stem, index));
-    stem + extension
+        .try_fold(stem.to_owned(), |stem, rule| rule.apply(&stem, index))?;
+    Ok(stem + extension)
 }
 
 fn is_reserved(name: &str) -> bool {
@@ -293,23 +377,34 @@ pub fn validate_name(folder: &str, name: &str) -> Result<(), InvalidReason> {
 /// Previews `rules` over the ordered batch. Rows keep input order; targets stay in the
 /// source's folder. `existing` lists names already present in each folder (it may or may
 /// not include the batch sources themselves).
+///
+/// A row whose rules exceed [`MAX_RULE_STEM_BYTES`] is `Invalid` with
+/// [`InvalidReason::RuleOutputTooLong`], and its `proposed` name is the original name.
+/// A rename onto the name of a batch file whose own rename is unchanged, invalid or in
+/// conflict is `Conflict(ExistingFile)`, through any number of chained renames. Runs in
+/// time linear in the number of rows plus the folders and names in `existing`, plus rule
+/// execution, which scales with the number of rows times the supplied `rules`.
 pub fn preview(
     rules: &[Rule],
     sources: &[SourceFile],
     existing: &[FolderListing],
 ) -> Vec<RowPreview> {
     type Key = (String, String);
+    let conflict = |reason| Some(RowStatus::Conflict { reason });
     let mut batch_sources: HashSet<Key> = HashSet::new();
     let mut drafts = Vec::with_capacity(sources.len());
     for (index, source) in sources.iter().enumerate() {
-        let proposed = apply_rules(rules, &source.name, index);
+        let (proposed, rule_error) = match apply_rules(rules, &source.name, index) {
+            Ok(proposed) => (proposed, None),
+            Err(reason) => (source.name.clone(), Some(reason)),
+        };
         let folder = folder_key(&source.folder);
         let from = fold_key(&source.name);
         let to = fold_key(&proposed);
         let status = if !batch_sources.insert((folder.clone(), from.clone())) {
-            Some(RowStatus::Conflict {
-                reason: ConflictReason::DuplicateSource,
-            })
+            conflict(ConflictReason::DuplicateSource)
+        } else if let Some(reason) = rule_error {
+            Some(RowStatus::Invalid { reason })
         } else if proposed == source.name {
             Some(RowStatus::Unchanged)
         } else {
@@ -320,12 +415,16 @@ pub fn preview(
         drafts.push((source, proposed, folder, from, to, status));
     }
 
-    // Rows still pending are real renames; only they vacate a name or claim a target.
-    let mut vacated: HashSet<Key> = HashSet::new();
+    // Rows still pending are real renames; only they claim a target, and only those that
+    // are not case-only vacate their source name. Pending sources are unique keys.
+    let mut vacating: HashMap<Key, usize> = HashMap::new();
     let mut claims: HashMap<Key, usize> = HashMap::new();
-    for (_, _, folder, from, to, _) in drafts.iter().filter(|d| d.5.is_none()) {
+    for (row, (_, _, folder, from, to, status)) in drafts.iter().enumerate() {
+        if status.is_some() {
+            continue;
+        }
         if from != to {
-            vacated.insert((folder.clone(), from.clone()));
+            vacating.insert((folder.clone(), from.clone()), row);
         }
         *claims.entry((folder.clone(), to.clone())).or_default() += 1;
     }
@@ -341,27 +440,49 @@ pub fn preview(
         .filter(|key| !batch_sources.contains(key))
         .collect();
 
+    // Pass 1: settle every pending row that does not depend on another rename. A row whose
+    // target is the source of another pending rename waits on that row; `waiters[j]` lists
+    // the rows waiting on row `j`. Each row waits on at most one row.
+    let mut waiters: Vec<Vec<usize>> = vec![Vec::new(); drafts.len()];
+    let mut blocked: Vec<usize> = Vec::new();
+    for (row, (_, _, folder, from, to, status)) in drafts.iter_mut().enumerate() {
+        if status.is_some() {
+            continue;
+        }
+        let target = (folder.clone(), to.clone());
+        *status = if claims[&target] > 1 {
+            conflict(ConflictReason::DuplicateTarget)
+        } else if *to == *from {
+            Some(RowStatus::NeedsStagedRename)
+        } else if let Some(&holder) = vacating.get(&target) {
+            waiters[holder].push(row);
+            None
+        } else if outsiders.contains(&target) || batch_sources.contains(&target) {
+            conflict(ConflictReason::ExistingFile)
+        } else {
+            Some(RowStatus::Ready)
+        };
+        if matches!(status, Some(RowStatus::Conflict { .. })) {
+            blocked.push(row);
+        }
+    }
+
+    // Pass 2: a blocked row keeps its name, so every row waiting on it, directly or through
+    // a chain, is blocked too. Each row is visited at most once, whatever the input order.
+    while let Some(holder) = blocked.pop() {
+        for &row in &waiters[holder] {
+            drafts[row].5 = conflict(ConflictReason::ExistingFile);
+            blocked.push(row);
+        }
+    }
+
+    // Rows still waiting end in a cycle or in a row that moves, so their targets are freed.
     drafts
         .into_iter()
-        .map(|(source, proposed, folder, from, to, status)| {
-            let status = status.unwrap_or_else(|| {
-                let target = (folder, to);
-                let conflict = |reason| RowStatus::Conflict { reason };
-                if claims.get(&target).copied().unwrap_or(0) > 1 {
-                    conflict(ConflictReason::DuplicateTarget)
-                } else if target.1 == from || vacated.contains(&target) {
-                    RowStatus::NeedsStagedRename
-                } else if outsiders.contains(&target) || batch_sources.contains(&target) {
-                    conflict(ConflictReason::ExistingFile)
-                } else {
-                    RowStatus::Ready
-                }
-            });
-            RowPreview {
-                original: source.name.clone(),
-                proposed,
-                status,
-            }
+        .map(|(source, proposed, _, _, _, status)| RowPreview {
+            original: source.name.clone(),
+            proposed,
+            status: status.unwrap_or(RowStatus::NeedsStagedRename),
         })
         .collect()
 }
@@ -437,7 +558,7 @@ mod tests {
 
     #[test]
     fn find_replace_is_literal_and_honours_case_flag() {
-        let run = |find, to, cs, name| apply_rules(&[replace(find, to, cs)], name, 0);
+        let run = |find, to, cs, name| apply_rules(&[replace(find, to, cs)], name, 0).unwrap();
         assert_eq!(run("a", "x", true, "Aaa.a.mp4"), "Axx.x.mp4");
         assert_eq!(run("a", "x", false, "Aaa.mp4"), "xxx.mp4");
         assert_eq!(run(".*", "!", true, "a.*b.txt"), "a!b.txt");
@@ -450,10 +571,11 @@ mod tests {
     #[test]
     fn prefix_and_suffix_preserve_the_extension() {
         let rules = [Rule::Prefix("new_".into()), Rule::Suffix("_v2".into())];
-        assert_eq!(apply_rules(&rules, "clip.mp4", 0), "new_clip_v2.mp4");
-        assert_eq!(apply_rules(&rules, "a.tar.gz", 0), "new_a.tar_v2.gz");
-        assert_eq!(apply_rules(&rules, ".gitignore", 0), "new_.gitignore_v2");
-        assert_eq!(apply_rules(&rules, "archive", 0), "new_archive_v2");
+        let run = |name| apply_rules(&rules, name, 0).unwrap();
+        assert_eq!(run("clip.mp4"), "new_clip_v2.mp4");
+        assert_eq!(run("a.tar.gz"), "new_a.tar_v2.gz");
+        assert_eq!(run(".gitignore"), "new_.gitignore_v2");
+        assert_eq!(run("archive"), "new_archive_v2");
     }
 
     #[test]
@@ -466,14 +588,14 @@ mod tests {
         let names: Vec<_> = rows.iter().map(|r| r.proposed.as_str()).collect();
         assert_eq!(names, ["b-007.mp4", "a-010.mp4", "c-013"]);
         let prefixed = [number(9, 1, 2, NumberPosition::Prefix, " ")];
-        assert_eq!(apply_rules(&prefixed, "x.mp3", 1), "10 x.mp3");
-        assert_eq!(apply_rules(&prefixed, "x.mp3", 0), "09 x.mp3");
+        assert_eq!(apply_rules(&prefixed, "x.mp3", 1).unwrap(), "10 x.mp3");
+        assert_eq!(apply_rules(&prefixed, "x.mp3", 0).unwrap(), "09 x.mp3");
     }
 
     #[test]
     fn case_changes_leave_the_extension_alone() {
         let name = "my_HOLIDAY-clip two.MP4";
-        let case = |c| apply_rules(&[Rule::Case(c)], name, 0);
+        let case = |c| apply_rules(&[Rule::Case(c)], name, 0).unwrap();
         assert_eq!(case(CaseChange::Lower), "my_holiday-clip two.MP4");
         assert_eq!(case(CaseChange::Upper), "MY_HOLIDAY-CLIP TWO.MP4");
         assert_eq!(case(CaseChange::Title), "My_Holiday-Clip Two.MP4");
@@ -615,6 +737,114 @@ mod tests {
         );
     }
 
+    /// Renames a→b, b→c, c→d and x→d, each name changing once.
+    fn chain_rules() -> Vec<Rule> {
+        ["cd", "bc", "ab", "xd"]
+            .iter()
+            .map(|pair| replace(&pair[..1], &pair[1..], true))
+            .collect()
+    }
+
+    #[test]
+    fn chain_ending_at_existing_outsider_blocks_every_link() {
+        let held = conflict(ConflictReason::ExistingFile);
+        let on_disk = ["a.mp4", "b.mp4", "c.mp4", "d.mp4"];
+        for order in [
+            ["a.mp4", "b.mp4", "c.mp4"],
+            ["c.mp4", "b.mp4", "a.mp4"],
+            ["b.mp4", "a.mp4", "c.mp4"],
+        ] {
+            let rows = preview(&chain_rules(), &batch(&order), &listing(&on_disk));
+            assert_eq!(statuses(&rows), [held.clone(), held.clone(), held.clone()]);
+            assert!(!can_apply(&rows));
+        }
+        // With d.mp4 free, the same chain only needs staging.
+        let names = ["a.mp4", "b.mp4", "c.mp4"];
+        let rows = preview(&chain_rules(), &batch(&names), &listing(&names));
+        assert_eq!(statuses(&rows), [STAGED, STAGED, RowStatus::Ready]);
+    }
+
+    #[test]
+    fn chain_ending_at_duplicate_targets_is_blocked() {
+        let names = ["a.mp4", "x.mp4", "b.mp4", "c.mp4"];
+        let rows = preview(&chain_rules(), &batch(&names), &listing(&names));
+        let dup = conflict(ConflictReason::DuplicateTarget);
+        let held = conflict(ConflictReason::ExistingFile);
+        assert_eq!(statuses(&rows), [held.clone(), dup.clone(), held, dup]);
+    }
+
+    #[test]
+    fn chain_ending_at_invalid_rename_is_blocked() {
+        // z→a, a→b, and b's own rename to "<" is invalid, so b stays put.
+        let rules = [
+            replace("b", "<", true),
+            replace("a", "b", true),
+            replace("z", "a", true),
+        ];
+        let rows = preview(&rules, &batch(&["z.mp4", "a.mp4", "b.mp4"]), &[]);
+        let held = conflict(ConflictReason::ExistingFile);
+        let invalid = RowStatus::Invalid {
+            reason: InvalidReason::ForbiddenCharacter('<'),
+        };
+        assert_eq!(statuses(&rows), [held.clone(), held, invalid]);
+    }
+
+    #[test]
+    fn expanding_rules_are_rejected_within_the_bound() {
+        let too_long = Err(InvalidReason::RuleOutputTooLong);
+        for case_sensitive in [true, false] {
+            // Unbounded, this would build 8^12 bytes.
+            let rules = vec![replace("a", "aaaaaaaa", case_sensitive); 12];
+            assert_eq!(apply_rules(&rules, "a.mp4", 0), too_long);
+            let rows = preview(&rules, &batch(&["a.mp4", "b.mp4"]), &[]);
+            assert_eq!(rows[0].proposed, "a.mp4");
+            let invalid = RowStatus::Invalid {
+                reason: InvalidReason::RuleOutputTooLong,
+            };
+            assert_eq!(statuses(&rows), [invalid, RowStatus::Unchanged]);
+        }
+        let long = "x".repeat(MAX_RULE_STEM_BYTES + 1);
+        for rule in [
+            Rule::Prefix(long.clone()),
+            Rule::Suffix(long.clone()),
+            replace(&long, "", false),
+            replace("z", &long, true),
+            number(0, 0, 0, NumberPosition::Prefix, &long),
+        ] {
+            assert_eq!(apply_rules(&[rule], "a.mp4", 0), too_long);
+        }
+        assert_eq!(apply_rules(&[], &long, 0), too_long);
+        // Case mapping can triple UTF-8 length (ΐ uppercases to three 2-byte chars).
+        let upper = [Rule::Case(CaseChange::Upper)];
+        assert_eq!(apply_rules(&upper, &"ΐ".repeat(400), 0), too_long);
+        // The stem may reach the bound exactly, but not one byte past it.
+        let fill = Rule::Prefix("x".repeat(MAX_RULE_STEM_BYTES - 1));
+        assert!(apply_rules(std::slice::from_ref(&fill), "a.mp4", 0).is_ok());
+        let over = [fill, Rule::Suffix("y".into())];
+        assert_eq!(apply_rules(&over, "a.mp4", 0), too_long);
+        let message = InvalidReason::RuleOutputTooLong.to_string();
+        assert!(message.contains("2048"), "{message}");
+    }
+
+    #[test]
+    fn long_intermediate_stems_can_shrink_back() {
+        let rules = [
+            Rule::Suffix("~".repeat(1500)),
+            Rule::Case(CaseChange::Upper),
+            replace("~", "", false),
+            Rule::Suffix("_v2".into()),
+        ];
+        let rows = preview(&rules, &batch(&["clip.mp4"]), &[]);
+        assert_eq!(rows[0].proposed, "CLIP_v2.mp4");
+        assert_eq!(statuses(&rows), [RowStatus::Ready]);
+        // Without the shrinking rule, the final name check still applies separately.
+        let rows = preview(&rules[..2], &batch(&["clip.mp4"]), &[]);
+        let too_long = RowStatus::Invalid {
+            reason: InvalidReason::NameTooLong,
+        };
+        assert_eq!(statuses(&rows), [too_long]);
+    }
+
     fn rule_strategy() -> impl Strategy<Value = Rule> {
         let at = prop_oneof![Just(NumberPosition::Prefix), Just(NumberPosition::Suffix)];
         let case = prop_oneof![
@@ -640,7 +870,8 @@ mod tests {
 
     const FOLDERS: [&str; 3] = [r"C:\Media", r"c:\MEDIA\", r"D:\Other"];
 
-    /// Ready and staged rows never share a target, nor take a name held outside the batch.
+    /// Ready and staged rows never share a target, nor take a name held outside the batch
+    /// or by a batch file that is not itself a ready or staged rename.
     fn check_safe_rows(rules: &[Rule], files: &Files, others: &Files) -> Result<(), TestCaseError> {
         let entry = |(f, n): &(usize, String)| (FOLDERS[*f].to_owned(), n.clone());
         let sources: Vec<_> = files
@@ -669,13 +900,27 @@ mod tests {
             .map(|l| key(&l.folder, &l.names[0]))
             .filter(|k| !batch_keys.contains(k))
             .collect();
+        let safe = |row: &RowPreview| {
+            matches!(row.status, RowStatus::Ready | RowStatus::NeedsStagedRename)
+        };
+        let moving: HashSet<_> = rows
+            .iter()
+            .zip(&sources)
+            .filter(|&(row, _)| safe(row))
+            .map(|(_, s)| key(&s.folder, &s.name))
+            .collect();
         let mut claimed = HashSet::new();
         for (row, source) in rows.iter().zip(&sources) {
             prop_assert_eq!(&row.original, &source.name);
-            if matches!(row.status, RowStatus::Ready | RowStatus::NeedsStagedRename) {
+            if safe(row) {
                 prop_assert!(validate_name(&source.folder, &row.proposed).is_ok());
                 let target = key(&source.folder, &row.proposed);
                 prop_assert!(!outsiders.contains(&target), "takes existing {:?}", target);
+                prop_assert!(
+                    !batch_keys.contains(&target) || moving.contains(&target),
+                    "takes the name of a staying batch file {:?}",
+                    target
+                );
                 prop_assert!(claimed.insert(target.clone()), "shared target {:?}", target);
             }
         }
