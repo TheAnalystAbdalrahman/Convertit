@@ -18,7 +18,12 @@
         {
           "identifier": "main-window",
           "windows": ["main"],
-          "permissions": ["allow-get-app-info", "allow-choose-input-files"]
+          "permissions": [
+            "allow-get-app-info",
+            "allow-choose-input-files",
+            "allow-set-input-workspace",
+            "allow-watch-input-drops"
+          ]
         }
       ],
       "csp": "default-src 'none'; base-uri 'none'; form-action 'none'; script-src 'self'; style-src 'self'; connect-src ipc: http://ipc.localhost",
