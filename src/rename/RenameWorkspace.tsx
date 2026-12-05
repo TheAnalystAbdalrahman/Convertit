@@ -1,6 +1,7 @@
 import { invoke } from '@tauri-apps/api/core';
 import { useEffect, useId, useRef, useState, type KeyboardEvent } from 'react';
 import {
+  applyHint,
   clampWhole,
   defaultRule,
   MAX_PAD_WIDTH,
@@ -15,7 +16,7 @@ import {
   STATUS_LABELS,
   summaryText,
   visibleWindow,
-} from './model.ts';
+} from './model';
 
 type RenamePick = { kind: 'chosen'; count: number; skipped: string | null } | { kind: 'cancelled' };
 
@@ -165,7 +166,7 @@ function RuleFields({ rule, onChange }: { rule: RuleDraft; onChange: (rule: Rule
 }
 
 /** A keyboard-navigable, virtualized preview table. Only visible rows are rendered. */
-function PreviewTable({ preview }: { preview: Preview }) {
+export function PreviewTable({ preview }: { preview: Preview }) {
   const baseId = useId();
   const viewport = useRef<HTMLDivElement>(null);
   const [scrollTop, setScrollTop] = useState(0);
@@ -226,7 +227,10 @@ function PreviewTable({ preview }: { preview: Preview }) {
       aria-rowcount={count + 1}
       aria-readonly
       tabIndex={0}
-      aria-activedescendant={count ? `${baseId}-row-${current}` : undefined}
+      // Only point at the active row while it is rendered; scrolling can unmount it.
+      aria-activedescendant={
+        count && current >= start && current < end ? `${baseId}-row-${current}` : undefined
+      }
       onKeyDown={onKeyDown}
     >
       <div role="rowgroup">
@@ -275,6 +279,8 @@ export function RenameWorkspace({ desktop }: { desktop: boolean }) {
         })
         .catch((error) => {
           if (id !== request.current) return;
+          // Hide the old table: it no longer matches the files or rules.
+          setPreview(null);
           setPreviewError(errorText(error, 'Could not build the preview.'));
         });
     }, PREVIEW_DELAY_MS);
@@ -316,8 +322,6 @@ export function RenameWorkspace({ desktop }: { desktop: boolean }) {
       return next;
     });
   }
-
-  const blocked = preview && !preview.canApply && preview.rows.length > 0;
 
   return (
     <div className="rename">
@@ -417,16 +421,15 @@ export function RenameWorkspace({ desktop }: { desktop: boolean }) {
             checked for existing files, so renaming is blocked.
           </p>
         )}
-        {preview && preview.rows.length > 0 && <PreviewTable preview={preview} />}
+        {preview && preview.rows.length > 0 && (
+          // A new selection starts at the top with the first row active.
+          <PreviewTable key={selectionVersion} preview={preview} />
+        )}
         <div className="row">
           <button type="button" className="btn" disabled>
             Rename files
           </button>
-          <p className="hint">
-            {blocked
-              ? 'Fix every conflict and invalid name first.'
-              : 'Applying renames, with undo, arrives in the next update. This preview changes nothing.'}
-          </p>
+          <p className="hint">{applyHint(preview)}</p>
         </div>
       </section>
     </div>

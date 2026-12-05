@@ -2,7 +2,7 @@ import { Channel, invoke, isTauri } from '@tauri-apps/api/core';
 import { StrictMode, useEffect, useRef, useState } from 'react';
 import { flushSync } from 'react-dom';
 import { createRoot } from 'react-dom/client';
-import { RenameWorkspace } from './rename/RenameWorkspace.tsx';
+import { RenameWorkspace } from './rename/RenameWorkspace';
 import './styles.css';
 
 interface AppInfo {

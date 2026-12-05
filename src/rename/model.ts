@@ -151,3 +151,16 @@ export function scrollToShow(
   if (bottom > scrollTop + viewportHeight) return bottom - viewportHeight;
   return null;
 }
+
+/** The hint under the disabled Rename button: why renaming is blocked, or what comes next. */
+export function applyHint(preview: Preview | null): string {
+  if (preview) {
+    const counts = summarize(preview.rows);
+    if (counts.conflict || counts.invalid) return 'Fix every conflict and invalid name first.';
+    if (preview.unlistedFolders > 0) return 'Renaming is blocked until every folder can be checked.';
+    if (preview.rows.length > 0 && counts.unchanged === preview.rows.length) {
+      return 'No name changes yet. Add or edit a rule.';
+    }
+  }
+  return 'Applying renames, with undo, arrives in the next update. This preview changes nothing.';
+}

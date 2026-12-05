@@ -268,8 +268,12 @@ pub enum RenamePick {
 }
 
 /// Classifies picked paths with the shared local-file policy; any file type is accepted.
-pub fn accept_picked(picked: &[PathBuf]) -> Result<inputs::Accepted, String> {
-    let accepted = inputs::classify_any_file(picked).map_err(str::to_string)?;
+///
+/// `not_paths` counts dialog results that were not local paths at all; they are reported as
+/// not on a local drive, also when nothing else could be used.
+pub fn accept_picked(picked: &[PathBuf], not_paths: usize) -> Result<inputs::Accepted, String> {
+    let mut accepted = inputs::classify_any_file(picked).map_err(str::to_string)?;
+    accepted.skipped.not_local += not_paths;
     if accepted.paths.is_empty() {
         let summary = accepted.skipped.summary();
         return Err(summary.map_or_else(
@@ -320,10 +324,7 @@ pub async fn choose_rename_files(
                 Err(_) => not_files += 1,
             }
         }
-        Some(accept_picked(&offered).map(|mut accepted| {
-            accepted.skipped.not_local += not_files;
-            accepted
-        }))
+        Some(accept_picked(&offered, not_files))
     })
     .await
     .map_err(|_| "The file dialog could not be opened.".to_string())?;
@@ -488,6 +489,19 @@ mod tests {
         let out = preview_paths(&[Rule::Prefix("y".into())], &[gone]);
         assert_eq!(out.unlisted_folders, 1);
         assert!(!out.can_apply);
+    }
+
+    #[test]
+    fn dialog_results_without_a_path_are_reported() {
+        let tmp = TempDir::new();
+        let only_bad = accept_picked(&[], 2).unwrap_err();
+        assert_ne!(only_bad, "No files were chosen.");
+        assert!(only_bad.contains('2'), "{only_bad}");
+
+        let mixed = accept_picked(&[tmp.file("a.txt")], 1).unwrap();
+        assert_eq!(mixed.paths.len(), 1);
+        assert_eq!(mixed.skipped.not_local, 1);
+        assert_eq!(accept_picked(&[], 0).unwrap_err(), "No files were chosen.");
     }
 
     #[test]
