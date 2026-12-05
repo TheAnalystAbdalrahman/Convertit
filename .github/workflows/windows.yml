@@ -51,7 +51,10 @@ jobs:
           cargo --version
           node --version
           npm --version
-          if ! rustc --version --verbose | grep -qx 'host: x86_64-pc-windows-msvc'; then
+          # Capture first: `grep -q` stops reading at the first match, and with pipefail the
+          # writer's broken pipe would fail this step even on the right host.
+          host_info="$(rustc --version --verbose)"
+          if ! grep -qx 'host: x86_64-pc-windows-msvc' <<<"$host_info"; then
             echo '::error::Expected the x86_64-pc-windows-msvc Rust host. Tauri on Windows requires the MSVC toolchain.'
             exit 1
           fi
