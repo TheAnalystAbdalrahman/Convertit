@@ -32,10 +32,19 @@ impl Preset {
     }
 
     /// The codec FFprobe reports for the output's one audio stream.
-    fn output_codec(self, source: &StreamInfo) -> Option<&str> {
+    fn output_codec(self) -> &'static str {
         match self {
-            Self::Mp3 => Some("mp3"),
-            Self::M4aCopy => source.codec.as_deref(),
+            Self::Mp3 => "mp3",
+            Self::M4aCopy => "aac",
+        }
+    }
+
+    /// The channel count to expect from a source track with `channels`. The MP3 encoder
+    /// supports mono and stereo only, so FFmpeg downmixes anything wider to stereo.
+    fn output_channels(self, channels: u32) -> u32 {
+        match self {
+            Self::Mp3 => channels.min(2),
+            Self::M4aCopy => channels,
         }
     }
 }
@@ -297,7 +306,8 @@ pub fn duration_tolerance(expected: f64) -> f64 {
 }
 
 /// Checks the FFprobe details of a finished output against the source track.
-/// `expected_seconds` is the source track's duration, or the file's when the track has none.
+/// `expected_seconds` is the source track's duration, or the file's when the track has none
+/// (see [`expected_duration`]). The output must always report a positive length.
 pub fn validate_output(
     preset: Preset,
     source: &StreamInfo,
@@ -312,37 +322,44 @@ pub fn validate_output(
     if stream.kind != StreamKind::Audio {
         return Err(ValidationError::UnexpectedStreams { count: 1 });
     }
-    if let Some(expected) = preset.output_codec(source)
-        && stream.codec.as_deref() != Some(expected)
-    {
+    let expected_codec = preset.output_codec();
+    if stream.codec.as_deref() != Some(expected_codec) {
         return Err(ValidationError::WrongCodec {
-            expected: expected.to_string(),
+            expected: expected_codec.to_string(),
             found: stream.codec.clone(),
         });
     }
-    if let Some(expected) = source.channels
-        && stream.channels != Some(expected)
-    {
-        return Err(ValidationError::WrongChannels {
-            expected,
-            found: stream.channels,
-        });
+    if let Some(channels) = source.channels {
+        let expected = preset.output_channels(channels);
+        if stream.channels != Some(expected) {
+            return Err(ValidationError::WrongChannels {
+                expected,
+                found: stream.channels,
+            });
+        }
     }
-    if let Some(expected) = expected_seconds {
-        let found = stream
-            .duration_seconds
-            .or(output.duration_seconds)
-            .ok_or(ValidationError::MissingDuration)?;
-        if (found - expected).abs() > duration_tolerance(expected) {
+    let found = positive(stream.duration_seconds)
+        .or(positive(output.duration_seconds))
+        .ok_or(ValidationError::MissingDuration)?;
+    if let Some(expected) = positive(expected_seconds) {
+        // Written so that a NaN difference fails the check instead of passing it.
+        let within = (found - expected).abs() <= duration_tolerance(expected);
+        if !within {
             return Err(ValidationError::DurationMismatch { expected, found });
         }
     }
     Ok(())
 }
 
+/// A duration that is finite and above zero; anything else counts as unknown.
+fn positive(seconds: Option<f64>) -> Option<f64> {
+    seconds.filter(|s| s.is_finite() && *s > 0.0)
+}
+
 /// The duration to expect for `track`: its own, or the file's when FFprobe gave none.
+/// Zero, negative and non-finite values count as unknown.
 pub fn expected_duration(info: &MediaInfo, track: &StreamInfo) -> Option<f64> {
-    track.duration_seconds.or(info.duration_seconds)
+    positive(track.duration_seconds).or(positive(info.duration_seconds))
 }
 
 #[cfg(test)]
@@ -546,6 +563,15 @@ mod tests {
             validate_output(Preset::Mp3, &source, None, &output("mp3", 2, 9.0)),
             Ok(())
         );
+        // M4A must be AAC whatever the source claims.
+        let unknown = StreamInfo {
+            codec: None,
+            ..source.clone()
+        };
+        assert!(matches!(
+            validate_output(Preset::M4aCopy, &unknown, Some(1.0), &output("mp3", 2, 1.0)),
+            Err(ValidationError::WrongCodec { .. })
+        ));
         let mut two = output("mp3", 2, 1.0);
         two.streams.push(stream(1, StreamKind::Video, "png", None));
         assert_eq!(
@@ -561,16 +587,93 @@ mod tests {
     }
 
     #[test]
+    fn mp3_expects_wide_sources_downmixed_to_stereo() {
+        let surround = stream(1, StreamKind::Audio, "aac", Some(6));
+        assert_eq!(
+            validate_output(Preset::Mp3, &surround, Some(1.0), &output("mp3", 2, 1.0)),
+            Ok(())
+        );
+        let mono = stream(1, StreamKind::Audio, "aac", Some(1));
+        assert_eq!(
+            validate_output(Preset::Mp3, &mono, Some(1.0), &output("mp3", 1, 1.0)),
+            Ok(())
+        );
+        // Copying keeps every channel.
+        assert!(matches!(
+            validate_output(
+                Preset::M4aCopy,
+                &surround,
+                Some(1.0),
+                &output("aac", 2, 1.0)
+            ),
+            Err(ValidationError::WrongChannels { expected: 6, .. })
+        ));
+    }
+
+    #[test]
+    fn empty_or_unmeasurable_outputs_fail() {
+        let source = stream(1, StreamKind::Audio, "aac", Some(2));
+        // A 0.3 s clip whose output is empty.
+        assert!(matches!(
+            validate_output(Preset::Mp3, &source, Some(0.3), &output("mp3", 2, 0.0)),
+            Err(ValidationError::MissingDuration)
+        ));
+        for bad in [f64::NAN, f64::INFINITY] {
+            assert!(matches!(
+                validate_output(Preset::Mp3, &source, Some(1.0), &output("mp3", 2, bad)),
+                Err(ValidationError::MissingDuration)
+            ));
+        }
+        let mut unmeasured = output("mp3", 2, 1.0);
+        unmeasured.streams[0].duration_seconds = None;
+        unmeasured.duration_seconds = None;
+        assert_eq!(
+            validate_output(Preset::Mp3, &source, None, &unmeasured),
+            Err(ValidationError::MissingDuration)
+        );
+        // A short clip with a real output passes.
+        assert_eq!(
+            validate_output(Preset::Mp3, &source, Some(0.3), &output("mp3", 2, 0.33)),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn zero_stream_durations_fall_back_to_the_file() {
+        let mut info = two_tracks();
+        info.duration_seconds = Some(12.0);
+        info.streams[1].duration_seconds = Some(0.0);
+        assert_eq!(expected_duration(&info, &info.streams[1]), Some(12.0));
+        info.duration_seconds = Some(f64::NAN);
+        assert_eq!(expected_duration(&info, &info.streams[1]), None);
+    }
+
+    #[test]
     fn tolerance_scales_for_long_files() {
         assert_eq!(duration_tolerance(1.0), 0.5);
         assert_eq!(duration_tolerance(3600.0), 36.0);
     }
 
+    /// Removes a folder this test created, even if the test fails.
+    struct OwnedDir(PathBuf);
+
+    impl Drop for OwnedDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
     /// Converts the generated corpus with the real development engine when
     /// `CONVERTIT_ENGINE_DIR` and `CONVERTIT_MP4_CORPUS` are set; skipped otherwise.
-    /// The output goes to a fresh temporary folder, and the source hash is checked.
+    /// FFmpeg writes into a file reserved by `output_file`, exactly as a job will, and the
+    /// result is probed under its temporary name, validated and published. The source hash
+    /// is checked afterwards.
+    #[cfg(windows)]
     #[test]
     fn converts_the_corpus_with_the_dev_engine() {
+        use crate::output_file::ReservedOutput;
+        use std::sync::atomic::{AtomicU32, Ordering};
+
         let (Some(engine), Some(corpus)) = (
             std::env::var_os("CONVERTIT_ENGINE_DIR"),
             std::env::var_os("CONVERTIT_MP4_CORPUS"),
@@ -581,9 +684,13 @@ mod tests {
         let engine = PathBuf::from(engine);
         let source = PathBuf::from(corpus).join("two aac tracks ü 音.mp4");
         let before = std::fs::read(&source).unwrap();
-        let out_dir =
-            std::env::temp_dir().join(format!("convertit-convert-test-{}-ü", std::process::id()));
-        std::fs::create_dir(&out_dir).unwrap();
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        let out_dir = OwnedDir(std::env::temp_dir().join(format!(
+            "convertit-convert-test-{}-{}-ü",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        )));
+        std::fs::create_dir(&out_dir.0).unwrap();
         let probe = |path: &Path| {
             let out = std::process::Command::new(engine.join("ffprobe.exe"))
                 .args(crate::media_probe::probe_args(path).unwrap())
@@ -595,9 +702,9 @@ mod tests {
         for (preset, track) in [(Preset::Mp3, 2), (Preset::M4aCopy, 1)] {
             let chosen = choose_track(&info, Some(track)).unwrap();
             check_compatible(preset, chosen).unwrap();
-            let target = out_dir.join(format!("out.{}", preset.extension()));
+            let reserved = ReservedOutput::create(&out_dir.0).unwrap();
             let run = std::process::Command::new(engine.join("ffmpeg.exe"))
-                .args(ffmpeg_args(preset, &source, track, &target).unwrap())
+                .args(ffmpeg_args(preset, &source, track, reserved.temp_path()).unwrap())
                 .output()
                 .unwrap();
             assert!(
@@ -605,16 +712,28 @@ mod tests {
                 "{}",
                 String::from_utf8_lossy(&run.stderr)
             );
-            let events = ProgressParser::new(info.duration_seconds).feed(&run.stdout);
+            let expected = expected_duration(&info, chosen);
+            let events = ProgressParser::new(expected).feed(&run.stdout);
             assert!(
                 events
                     .last()
                     .is_some_and(|p| p.done && p.fraction == Some(1.0))
             );
-            let result = probe(&target);
-            validate_output(preset, chosen, expected_duration(&info, chosen), &result).unwrap();
+            let result = probe(reserved.temp_path());
+            validate_output(preset, chosen, expected, &result).unwrap();
+            let target = out_dir.0.join(format!("out.{}", preset.extension()));
+            let published = reserved.publish_first_free([target.clone()]).unwrap();
+            assert_eq!(published, target);
         }
         assert_eq!(std::fs::read(&source).unwrap(), before);
-        std::fs::remove_dir_all(&out_dir).unwrap();
+        let names: Vec<_> = std::fs::read_dir(&out_dir.0)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(
+            names.len(),
+            2,
+            "only the two published outputs remain: {names:?}"
+        );
     }
 }
