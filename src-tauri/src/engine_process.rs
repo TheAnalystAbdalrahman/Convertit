@@ -40,6 +40,13 @@
 //! polling for one or a few local runs at a time. There are no helper threads, no
 //! overlapped I/O and nothing to cancel, so closing a read end releases it completely.
 //!
+//! # Watching a run
+//!
+//! [`run_engine_watched`] also hands each new piece of stdout to a [`Watch`] as soon as it is
+//! read, and asks the watch on every pass whether the run was cancelled. A cancelled run is
+//! stopped and cleaned up like a timed-out one and ends as [`RunError::Cancelled`]. FFmpeg
+//! progress (#15, #16) arrives this way. Cancellation is seen within one polling pass.
+//!
 //! # Not provided
 //!
 //! - A descendant of the engine is not stopped. If one keeps a pipe open, the run cannot
@@ -61,6 +68,22 @@ const POLL_INTERVAL: Duration = Duration::from_millis(10);
 
 /// Budget for cleanup after a run fails: closing the read ends, terminating and reaping.
 pub const CLEANUP_BUDGET: Duration = Duration::from_secs(2);
+
+/// Observes a run while it happens. Both methods are called on the supervising thread.
+pub trait Watch {
+    /// New stdout bytes, in order, right after they are read. They are also kept in
+    /// [`EngineOutput::stdout`], within the same cap.
+    fn stdout(&mut self, _new: &[u8]) {}
+    /// Returning `true` stops the engine; the run ends as [`RunError::Cancelled`].
+    fn cancelled(&self) -> bool {
+        false
+    }
+}
+
+/// A watch that observes nothing.
+pub struct NoWatch;
+
+impl Watch for NoWatch {}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Limits {
@@ -104,6 +127,8 @@ pub enum RunError {
     /// Waiting for, or checking on, the running engine failed.
     Wait(io::ErrorKind),
     TimedOut,
+    /// The watch asked for the run to stop.
+    Cancelled,
     OutputTooLarge,
     /// Reading a pipe failed. Output is never returned as partial success.
     Capture(Stream, io::ErrorKind),
@@ -134,6 +159,7 @@ impl fmt::Display for RunError {
             Self::Spawn(kind) => write!(f, "The media engine could not start ({kind})."),
             Self::Wait(kind) => write!(f, "The media engine could not be monitored ({kind})."),
             Self::TimedOut => f.write_str("The media engine took too long and was stopped."),
+            Self::Cancelled => f.write_str("The media engine was stopped as requested."),
             Self::OutputTooLarge => {
                 f.write_str("The media engine returned too much output and was stopped.")
             }
@@ -169,6 +195,17 @@ pub fn run_engine(
     args: &[OsString],
     limits: &Limits,
 ) -> Result<EngineOutput, RunError> {
+    run_engine_watched(program, args, limits, &mut NoWatch)
+}
+
+/// Like [`run_engine`], and also reports stdout to `watch` as it arrives and stops the
+/// engine when `watch` reports cancellation.
+pub fn run_engine_watched(
+    program: &Path,
+    args: &[OsString],
+    limits: &Limits,
+    watch: &mut dyn Watch,
+) -> Result<EngineOutput, RunError> {
     if !program.is_absolute() {
         return Err(RunError::RelativeProgram);
     }
@@ -179,7 +216,7 @@ pub fn run_engine(
         .checked_add(CLEANUP_BUDGET)
         .and_then(|total| Instant::now().checked_add(total))
         .ok_or(RunError::InvalidLimits)?;
-    native::run(program, args, limits)
+    native::run(program, args, limits, watch)
 }
 
 /// The one rule for ending supervision. `now` must be read after everything reported in
@@ -254,11 +291,16 @@ fn stop(process: &mut impl Stoppable, budget_end: Instant) -> Result<(), RunErro
 
 #[cfg(not(windows))]
 mod native {
-    use super::{EngineOutput, Limits, RunError};
+    use super::{EngineOutput, Limits, RunError, Watch};
     use std::ffi::OsString;
     use std::path::Path;
 
-    pub(super) fn run(_: &Path, _: &[OsString], _: &Limits) -> Result<EngineOutput, RunError> {
+    pub(super) fn run(
+        _: &Path,
+        _: &[OsString],
+        _: &Limits,
+        _: &mut dyn Watch,
+    ) -> Result<EngineOutput, RunError> {
         Err(RunError::Unsupported)
     }
 }
@@ -268,8 +310,8 @@ mod native {
 #[cfg(windows)]
 mod native {
     use super::{
-        CLEANUP_BUDGET, EngineOutput, Limits, POLL_INTERVAL, RunError, Stream, append_capped, stop,
-        verdict,
+        CLEANUP_BUDGET, EngineOutput, Limits, POLL_INTERVAL, RunError, Stream, Watch,
+        append_capped, stop, verdict,
     };
     use std::ffi::OsString;
     use std::hash::{BuildHasher, RandomState};
@@ -304,6 +346,7 @@ mod native {
         program: &Path,
         args: &[OsString],
         limits: &Limits,
+        watch: &mut dyn Watch,
     ) -> Result<EngineOutput, RunError> {
         let (stdout, stdout_writer) = OutputPipe::create(Stream::Stdout, limits.max_stdout)?;
         let (stderr, stderr_writer) = OutputPipe::create(Stream::Stderr, limits.max_stderr)?;
@@ -327,7 +370,7 @@ mod native {
         let outcome = Instant::now()
             .checked_add(limits.timeout)
             .ok_or(RunError::InvalidLimits)
-            .and_then(|deadline| supervise(&mut child, &mut exit, &mut pipes, deadline));
+            .and_then(|deadline| supervise(&mut child, &mut exit, &mut pipes, deadline, watch));
         match outcome {
             Ok(status) => {
                 let [stdout, stderr] = pipes;
@@ -345,13 +388,16 @@ mod native {
     /// Each pass reads at most one chunk from each pipe, checks the engine, and then
     /// applies [`verdict`]. So the deadline is checked every pass, even while the engine
     /// writes without pause. It sleeps only after a pass that read nothing. Records the
-    /// exit status in `exit` once seen.
+    /// exit status in `exit` once seen. New stdout goes to `watch` after each pass, and a
+    /// cancellation it reports is a failure like any other.
     fn supervise(
         child: &mut Child,
         exit: &mut Option<ExitStatus>,
         pipes: &mut [OutputPipe; 2],
         deadline: Instant,
+        watch: &mut dyn Watch,
     ) -> Result<ExitStatus, RunError> {
+        let mut reported = 0;
         loop {
             let mut read_any = false;
             let mut failure = None;
@@ -364,6 +410,14 @@ mod native {
                         break;
                     }
                 }
+            }
+            let stdout = &pipes[0].collected;
+            if stdout.len() > reported {
+                watch.stdout(&stdout[reported..]);
+                reported = stdout.len();
+            }
+            if failure.is_none() && watch.cancelled() {
+                failure = Some(RunError::Cancelled);
             }
             if failure.is_none() && exit.is_none() {
                 match child.try_wait() {
@@ -894,6 +948,78 @@ mod tests {
         let result = run_engine(&cmd(), &args(&["/C", script]), &limits);
         assert_eq!(result.unwrap_err(), RunError::TimedOut);
         assert!(started.elapsed() < limits.timeout + CLEANUP_BUDGET);
+    }
+
+    /// Records stdout as it arrives and cancels once `stop_after` bytes were seen.
+    struct Recorder {
+        seen: Vec<u8>,
+        calls: usize,
+        stop_after: usize,
+    }
+
+    impl Watch for Recorder {
+        fn stdout(&mut self, new: &[u8]) {
+            assert!(!new.is_empty());
+            self.calls += 1;
+            self.seen.extend_from_slice(new);
+        }
+
+        fn cancelled(&self) -> bool {
+            self.seen.len() >= self.stop_after
+        }
+    }
+
+    #[test]
+    fn a_watch_sees_all_stdout_in_order() {
+        let mut watch = Recorder {
+            seen: Vec::new(),
+            calls: 0,
+            stop_after: usize::MAX,
+        };
+        let out = run_engine_watched(
+            &cmd(),
+            &args(&["/C", "echo one& echo two 1>&2& echo three"]),
+            &ROOMY,
+            &mut watch,
+        )
+        .unwrap();
+        assert!(out.status.success());
+        assert_eq!(watch.seen, out.stdout);
+        assert_eq!(String::from_utf8_lossy(&watch.seen), "one\r\nthree\r\n");
+        assert!(watch.calls >= 1);
+    }
+
+    /// A cancelled engine is stopped promptly, long before it would end by itself.
+    #[test]
+    fn cancelling_stops_a_running_engine() {
+        let mut watch = Recorder {
+            seen: Vec::new(),
+            calls: 0,
+            stop_after: 1,
+        };
+        let started = Instant::now();
+        // Prints its first reply quickly, then would run for about 10 more seconds.
+        let result = run_engine_watched(
+            &ping(),
+            &args(&["-n", "11", "127.0.0.1"]),
+            &ROOMY,
+            &mut watch,
+        );
+        assert_eq!(result.unwrap_err(), RunError::Cancelled);
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert!(!watch.seen.is_empty());
+    }
+
+    /// A watch that is already cancelled stops the engine before any result is accepted.
+    #[test]
+    fn cancelling_before_the_first_pass_never_succeeds() {
+        let mut watch = Recorder {
+            seen: Vec::new(),
+            calls: 0,
+            stop_after: 0,
+        };
+        let result = run_engine_watched(&cmd(), &args(&["/C", "exit 0"]), &ROOMY, &mut watch);
+        assert_eq!(result.unwrap_err(), RunError::Cancelled);
     }
 
     #[test]
