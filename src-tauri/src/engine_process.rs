@@ -610,6 +610,24 @@ mod native {
             let rest = drain(&mut pipe).map(|bytes| bytes.len());
             assert_eq!(rest, Ok(READ_CHUNK * 2));
         }
+
+        /// A read error other than "no data" or "broken pipe" is a typed capture failure,
+        /// never end of file or partial success. Reading the write-only end makes one.
+        #[test]
+        fn a_read_error_is_a_capture_failure_not_end_of_file() {
+            let (mut pipe, writer) = OutputPipe::create(Stream::Stderr, 64).unwrap();
+            let read = std::mem::replace(&mut pipe.read, writer);
+            let result = pipe.poll();
+            let writer = std::mem::replace(&mut pipe.read, read);
+            assert!(
+                matches!(result, Err(RunError::Capture(Stream::Stderr, _))),
+                "{result:?}"
+            );
+            assert!(!pipe.ended);
+            assert!(pipe.collected.is_empty());
+            drop(writer);
+            drop(pipe);
+        }
     }
 }
 
@@ -837,13 +855,29 @@ mod tests {
             max_stderr: 1024 * 1024,
             ..ROOMY
         };
-        // Each line is 12 bytes with CRLF, so 240,000 bytes per stream.
-        let script = "for /L %i in (1,1,20000) do @(echo 0123456789& 1>&2 echo 0123456789)";
-        let out = run_engine(&cmd(), &args(&["/C", script]), &limits).unwrap();
+        // One buffered write of 240,000 bytes per stream; far faster than a cmd echo loop.
+        let powershell = cmd()
+            .with_file_name("WindowsPowerShell")
+            .join("v1.0")
+            .join("powershell.exe");
+        let script = "$bytes=[Text.Encoding]::ASCII.GetBytes('a'*240000); [Console]::OpenStandardOutput().Write($bytes,0,$bytes.Length); $bytes=[Text.Encoding]::ASCII.GetBytes('b'*240000); [Console]::OpenStandardError().Write($bytes,0,$bytes.Length)";
+        let out = run_engine(
+            &powershell,
+            &args(&[
+                "-NoLogo",
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                script,
+            ]),
+            &limits,
+        )
+        .unwrap();
         assert!(out.status.success());
         assert_eq!(out.stdout.len(), 240_000);
         assert_eq!(out.stderr.len(), 240_000);
-        assert!(out.stdout.chunks(12).all(|line| line == b"0123456789\r\n"));
+        assert!(out.stdout.iter().all(|&byte| byte == b'a'));
+        assert!(out.stderr.iter().all(|&byte| byte == b'b'));
     }
 
     /// An engine that writes without pause still meets the deadline.
