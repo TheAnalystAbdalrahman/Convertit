@@ -315,7 +315,7 @@ function App() {
           <InputPicker desktop={desktop} ready={ready} onDropNotice={setDropNotice} />
         </div>
         <div hidden={!isRename}>
-          <RenameWorkspace desktop={desktop} />
+          <RenameWorkspace desktop={desktop} visible={isRename} />
         </div>
         <p className="drop-notice" role="status">
           {dropNotice}

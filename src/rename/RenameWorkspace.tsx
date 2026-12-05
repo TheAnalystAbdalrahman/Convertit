@@ -1,5 +1,5 @@
 import { invoke } from '@tauri-apps/api/core';
-import { useEffect, useId, useRef, useState, type KeyboardEvent } from 'react';
+import { useEffect, useId, useLayoutEffect, useRef, useState, type KeyboardEvent } from 'react';
 import {
   applyHint,
   clampWhole,
@@ -166,11 +166,19 @@ function RuleFields({ rule, onChange }: { rule: RuleDraft; onChange: (rule: Rule
 }
 
 /** A keyboard-navigable, virtualized preview table. Only visible rows are rendered. */
-export function PreviewTable({ preview }: { preview: Preview }) {
+export function PreviewTable({ preview, visible = true }: { preview: Preview; visible?: boolean }) {
   const baseId = useId();
   const viewport = useRef<HTMLDivElement>(null);
   const [scrollTop, setScrollTop] = useState(0);
   const [active, setActive] = useState(0);
+
+  // Hiding the workspace resets the element's scroll position without a scroll event, so
+  // restore the remembered position when it is shown again; otherwise the window is blank.
+  useLayoutEffect(() => {
+    const element = viewport.current;
+    if (visible && element && element.scrollTop !== scrollTop) element.scrollTop = scrollTop;
+    // Only on becoming visible: scrolling itself keeps the two in step.
+  }, [visible]);
   const count = preview.rows.length;
   const current = Math.min(active, Math.max(0, count - 1));
   const { start, end } = visibleWindow(scrollTop, VIEWPORT_HEIGHT, ROW_HEIGHT, count);
@@ -253,7 +261,7 @@ export function PreviewTable({ preview }: { preview: Preview }) {
   );
 }
 
-export function RenameWorkspace({ desktop }: { desktop: boolean }) {
+export function RenameWorkspace({ desktop, visible = true }: { desktop: boolean; visible?: boolean }) {
   const [rules, setRules] = useState<RuleDraft[]>([defaultRule('replace')]);
   const [addKind, setAddKind] = useState<RuleKind>('prefix');
   const [selectionVersion, setSelectionVersion] = useState(0);
@@ -300,10 +308,14 @@ export function RenameWorkspace({ desktop }: { desktop: boolean }) {
       } else {
         const files = `${outcome.count} file${outcome.count === 1 ? '' : 's'}`;
         setStatus(`${files} chosen.${outcome.skipped ? ` ${outcome.skipped}.` : ''}`);
+        // The old rows describe other files: hide them until the new preview arrives.
+        setPreview(null);
+        setPreviewError('');
         setSelectionVersion((version) => version + 1);
       }
     } catch (error) {
-      setStatus(`${errorText(error, 'Could not choose files.')} Previous files kept.`);
+      const kept = selectionVersion ? ' Previous files kept.' : '';
+      setStatus(`${errorText(error, 'Could not choose files.')}${kept}`);
     } finally {
       setPicking(false);
     }
@@ -413,7 +425,9 @@ export function RenameWorkspace({ desktop }: { desktop: boolean }) {
           {previewError ||
             (preview
               ? summaryText(preview.rows)
-              : 'Choose files to see their new names here. Nothing is renamed yet.')}
+              : selectionVersion
+                ? 'Updating the preview…'
+                : 'Choose files to see their new names here. Nothing is renamed yet.')}
         </p>
         {preview && preview.unlistedFolders > 0 && (
           <p className="warning">
@@ -423,7 +437,7 @@ export function RenameWorkspace({ desktop }: { desktop: boolean }) {
         )}
         {preview && preview.rows.length > 0 && (
           // A new selection starts at the top with the first row active.
-          <PreviewTable key={selectionVersion} preview={preview} />
+          <PreviewTable key={selectionVersion} preview={preview} visible={visible} />
         )}
         <div className="row">
           <button type="button" className="btn" disabled>

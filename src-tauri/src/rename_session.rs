@@ -452,7 +452,7 @@ mod tests {
         assert_eq!(out.rows[1].proposed, "new b.txt");
         assert!(!out.can_apply);
 
-        // A swap needs staged renames and does not block Apply.
+        // Renaming `a.txt` alone to `b.txt` collides with the unselected `b.txt`.
         let swap = vec![Rule::Replace {
             find: "a".into(),
             replace: "b".into(),

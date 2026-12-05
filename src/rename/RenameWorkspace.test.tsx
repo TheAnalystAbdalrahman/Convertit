@@ -136,3 +136,43 @@ test('a new selection resets the table and a failed preview hides the old one', 
   assert.strictEqual(container.querySelector('[role="grid"]'), null);
   assert.ok(container.textContent?.includes('The preview failed.'));
 });
+
+test('returning to a hidden table restores its scroll position', () => {
+  const list = preview(rows(500));
+  act(() => root.render(<PreviewTable preview={list} visible />));
+  press('End');
+  const kept = body().scrollTop;
+  act(() => root.render(<PreviewTable preview={list} visible={false} />));
+  // Hiding with display: none drops the scroll position without a scroll event.
+  body().scrollTop = 0;
+  act(() => root.render(<PreviewTable preview={list} visible />));
+  assert.strictEqual(body().scrollTop, kept);
+  assert.ok(selected(), 'the active row is rendered again');
+});
+
+test('a new selection hides the old rows until its preview arrives', async () => {
+  act(() => root.render(<RenameWorkspace desktop />));
+  await choose(preview(rows(500)));
+  invoke.mockImplementation(async (command: string) =>
+    command === 'choose_rename_files'
+      ? { kind: 'chosen', count: 5, skipped: null }
+      : new Promise(() => {}),
+  );
+  const button = [...container.querySelectorAll('button')].find(
+    (item) => item.textContent === 'Choose files',
+  )!;
+  await act(async () => button.click());
+  assert.strictEqual(container.querySelector('[role="grid"]'), null);
+  assert.ok(container.textContent?.includes('Updating the preview…'));
+});
+
+test('a failed first pick does not claim earlier files were kept', async () => {
+  invoke.mockRejectedValue('No files could be used. 1 not on a local drive.');
+  act(() => root.render(<RenameWorkspace desktop />));
+  const button = [...container.querySelectorAll('button')].find(
+    (item) => item.textContent === 'Choose files',
+  )!;
+  await act(async () => button.click());
+  assert.ok(container.textContent?.includes('1 not on a local drive.'));
+  assert.ok(!container.textContent?.includes('Previous files kept'));
+});
