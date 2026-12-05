@@ -17,8 +17,7 @@ const MAX_CODEC_LEN: usize = 64;
 const MAX_LANGUAGE_LEN: usize = 16;
 const MAX_CONTAINER_LEN: usize = 256;
 
-const SHOW_ENTRIES: &str =
-    "format=format_name,duration:stream=index,codec_type,codec_name,channels:stream_tags=language";
+const SHOW_ENTRIES: &str = "format=format_name,duration:stream=index,codec_type,codec_name,channels,duration:stream_tags=language";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProbeError {
@@ -97,6 +96,8 @@ pub struct StreamInfo {
     pub channels: Option<u32>,
     /// ISO 639 language tag; `None` when missing or `und` (undetermined).
     pub language: Option<String>,
+    /// The stream's own length, which can differ from the file's.
+    pub duration_seconds: Option<f64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -129,6 +130,7 @@ struct RawStream {
     codec_type: Option<String>,
     codec_name: Option<String>,
     channels: Option<u32>,
+    duration: Option<String>,
     #[serde(default)]
     tags: RawTags,
 }
@@ -177,6 +179,7 @@ pub fn parse_probe_output(stdout: &[u8]) -> Result<MediaInfo, ProbeError> {
             channels: stream.channels.filter(|&channels| channels > 0),
             language: bounded(stream.tags.language, MAX_LANGUAGE_LEN)
                 .filter(|language| !language.eq_ignore_ascii_case("und")),
+            duration_seconds: stream.duration.as_deref().and_then(parse_duration),
         });
     }
 
@@ -227,7 +230,7 @@ mod tests {
             { "index": 1, "codec_name": "aac", "codec_type": "audio", "channels": 1,
                 "tags": { "language": "und" } },
             { "index": 2, "codec_name": "aac", "codec_type": "audio", "channels": 2,
-                "tags": { "language": "und" } }
+                "duration": "0.998000", "tags": { "language": "und" } }
         ],
         "format": { "format_name": "mov,mp4,m4a,3gp,3g2,mj2", "duration": "1.000000" }
     }"#;
@@ -242,6 +245,8 @@ mod tests {
             .map(|s| (s.index, s.channels))
             .collect();
         assert_eq!(audio, [(1, Some(1)), (2, Some(2))]);
+        assert_eq!(info.streams[1].duration_seconds, None);
+        assert_eq!(info.streams[2].duration_seconds, Some(0.998));
         assert!(info.streams.iter().all(|s| s.language.is_none()));
         assert_eq!(info.streams[0].kind, StreamKind::Video);
     }

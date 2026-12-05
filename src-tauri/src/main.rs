@@ -28,6 +28,9 @@ mod output_file;
 // Inspection (#14) and conversion (#15) start the verified engine found here.
 #[cfg_attr(not(test), allow(dead_code))]
 mod engine_locator;
+// Conversion jobs (#15, #17) plan, follow and check FFmpeg runs with this module.
+#[cfg_attr(not(test), allow(dead_code))]
+mod media_convert;
 
 const MAIN_WINDOW: &str = "main";
 const BUSY: &str = "Wait until the file dialog is closed and earlier files have been checked.";
