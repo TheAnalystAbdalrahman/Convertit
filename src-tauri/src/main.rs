@@ -16,9 +16,8 @@ mod media_probe;
 // Conversion jobs start using the planner when output reservation lands (#8, #15).
 #[cfg_attr(not(test), allow(dead_code))]
 mod output_path;
-// The Rename workspace starts using the preview engine in the UI PR for #11.
-#[cfg_attr(not(test), allow(dead_code))]
 mod rename_preview;
+mod rename_session;
 // Probing (#14) and conversion jobs (#15, #16) run their engine through this module.
 #[cfg_attr(not(test), allow(dead_code))]
 mod engine_process;
@@ -393,12 +392,15 @@ fn main() -> Result<(), tauri::Error> {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .manage(InputSelection::default())
+        .manage(rename_session::RenameSelection::default())
         .on_window_event(on_window_event)
         .invoke_handler(tauri::generate_handler![
             get_app_info,
             choose_input_files,
             set_input_workspace,
-            watch_input_drops
+            watch_input_drops,
+            rename_session::choose_rename_files,
+            rename_session::preview_renames
         ])
         .run(tauri::generate_context!())
 }
