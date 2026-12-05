@@ -1,22 +1,66 @@
-//! Runs a verified local engine (FFprobe, later FFmpeg) with hard limits (#14, #16).
+//! Runs a verified local engine (FFprobe, later FFmpeg) with bounded time and output (#14, #16).
 //!
-//! The caller supplies an absolute program path and a fixed argument vector; nothing
-//! here comes from the webview. A run ends in one of three ways: the engine exits,
-//! the time limit passes, or its output grows past the cap. In the last two cases
-//! the process is killed and reaped before returning, so no engine is left running.
+//! The caller supplies an absolute program path and a fixed argument vector. Nothing here
+//! comes from the webview, and no shell is involved. Stdin is closed, both pipes are read
+//! in turn on the calling thread, output exactly at a cap is kept, and a nonzero exit is
+//! returned as `Ok` with that status.
+//!
+//! # Supported process scope
+//!
+//! The runner supervises one process: the direct child it starts. It is meant for engines
+//! that start no processes of their own. That is the expected behaviour of FFprobe and FFmpeg
+//! with Convertit's fixed arguments, but it must still be confirmed with the approved builds.
+//! Containing a process tree needs a Job Object in place before the engine's first
+//! instruction. That is a separate change.
+//!
+//! # Time
+//!
+//! - The limit, `limits.timeout`, starts once the engine process has been created. Creating
+//!   the pipes and the process is not part of it.
+//! - A result counts only if it is observed before the deadline. The runner first checks
+//!   the pipes and the engine, then reads the clock. If that reading is at or past the
+//!   deadline, the run is [`RunError::TimedOut`], whatever was observed. So a zero limit
+//!   always times out.
+//! - Success means the engine exited and both pipes reached end of file within their caps.
+//! - The deadline is checked on every pass of the polling loop, including while the engine
+//!   writes without pause, because each pass reads at most one bounded chunk per pipe.
+//! - Any failure after the engine starts is followed by cleanup with its own budget,
+//!   [`CLEANUP_BUDGET`]. Cleanup closes the read ends at once, then terminates and reaps the
+//!   engine. A call therefore returns within about `limits.timeout + CLEANUP_BUDGET`. A
+//!   failed termination, a failed reap, and an engine still running after the budget are
+//!   each reported as a separate error, in place of the original cause.
+//!
+//! # Output pipes
+//!
+//! Each stream gets a local byte-mode named pipe created for one run. The engine gets a
+//! write end for ordinary synchronous I/O. This process keeps the only handle to the read
+//! end, created in nonblocking-wait mode (`PIPE_NOWAIT`). The calling thread polls both read
+//! ends with synchronous `ReadFile` calls, which return at once when nothing is ready, and
+//! sleeps for [`POLL_INTERVAL`] only after a pass that read nothing. This is periodic
+//! polling for one or a few local runs at a time. There are no helper threads, no
+//! overlapped I/O and nothing to cancel, so closing a read end releases it completely.
+//!
+//! # Not provided
+//!
+//! - A descendant of the engine is not stopped. If one keeps a pipe open, the run cannot
+//!   reach end of file and ends as [`RunError::TimedOut`]. Cleanup still closes the read
+//!   end, so the descendant then sees a broken pipe. Nothing of the run is left waiting on
+//!   it.
+//! - If Convertit itself ends mid-run, the engine keeps running until it exits on its own.
 
 use std::ffi::OsString;
 use std::fmt;
-use std::io::{self, Read};
+use std::io;
 use std::path::Path;
-use std::process::{Child, Command, ExitStatus, Stdio};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::thread::{self, JoinHandle};
+use std::process::{Child, ExitStatus};
+use std::thread;
 use std::time::{Duration, Instant};
 
+/// How long to sleep after a pass that found nothing to do.
 const POLL_INTERVAL: Duration = Duration::from_millis(10);
-const READ_CHUNK: usize = 8 * 1024;
+
+/// Budget for cleanup after a run fails: closing the read ends, terminating and reaping.
+pub const CLEANUP_BUDGET: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Limits {
@@ -33,20 +77,59 @@ pub struct EngineOutput {
     pub stderr: Vec<u8>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Stream {
+    Stdout,
+    Stderr,
+}
+
+impl fmt::Display for Stream {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Stdout => "output",
+            Self::Stderr => "error output",
+        })
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RunError {
     /// Engine paths must be absolute, verified paths.
     RelativeProgram,
+    /// The timeout plus the cleanup budget cannot be represented.
+    InvalidLimits,
+    /// The output pipes could not be created.
+    Pipe(io::ErrorKind),
     Spawn(io::ErrorKind),
+    /// Waiting for, or checking on, the running engine failed.
     Wait(io::ErrorKind),
     TimedOut,
     OutputTooLarge,
+    /// Reading a pipe failed. Output is never returned as partial success.
+    Capture(Stream, io::ErrorKind),
+    /// Termination failed, and the engine was not seen to exit within the budget.
+    /// It may still be running.
+    Terminate(io::ErrorKind),
+    /// Termination was requested, but the exit status could not be collected.
+    Reap(io::ErrorKind),
+    /// Termination was reported, but the engine was not seen to exit within the budget.
+    StillRunning,
+    /// This platform has no runner yet.
+    #[cfg(not(windows))]
+    Unsupported,
 }
 
 impl fmt::Display for RunError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::RelativeProgram => f.write_str("The media engine path is not absolute."),
+            Self::InvalidLimits => f.write_str("The media engine time limit is too large."),
+            Self::Pipe(kind) => {
+                write!(
+                    f,
+                    "The media engine output could not be connected ({kind})."
+                )
+            }
             Self::Spawn(io::ErrorKind::NotFound) => f.write_str("The media engine is missing."),
             Self::Spawn(kind) => write!(f, "The media engine could not start ({kind})."),
             Self::Wait(kind) => write!(f, "The media engine could not be monitored ({kind})."),
@@ -54,6 +137,24 @@ impl fmt::Display for RunError {
             Self::OutputTooLarge => {
                 f.write_str("The media engine returned too much output and was stopped.")
             }
+            Self::Capture(stream, kind) => {
+                write!(f, "Reading the media engine {stream} failed ({kind}).")
+            }
+            Self::Terminate(kind) => {
+                write!(
+                    f,
+                    "The media engine could not be stopped ({kind}) and may still run."
+                )
+            }
+            Self::Reap(kind) => {
+                write!(
+                    f,
+                    "The media engine exit could not be confirmed after stopping ({kind})."
+                )
+            }
+            Self::StillRunning => f.write_str("The media engine did not exit after being stopped."),
+            #[cfg(not(windows))]
+            Self::Unsupported => f.write_str("Media engines cannot run on this platform yet."),
         }
     }
 }
@@ -61,6 +162,8 @@ impl fmt::Display for RunError {
 impl std::error::Error for RunError {}
 
 /// Runs `program` with `args`, enforcing `limits`. Stdin is closed.
+///
+/// See the module documentation for the supported process scope and time bound.
 pub fn run_engine(
     program: &Path,
     args: &[OsString],
@@ -69,103 +172,574 @@ pub fn run_engine(
     if !program.is_absolute() {
         return Err(RunError::RelativeProgram);
     }
-    let mut command = Command::new(program);
-    command
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        // Keeps a console window from flashing up behind the GUI app.
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        command.creation_flags(CREATE_NO_WINDOW);
-    }
-    let mut child = command
-        .spawn()
-        .map_err(|error| RunError::Spawn(error.kind()))?;
-
-    let over_limit = Arc::new(AtomicBool::new(false));
-    let stdout = child
-        .stdout
-        .take()
-        .map(|pipe| read_bounded(pipe, limits.max_stdout, Arc::clone(&over_limit)));
-    let stderr = child
-        .stderr
-        .take()
-        .map(|pipe| read_bounded(pipe, limits.max_stderr, Arc::clone(&over_limit)));
-
-    let outcome = wait_with_deadline(&mut child, limits.timeout, &over_limit);
-    if outcome.is_err() {
-        // Kill, then wait so the process is reaped and its pipes close.
-        let _ = child.kill();
-        let _ = child.wait();
-    }
-    let stdout = join(stdout);
-    let stderr = join(stderr);
-    let status = outcome?;
-    if over_limit.load(Ordering::Acquire) {
-        return Err(RunError::OutputTooLarge);
-    }
-    Ok(EngineOutput {
-        status,
-        stdout,
-        stderr,
-    })
+    // Reject limits whose deadline plus cleanup budget cannot be represented, before
+    // anything is created.
+    limits
+        .timeout
+        .checked_add(CLEANUP_BUDGET)
+        .and_then(|total| Instant::now().checked_add(total))
+        .ok_or(RunError::InvalidLimits)?;
+    native::run(program, args, limits)
 }
 
-fn wait_with_deadline(
-    child: &mut Child,
-    timeout: Duration,
-    over_limit: &AtomicBool,
-) -> Result<ExitStatus, RunError> {
-    let deadline = Instant::now() + timeout;
+/// The one rule for ending supervision. `now` must be read after everything reported in
+/// `failure` and `finished` was observed. Nothing observed at or past the deadline is
+/// accepted, so a zero limit always times out.
+fn verdict(
+    failure: Option<RunError>,
+    finished: Option<ExitStatus>,
+    now: Instant,
+    deadline: Instant,
+) -> Option<Result<ExitStatus, RunError>> {
+    if now >= deadline {
+        return Some(Err(RunError::TimedOut));
+    }
+    match failure {
+        Some(failure) => Some(Err(failure)),
+        None => finished.map(Ok),
+    }
+}
+
+/// Appends `chunk` unless that would exceed `limit`. Output exactly at the cap is kept.
+/// Returns `false` on overflow. Callers keep `collected.len() <= limit`.
+fn append_capped(collected: &mut Vec<u8>, chunk: &[u8], limit: usize) -> bool {
+    if chunk.len() > limit.saturating_sub(collected.len()) {
+        return false;
+    }
+    collected.extend_from_slice(chunk);
+    true
+}
+
+/// The two process operations used for cleanup, so their failures can be tested.
+trait Stoppable {
+    fn kill(&mut self) -> io::Result<()>;
+    fn try_wait(&mut self) -> io::Result<Option<ExitStatus>>;
+}
+
+impl Stoppable for Child {
+    fn kill(&mut self) -> io::Result<()> {
+        Child::kill(self)
+    }
+
+    fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
+        Child::try_wait(self)
+    }
+}
+
+/// Terminates the process and waits until `budget_end` for its exit status. It never
+/// waits without a bound.
+fn stop(process: &mut impl Stoppable, budget_end: Instant) -> Result<(), RunError> {
+    let killed = process.kill().map_err(|error| error.kind());
     loop {
-        if over_limit.load(Ordering::Acquire) {
-            return Err(RunError::OutputTooLarge);
-        }
-        match child.try_wait() {
-            Ok(Some(status)) => return Ok(status),
-            Ok(None) if Instant::now() >= deadline => return Err(RunError::TimedOut),
-            Ok(None) => thread::sleep(POLL_INTERVAL),
-            Err(error) => return Err(RunError::Wait(error.kind())),
-        }
-    }
-}
-
-/// Reads a pipe on its own thread so neither pipe can fill up and block the engine.
-/// Past `limit` it flags the run and stops reading; the engine is then killed.
-fn read_bounded(
-    mut pipe: impl Read + Send + 'static,
-    limit: usize,
-    over_limit: Arc<AtomicBool>,
-) -> JoinHandle<Vec<u8>> {
-    thread::spawn(move || {
-        let mut collected = Vec::new();
-        let mut chunk = [0u8; READ_CHUNK];
-        loop {
-            match pipe.read(&mut chunk) {
-                Ok(0) => break,
-                Ok(read) if collected.len() + read > limit => {
-                    over_limit.store(true, Ordering::Release);
-                    break;
-                }
-                Ok(read) => collected.extend_from_slice(&chunk[..read]),
-                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-                Err(_) => break,
+        match process.try_wait() {
+            Ok(Some(_)) => return Ok(()),
+            Ok(None) => {}
+            Err(error) => {
+                return Err(match killed {
+                    Err(kind) => RunError::Terminate(kind),
+                    Ok(()) => RunError::Reap(error.kind()),
+                });
             }
         }
-        collected
-    })
+        let now = Instant::now();
+        if now >= budget_end {
+            return Err(match killed {
+                Err(kind) => RunError::Terminate(kind),
+                Ok(()) => RunError::StillRunning,
+            });
+        }
+        thread::sleep(POLL_INTERVAL.min(budget_end - now));
+    }
 }
 
-fn join(reader: Option<JoinHandle<Vec<u8>>>) -> Vec<u8> {
-    reader
-        .and_then(|handle| handle.join().ok())
-        .unwrap_or_default()
+#[cfg(not(windows))]
+mod native {
+    use super::{EngineOutput, Limits, RunError};
+    use std::ffi::OsString;
+    use std::path::Path;
+
+    pub(super) fn run(_: &Path, _: &[OsString], _: &Limits) -> Result<EngineOutput, RunError> {
+        Err(RunError::Unsupported)
+    }
 }
 
+/// The engine runs as a direct child. Its output goes to named pipes whose read ends are in
+/// nonblocking-wait mode and are polled with synchronous reads on the calling thread.
+#[cfg(windows)]
+mod native {
+    use super::{
+        CLEANUP_BUDGET, EngineOutput, Limits, POLL_INTERVAL, RunError, Stream, append_capped, stop,
+        verdict,
+    };
+    use std::ffi::OsString;
+    use std::hash::{BuildHasher, RandomState};
+    use std::io;
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use std::os::windows::process::CommandExt;
+    use std::path::Path;
+    use std::process::{Child, Command, ExitStatus, Stdio};
+    use std::ptr;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::thread;
+    use std::time::Instant;
+
+    use windows_sys::Win32::Foundation::{
+        ERROR_BROKEN_PIPE, ERROR_NO_DATA, GENERIC_WRITE, GetLastError, HANDLE, INVALID_HANDLE_VALUE,
+    };
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, FILE_FLAG_FIRST_PIPE_INSTANCE, OPEN_EXISTING, PIPE_ACCESS_INBOUND, ReadFile,
+    };
+    use windows_sys::Win32::System::Pipes::{
+        CreateNamedPipeW, PIPE_NOWAIT, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS,
+        PIPE_TYPE_BYTE,
+    };
+    use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
+
+    /// The most read from one pipe in one pass.
+    const READ_CHUNK: usize = 8 * 1024;
+    /// Inbound buffer size requested for each pipe.
+    const PIPE_BUFFER: u32 = 64 * 1024;
+
+    pub(super) fn run(
+        program: &Path,
+        args: &[OsString],
+        limits: &Limits,
+    ) -> Result<EngineOutput, RunError> {
+        let (stdout, stdout_writer) = OutputPipe::create(Stream::Stdout, limits.max_stdout)?;
+        let (stderr, stderr_writer) = OutputPipe::create(Stream::Stderr, limits.max_stderr)?;
+        let mut pipes = [stdout, stderr];
+
+        let mut command = Command::new(program);
+        command
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::from(stdout_writer))
+            .stderr(Stdio::from(stderr_writer))
+            // Keeps a console window from flashing up behind the GUI app.
+            .creation_flags(CREATE_NO_WINDOW);
+        let spawned = command.spawn();
+        // Close this process's write ends, so end of file follows the engine's own exit.
+        drop(command);
+        let mut child = spawned.map_err(|error| RunError::Spawn(error.kind()))?;
+
+        // The limit starts now that the engine exists.
+        let mut exit = None;
+        let outcome = Instant::now()
+            .checked_add(limits.timeout)
+            .ok_or(RunError::InvalidLimits)
+            .and_then(|deadline| supervise(&mut child, &mut exit, &mut pipes, deadline));
+        match outcome {
+            Ok(status) => {
+                let [stdout, stderr] = pipes;
+                Ok(EngineOutput {
+                    status,
+                    stdout: stdout.collected,
+                    stderr: stderr.collected,
+                })
+            }
+            Err(cause) => Err(clean_up(&mut child, exit.is_some(), pipes, cause)),
+        }
+    }
+
+    /// Waits for the engine to exit and both pipes to end, or for the first failure.
+    /// Each pass reads at most one chunk from each pipe, checks the engine, and then
+    /// applies [`verdict`]. So the deadline is checked every pass, even while the engine
+    /// writes without pause. It sleeps only after a pass that read nothing. Records the
+    /// exit status in `exit` once seen.
+    fn supervise(
+        child: &mut Child,
+        exit: &mut Option<ExitStatus>,
+        pipes: &mut [OutputPipe; 2],
+        deadline: Instant,
+    ) -> Result<ExitStatus, RunError> {
+        loop {
+            let mut read_any = false;
+            let mut failure = None;
+            for pipe in pipes.iter_mut() {
+                match pipe.poll() {
+                    Ok(Poll::Read) => read_any = true,
+                    Ok(Poll::Empty | Poll::Ended) => {}
+                    Err(error) => {
+                        failure = Some(error);
+                        break;
+                    }
+                }
+            }
+            if failure.is_none() && exit.is_none() {
+                match child.try_wait() {
+                    Ok(status) => *exit = status,
+                    Err(error) => failure = Some(RunError::Wait(error.kind())),
+                }
+            }
+            let finished = exit.filter(|_| pipes.iter().all(|pipe| pipe.ended));
+            let now = Instant::now();
+            if let Some(outcome) = verdict(failure, finished, now, deadline) {
+                return outcome;
+            }
+            if !read_any {
+                // `verdict` returned nothing, so `now` is before the deadline.
+                thread::sleep(POLL_INTERVAL.min(deadline - now));
+            }
+        }
+    }
+
+    /// Cleanup after a failure, within its own budget. The read ends are closed first, so
+    /// a writer still holding a pipe gets a broken pipe instead of blocking. The engine is
+    /// then terminated and reaped, unless its exit was already seen. A termination or reap
+    /// failure takes precedence over `cause`, because the engine may still be running.
+    fn clean_up(
+        child: &mut Child,
+        exited: bool,
+        pipes: [OutputPipe; 2],
+        cause: RunError,
+    ) -> RunError {
+        let now = Instant::now();
+        let budget_end = now.checked_add(CLEANUP_BUDGET).unwrap_or(now);
+        drop(pipes);
+        let stopped = if exited {
+            Ok(())
+        } else {
+            stop(child, budget_end)
+        };
+        stopped.err().unwrap_or(cause)
+    }
+
+    fn error_kind(code: u32) -> io::ErrorKind {
+        io::Error::from_raw_os_error(code as i32).kind()
+    }
+
+    /// Takes ownership of a handle just returned by a Win32 call, or returns that call's error.
+    fn owned(handle: HANDLE) -> io::Result<OwnedHandle> {
+        if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: the handle was just returned open by a Win32 call, and nothing else owns it.
+        Ok(unsafe { OwnedHandle::from_raw_handle(handle) })
+    }
+
+    /// A fresh local pipe name that is hard to guess, as NUL-terminated UTF-16.
+    fn pipe_name() -> Vec<u16> {
+        static SERIAL: AtomicU64 = AtomicU64::new(0);
+        let serial = SERIAL.fetch_add(1, Ordering::Relaxed);
+        let salt = RandomState::new().hash_one(serial);
+        let process = std::process::id();
+        let name = format!(r"\\.\pipe\convertit-engine-{process}-{serial}-{salt:016x}");
+        name.encode_utf16().chain([0]).collect()
+    }
+
+    /// What one poll of a pipe found.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Poll {
+        /// Bytes were read and kept.
+        Read,
+        /// Nothing was ready.
+        Empty,
+        /// The write end closed and everything written was read.
+        Ended,
+    }
+
+    /// One output stream: the read end of its pipe and the bytes read so far.
+    struct OutputPipe {
+        stream: Stream,
+        limit: usize,
+        collected: Vec<u8>,
+        ended: bool,
+        /// The only handle to the read end. It is in nonblocking-wait mode and never has
+        /// overlapped I/O, so dropping it closes it at once and leaves nothing behind.
+        read: OwnedHandle,
+    }
+
+    impl OutputPipe {
+        /// Creates the pipe for one stream. Returns the read side and the engine's write end.
+        fn create(stream: Stream, limit: usize) -> Result<(Self, OwnedHandle), RunError> {
+            let failed = |error: io::Error| RunError::Pipe(error.kind());
+            let name = pipe_name();
+            // SAFETY: `name` is NUL-terminated UTF-16 that outlives the call. Null security
+            // attributes give a handle that is not inherited. FILE_FLAG_FIRST_PIPE_INSTANCE
+            // makes the call fail if the name already exists. With one instance allowed,
+            // no other client can connect once ours has. PIPE_NOWAIT applies to this read end
+            // only. The write end opened below is in the default blocking-wait mode.
+            let read = owned(unsafe {
+                CreateNamedPipeW(
+                    name.as_ptr(),
+                    PIPE_ACCESS_INBOUND | FILE_FLAG_FIRST_PIPE_INSTANCE,
+                    PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_NOWAIT | PIPE_REJECT_REMOTE_CLIENTS,
+                    1,
+                    0,
+                    PIPE_BUFFER,
+                    0,
+                    ptr::null(),
+                )
+            })
+            .map_err(failed)?;
+            // SAFETY: as above. The write end is opened for ordinary synchronous I/O, as
+            // the engine expects. It is not inherited. The standard library duplicates it as
+            // inheritable only for the spawn.
+            let writer = owned(unsafe {
+                CreateFileW(
+                    name.as_ptr(),
+                    GENERIC_WRITE,
+                    0,
+                    ptr::null(),
+                    OPEN_EXISTING,
+                    0,
+                    ptr::null_mut(),
+                )
+            })
+            .map_err(failed)?;
+            let pipe = Self {
+                stream,
+                limit,
+                collected: Vec::new(),
+                ended: false,
+                read,
+            };
+            Ok((pipe, writer))
+        }
+
+        /// Reads at most one chunk. The read is synchronous, and it returns at once because
+        /// the read end is in nonblocking-wait mode: with nothing written yet, ReadFile fails
+        /// with ERROR_NO_DATA. Once the write end has closed and everything written was
+        /// read, it fails with ERROR_BROKEN_PIPE, which is end of file.
+        fn poll(&mut self) -> Result<Poll, RunError> {
+            if self.ended {
+                return Ok(Poll::Ended);
+            }
+            let mut buffer = [0u8; READ_CHUNK];
+            let mut count = 0u32;
+            // SAFETY: the handle is open and was not opened for overlapped I/O, so a null
+            // OVERLAPPED makes this a synchronous read that has finished when the call
+            // returns. `buffer` holds READ_CHUNK bytes and `count` is a valid out-parameter.
+            let read = unsafe {
+                ReadFile(
+                    self.read.as_raw_handle(),
+                    buffer.as_mut_ptr(),
+                    READ_CHUNK as u32,
+                    &mut count,
+                    ptr::null_mut(),
+                )
+            };
+            if read == 0 {
+                // SAFETY: reads this thread's last error, which ReadFile has just set.
+                return match unsafe { GetLastError() } {
+                    ERROR_NO_DATA => Ok(Poll::Empty),
+                    ERROR_BROKEN_PIPE => {
+                        self.ended = true;
+                        Ok(Poll::Ended)
+                    }
+                    code => Err(RunError::Capture(self.stream, error_kind(code))),
+                };
+            }
+            // A successful read of zero bytes is not end of file on a pipe.
+            let chunk = &buffer[..(count as usize).min(READ_CHUNK)];
+            if chunk.is_empty() {
+                return Ok(Poll::Empty);
+            }
+            if append_capped(&mut self.collected, chunk, self.limit) {
+                Ok(Poll::Read)
+            } else {
+                Err(RunError::OutputTooLarge)
+            }
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use std::fs::File;
+        use std::io::Write;
+        use std::time::Duration;
+
+        /// Polls until the pipe ends or fails, sleeping between empty polls.
+        fn drain(pipe: &mut OutputPipe) -> Result<Vec<u8>, RunError> {
+            let give_up = Instant::now() + Duration::from_secs(5);
+            loop {
+                match pipe.poll()? {
+                    Poll::Ended => return Ok(std::mem::take(&mut pipe.collected)),
+                    Poll::Read => {}
+                    Poll::Empty => thread::sleep(POLL_INTERVAL),
+                }
+                assert!(Instant::now() < give_up, "the pipe did not end");
+            }
+        }
+
+        #[test]
+        fn reads_to_end_of_file_with_an_exact_cap() {
+            for (limit, expected) in [(3, Ok(b"abc".to_vec())), (2, Err(RunError::OutputTooLarge))]
+            {
+                let (mut pipe, writer) = OutputPipe::create(Stream::Stdout, limit).unwrap();
+                // The temporary `File` closes the write end at the end of the statement.
+                File::from(writer).write_all(b"abc").unwrap();
+                assert_eq!(drain(&mut pipe), expected, "limit {limit}");
+            }
+        }
+
+        #[test]
+        fn a_closed_silent_writer_is_end_of_file() {
+            let (mut pipe, writer) = OutputPipe::create(Stream::Stdout, 0).unwrap();
+            drop(writer);
+            assert_eq!(drain(&mut pipe), Ok(Vec::new()));
+        }
+
+        /// The test holds the write end open and silent, like a producer that never ends.
+        /// Every poll must return at once, and closing the read end must break the pipe.
+        #[test]
+        fn a_held_open_silent_writer_never_blocks_a_poll() {
+            let (mut pipe, writer) = OutputPipe::create(Stream::Stderr, 64).unwrap();
+            let started = Instant::now();
+            for _ in 0..100 {
+                assert_eq!(pipe.poll(), Ok(Poll::Empty));
+            }
+            assert!(started.elapsed() < Duration::from_secs(1));
+
+            drop(pipe);
+            // The read end is closed, so the producer can no longer write.
+            let error = File::from(writer).write_all(b"x").unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
+        }
+
+        /// With more than one chunk ready, a poll still reads only one.
+        #[test]
+        fn one_poll_reads_at_most_one_chunk() {
+            let (mut pipe, writer) = OutputPipe::create(Stream::Stdout, usize::MAX).unwrap();
+            let mut writer = File::from(writer);
+            writer.write_all(&[7; READ_CHUNK * 2]).unwrap();
+            assert_eq!(pipe.poll(), Ok(Poll::Read));
+            assert_eq!(pipe.collected.len(), READ_CHUNK);
+            drop(writer);
+            let rest = drain(&mut pipe).map(|bytes| bytes.len());
+            assert_eq!(rest, Ok(READ_CHUNK * 2));
+        }
+    }
+}
+
+/// Deadline, cap and cleanup tests that use no processes.
+#[cfg(test)]
+mod boundary_tests {
+    use super::*;
+
+    const WAIT: Duration = Duration::from_secs(5);
+
+    #[test]
+    fn caps_are_exact() {
+        let mut collected = Vec::new();
+        assert!(append_capped(&mut collected, &[7; 6], 10));
+        assert!(append_capped(&mut collected, &[7; 4], 10));
+        assert_eq!(collected, vec![7u8; 10]);
+        assert!(!append_capped(&mut collected, &[7], 10));
+        assert_eq!(collected.len(), 10);
+        assert!(append_capped(&mut Vec::new(), &[], 0));
+        assert!(!append_capped(&mut Vec::new(), &[7], 0));
+    }
+
+    #[test]
+    fn a_result_counts_only_when_observed_before_the_deadline() {
+        let start = Instant::now();
+        let step = Duration::from_millis(10);
+        let done = Some(exit_status());
+        let timed_out = Some(Err(RunError::TimedOut));
+        // A zero limit puts the deadline at the start, so nothing is ever accepted.
+        let zero = start + Duration::ZERO;
+        assert_eq!(verdict(None, done, start, zero), timed_out);
+        assert_eq!(
+            verdict(Some(RunError::OutputTooLarge), None, start, zero),
+            timed_out
+        );
+        // Before, at and after a nonzero deadline.
+        assert_eq!(
+            verdict(None, done, start, start + step),
+            Some(Ok(exit_status()))
+        );
+        assert_eq!(verdict(None, done, start + step, start + step), timed_out);
+        assert_eq!(
+            verdict(None, done, start + step * 2, start + step),
+            timed_out
+        );
+        // A failure before the deadline is reported as itself, and nothing ends early.
+        let too_large = Some(Err(RunError::OutputTooLarge));
+        assert_eq!(
+            verdict(Some(RunError::OutputTooLarge), done, start, start + step),
+            too_large
+        );
+        assert_eq!(verdict(None, None, start, start + step), None);
+    }
+
+    /// A stand-in process whose termination and status checks can fail on demand.
+    struct FakeProcess {
+        kill_error: Option<io::ErrorKind>,
+        wait_error: Option<io::ErrorKind>,
+        exits: bool,
+    }
+
+    impl Stoppable for FakeProcess {
+        fn kill(&mut self) -> io::Result<()> {
+            self.kill_error.map_or(Ok(()), |kind| Err(kind.into()))
+        }
+
+        fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
+            if let Some(kind) = self.wait_error {
+                return Err(kind.into());
+            }
+            Ok(self.exits.then(exit_status))
+        }
+    }
+
+    #[cfg(windows)]
+    fn exit_status() -> ExitStatus {
+        std::os::windows::process::ExitStatusExt::from_raw(1)
+    }
+
+    #[cfg(unix)]
+    fn exit_status() -> ExitStatus {
+        std::os::unix::process::ExitStatusExt::from_raw(0)
+    }
+
+    fn stop_fake(
+        kill_error: Option<io::ErrorKind>,
+        wait_error: Option<io::ErrorKind>,
+        exits: bool,
+    ) -> Result<(), RunError> {
+        let mut process = FakeProcess {
+            kill_error,
+            wait_error,
+            exits,
+        };
+        let started = Instant::now();
+        let result = stop(&mut process, started + Duration::from_millis(200));
+        assert!(started.elapsed() < WAIT);
+        result
+    }
+
+    #[test]
+    fn termination_and_reap_failures_are_distinct_and_bounded() {
+        let denied = io::ErrorKind::PermissionDenied;
+        let invalid = io::ErrorKind::InvalidInput;
+        let kill_failed = Err(RunError::Terminate(denied));
+        let reap_failed = Err(RunError::Reap(invalid));
+        assert_eq!(stop_fake(None, None, true), Ok(()));
+        // A failed kill does not matter if the process is seen to exit.
+        assert_eq!(stop_fake(Some(denied), None, true), Ok(()));
+        assert_eq!(stop_fake(Some(denied), None, false), kill_failed);
+        assert_eq!(stop_fake(Some(denied), Some(invalid), false), kill_failed);
+        assert_eq!(stop_fake(None, Some(invalid), false), reap_failed);
+        assert_eq!(stop_fake(None, None, false), Err(RunError::StillRunning));
+    }
+
+    #[test]
+    fn an_unrepresentable_timeout_is_rejected_before_spawning() {
+        let limits = Limits {
+            timeout: Duration::MAX,
+            max_stdout: 1,
+            max_stderr: 1,
+        };
+        // The program does not exist, so reaching the spawn would give `Spawn(NotFound)`.
+        let program = std::env::temp_dir().join("convertit-missing-engine.exe");
+        let result = run_engine(&program, &[], &limits);
+        assert_eq!(result.unwrap_err(), RunError::InvalidLimits);
+    }
+}
+
+/// Process-lifecycle tests with harmless system programs that always end on their own.
 #[cfg(all(test, windows))]
 mod tests {
     use super::*;
@@ -210,10 +784,24 @@ mod tests {
             ..ROOMY
         };
         let started = Instant::now();
-        // Without the kill this would run for about 30 seconds.
-        let result = run_engine(&ping(), &args(&["-n", "31", "127.0.0.1"]), &limits);
+        // Without the kill this would run for about 10 seconds, then end by itself.
+        let result = run_engine(&ping(), &args(&["-n", "11", "127.0.0.1"]), &limits);
         assert_eq!(result.unwrap_err(), RunError::TimedOut);
-        assert!(started.elapsed() < Duration::from_secs(10));
+        assert!(started.elapsed() < limits.timeout + CLEANUP_BUDGET);
+    }
+
+    /// The limit starts after the spawn, and nothing seen at or past the deadline counts,
+    /// so even an engine that exits at once times out under a zero limit.
+    #[test]
+    fn a_zero_limit_never_accepts_success() {
+        let limits = Limits {
+            timeout: Duration::ZERO,
+            ..ROOMY
+        };
+        let started = Instant::now();
+        let result = run_engine(&cmd(), &args(&["/C", "exit 0"]), &limits);
+        assert_eq!(result.unwrap_err(), RunError::TimedOut);
+        assert!(started.elapsed() < CLEANUP_BUDGET + Duration::from_secs(5));
     }
 
     #[test]
@@ -239,6 +827,39 @@ mod tests {
             assert_eq!(result.unwrap_err(), RunError::OutputTooLarge, "{script}");
             assert!(started.elapsed() < Duration::from_secs(10));
         }
+    }
+
+    /// Much more output than one pipe buffer, on both streams, is captured in full.
+    #[test]
+    fn captures_high_volume_output_on_both_streams() {
+        let limits = Limits {
+            max_stdout: 1024 * 1024,
+            max_stderr: 1024 * 1024,
+            ..ROOMY
+        };
+        // Each line is 12 bytes with CRLF, so 240,000 bytes per stream.
+        let script = "for /L %i in (1,1,20000) do @(echo 0123456789& 1>&2 echo 0123456789)";
+        let out = run_engine(&cmd(), &args(&["/C", script]), &limits).unwrap();
+        assert!(out.status.success());
+        assert_eq!(out.stdout.len(), 240_000);
+        assert_eq!(out.stderr.len(), 240_000);
+        assert!(out.stdout.chunks(12).all(|line| line == b"0123456789\r\n"));
+    }
+
+    /// An engine that writes without pause still meets the deadline.
+    #[test]
+    fn a_continuous_writer_still_times_out() {
+        let limits = Limits {
+            timeout: Duration::from_millis(300),
+            max_stdout: usize::MAX,
+            ..ROOMY
+        };
+        let started = Instant::now();
+        // Without the kill this would print for a very long time.
+        let script = "for /L %i in (1,1,2000000000) do @echo 0123456789";
+        let result = run_engine(&cmd(), &args(&["/C", script]), &limits);
+        assert_eq!(result.unwrap_err(), RunError::TimedOut);
+        assert!(started.elapsed() < limits.timeout + CLEANUP_BUDGET);
     }
 
     #[test]
