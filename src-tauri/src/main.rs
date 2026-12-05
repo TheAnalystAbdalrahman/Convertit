@@ -18,6 +18,9 @@ mod rename_preview;
 // Probing (#14) and conversion jobs (#15, #16) run their engine through this module.
 #[cfg_attr(not(test), allow(dead_code))]
 mod engine_process;
+// Conversion jobs (#15) reserve and publish their outputs through this module.
+#[cfg_attr(not(test), allow(dead_code))]
+mod output_file;
 
 #[derive(serde::Serialize)]
 struct AppInfo {
