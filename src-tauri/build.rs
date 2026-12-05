@@ -8,6 +8,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "choose_rename_files",
             "preview_renames",
             "inspect_inputs",
+            "start_conversion",
+            "cancel_conversion",
         ]),
     ))?;
     Ok(())

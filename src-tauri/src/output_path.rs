@@ -70,6 +70,7 @@ impl OutputPlanner {
         }
     }
 
+    #[cfg(test)]
     pub fn dir(&self) -> &Path {
         &self.dir
     }

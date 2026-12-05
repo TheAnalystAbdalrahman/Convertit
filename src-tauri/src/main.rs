@@ -12,23 +12,14 @@ use tauri_plugin_dialog::DialogExt;
 
 mod media_inspect;
 mod media_probe;
-// Conversion jobs start using the planner when output reservation lands (#8, #15).
-#[cfg_attr(not(test), allow(dead_code))]
 mod output_path;
 mod rename_preview;
 mod rename_session;
-// Probing (#14) and conversion jobs (#15, #16) run their engine through this module.
-#[cfg_attr(not(test), allow(dead_code))]
-mod engine_process;
-// Conversion jobs (#15) reserve and publish their outputs through this module.
-#[cfg_attr(not(test), allow(dead_code))]
-mod output_file;
-// Inspection (#14) and conversion (#15) start the verified engine found here.
-#[cfg_attr(not(test), allow(dead_code))]
+mod convert_job;
 mod engine_locator;
-// Conversion jobs (#15, #17) plan, follow and check FFmpeg runs with this module.
-#[cfg_attr(not(test), allow(dead_code))]
+mod engine_process;
 mod media_convert;
+mod output_file;
 
 const MAIN_WINDOW: &str = "main";
 const BUSY: &str = "Wait until the file dialog is closed and earlier files have been checked.";
@@ -356,6 +347,73 @@ async fn inspect_inputs(
     .map_err(str::to_string)
 }
 
+/// Everything the page hears about one conversion: progress, then exactly one ending.
+#[derive(Clone, Debug, serde::Serialize)]
+#[serde(untagged)]
+enum ConvertEvent {
+    Update(convert_job::JobUpdate),
+    End(convert_job::JobEnd),
+}
+
+/// Converts the chosen file at `index` with `preset`. `track` picks the audio stream when
+/// the file has several. Runs off the event loop; one conversion runs at a time.
+#[tauri::command]
+async fn start_conversion(
+    window: tauri::WebviewWindow,
+    index: usize,
+    preset: media_convert::Preset,
+    track: Option<u32>,
+    channel: Channel<ConvertEvent>,
+) -> Result<(), String> {
+    if window.label() != MAIN_WINDOW {
+        return Err("Conversion is only available in the main window.".into());
+    }
+    let app = window.app_handle().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let (paths, _) = app.state::<InputSelection>().snapshot()?;
+        let source = paths
+            .get(index)
+            .ok_or("That file is no longer chosen.")?
+            .clone();
+        let jobs = app.state::<convert_job::ActiveJob>();
+        let slot = jobs.begin()?;
+        let end = match app.state::<media_inspect::EngineCache>().get() {
+            Ok(engine) => convert_job::run_job(
+                &engine,
+                &source,
+                preset,
+                track,
+                &slot.cancel,
+                &mut |update| {
+                    let _ = channel.send(ConvertEvent::Update(update));
+                },
+            ),
+            Err(message) => convert_job::JobEnd::Failed {
+                message,
+                cleaned: true,
+            },
+        };
+        drop(slot);
+        let _ = channel.send(ConvertEvent::End(end));
+        Ok::<(), &'static str>(())
+    })
+    .await
+    .map_err(|_| "The conversion could not be run.".to_string())?
+    .map_err(str::to_string)
+}
+
+/// Asks the running conversion to stop; `false` if none is running.
+#[tauri::command]
+fn cancel_conversion(
+    window: tauri::WebviewWindow,
+    jobs: tauri::State<'_, convert_job::ActiveJob>,
+) -> Result<bool, String> {
+    if window.label() != MAIN_WINDOW {
+        return Err("Conversion is only available in the main window.".into());
+    }
+    Ok(jobs.cancel())
+}
+
 /// The page reports whether Convert is showing. Drops are ignored anywhere else.
 #[tauri::command]
 fn set_input_workspace(
@@ -483,6 +541,7 @@ fn main() -> Result<(), tauri::Error> {
         .manage(InputSelection::default())
         .manage(rename_session::RenameSelection::default())
         .manage(media_inspect::EngineCache::default())
+        .manage(convert_job::ActiveJob::default())
         .on_window_event(on_window_event)
         .invoke_handler(tauri::generate_handler![
             get_app_info,
@@ -491,7 +550,9 @@ fn main() -> Result<(), tauri::Error> {
             watch_input_drops,
             rename_session::choose_rename_files,
             rename_session::preview_renames,
-            inspect_inputs
+            inspect_inputs,
+            start_conversion,
+            cancel_conversion
         ])
         .run(tauri::generate_context!())
 }
