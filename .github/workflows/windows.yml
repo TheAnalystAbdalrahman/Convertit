@@ -89,3 +89,7 @@ jobs:
       - name: Lint Rust with Clippy
         # Runs after the release build so ../dist exists for tauri::generate_context!.
         run: cargo clippy --manifest-path src-tauri/Cargo.toml --locked --all-targets -- -D warnings
+
+      - name: Run Rust tests
+        # Also needs ../dist for tauri::generate_context!, so it runs after the build.
+        run: cargo test --manifest-path src-tauri/Cargo.toml --locked
