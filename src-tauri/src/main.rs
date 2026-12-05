@@ -25,6 +25,9 @@ mod engine_process;
 // Conversion jobs (#15) reserve and publish their outputs through this module.
 #[cfg_attr(not(test), allow(dead_code))]
 mod output_file;
+// Inspection (#14) and conversion (#15) start the verified engine found here.
+#[cfg_attr(not(test), allow(dead_code))]
+mod engine_locator;
 
 const MAIN_WINDOW: &str = "main";
 const BUSY: &str = "Wait until the file dialog is closed and earlier files have been checked.";
