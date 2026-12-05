@@ -1,13 +1,28 @@
 //! Input selection rules shared by the file dialog and drag-and-drop.
 //!
-//! Only file-system metadata is inspected here; no input file is opened or read.
+//! Every offered item goes through the same policy, in this order:
+//!
+//! 1. At most [`MAX_OFFERED_ITEMS`] items per selection, counted before anything is inspected.
+//!    Folders, unsupported files and duplicates all count.
+//! 2. Only paths in a local form are inspected further: an absolute drive-letter path
+//!    (`C:\…` or `\\?\C:\…`) with no `.`/`..` or `:` (alternate stream) parts. UNC, device,
+//!    relative and drive-relative paths are skipped without touching the file system.
+//! 3. The drive must be local (fixed, removable, optical or RAM disk). Mapped network drives
+//!    are skipped before any metadata is read from them.
+//! 4. Parent folders are checked with link-free metadata from the root down. A path through a
+//!    symbolic link or junction is skipped, because its target may not be local.
+//! 5. The item itself is inspected with link-free metadata. Links are not followed, folders are
+//!    counted but never listed or recursed into, and no file is opened for reading.
+//!
+//! This is blocking work: run it off the event loop.
 
+use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 pub const MEDIA_EXTENSIONS: [&str; 3] = ["mp4", "m4a", "wav"];
-pub const MAX_INPUT_FILES: usize = 1000;
-pub const TOO_MANY_FILES: &str = "You can choose up to 1,000 files at a time.";
+pub const MAX_OFFERED_ITEMS: usize = 1000;
+pub const TOO_MANY_ITEMS: &str = "You can add up to 1,000 items at a time.";
 
 /// Case-insensitive check against [`MEDIA_EXTENSIONS`].
 pub fn has_media_extension(path: &Path) -> bool {
@@ -16,16 +31,13 @@ pub fn has_media_extension(path: &Path) -> bool {
         .is_some_and(|ext| MEDIA_EXTENSIONS.iter().any(|m| ext.eq_ignore_ascii_case(m)))
 }
 
-/// Adds `path` unless it is already chosen; fails once the file limit would be exceeded.
-pub fn push_unique(paths: &mut Vec<PathBuf>, path: PathBuf) -> Result<(), &'static str> {
-    if paths.contains(&path) {
-        return Ok(());
+/// The bound on one selection, applied to the raw number of offered items.
+pub fn check_offered_count(count: usize) -> Result<(), &'static str> {
+    if count > MAX_OFFERED_ITEMS {
+        Err(TOO_MANY_ITEMS)
+    } else {
+        Ok(())
     }
-    if paths.len() >= MAX_INPUT_FILES {
-        return Err(TOO_MANY_FILES);
-    }
-    paths.push(path);
-    Ok(())
 }
 
 /// File names for the webview; full paths stay native.
@@ -45,6 +57,8 @@ pub fn display_names(paths: &[PathBuf]) -> Vec<String> {
 pub struct Skipped {
     pub folders: usize,
     pub unsupported: usize,
+    pub links: usize,
+    pub not_local: usize,
     pub unavailable: usize,
 }
 
@@ -54,13 +68,20 @@ impl Skipped {
         fn count(n: usize, one: &str, many: &str) -> String {
             format!("{n} {}", if n == 1 { one } else { many })
         }
-        let total = self.folders + self.unsupported + self.unavailable;
+        let total =
+            self.folders + self.unsupported + self.links + self.not_local + self.unavailable;
         if total == 0 {
             return None;
         }
         let parts: Vec<String> = [
             (self.folders, "folder", "folders"),
             (self.unsupported, "unsupported file", "unsupported files"),
+            (self.links, "linked item", "linked items"),
+            (
+                self.not_local,
+                "item not on a local drive",
+                "items not on a local drive",
+            ),
             (self.unavailable, "unavailable item", "unavailable items"),
         ]
         .into_iter()
@@ -75,49 +96,207 @@ impl Skipped {
     }
 }
 
-#[derive(Debug)]
-pub struct Dropped {
+/// The outcome of classifying one picker choice or one drop.
+#[derive(Debug, Default)]
+pub struct Accepted {
+    /// Supported local files in offered order, without exact duplicates.
     pub paths: Vec<PathBuf>,
     pub skipped: Skipped,
 }
 
-/// Keeps dropped MP4, M4A and WAV files in drop order, without duplicates.
-/// Folders are counted and skipped, never listed or recursed into.
-pub fn accept_dropped(dropped: &[PathBuf]) -> Result<Dropped, &'static str> {
-    let mut paths = Vec::new();
-    let mut skipped = Skipped::default();
-    for path in dropped {
-        let metadata = if path.is_absolute() {
-            fs::metadata(path).ok()
-        } else {
-            None
-        };
-        match metadata {
-            Some(meta) if meta.is_dir() => skipped.folders += 1,
-            Some(meta) if meta.is_file() && has_media_extension(path) => {
-                push_unique(&mut paths, path.clone())?;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Media,
+    Folder,
+    Unsupported,
+    Link,
+    NotLocal,
+    Unavailable,
+}
+
+/// Applies the module policy to the dialog's or a drop's items. Blocking; never recursive.
+pub fn classify(offered: &[PathBuf]) -> Result<Accepted, &'static str> {
+    classify_with(offered, local_volume)
+}
+
+/// [`classify`] with the drive check injected, so tests can stand in for a network drive.
+fn classify_with(
+    offered: &[PathBuf],
+    mut volume_is_local: impl FnMut(&Path) -> bool,
+) -> Result<Accepted, &'static str> {
+    check_offered_count(offered.len())?;
+    let mut volumes: HashMap<PathBuf, bool> = HashMap::new();
+    let mut folders: HashMap<PathBuf, Option<Kind>> = HashMap::new();
+    let mut seen: HashSet<&Path> = HashSet::new();
+    let mut accepted = Accepted::default();
+    for path in offered {
+        let kind = match local_root(path) {
+            None => Kind::NotLocal,
+            Some(root) => {
+                let local = *volumes
+                    .entry(root)
+                    .or_insert_with_key(|root| volume_is_local(root));
+                if !local {
+                    Kind::NotLocal
+                } else if let Some(kind) = check_parents(path, &mut folders) {
+                    kind
+                } else {
+                    inspect(path)
+                }
             }
-            Some(meta) if meta.is_file() => skipped.unsupported += 1,
-            _ => skipped.unavailable += 1,
+        };
+        let skipped = &mut accepted.skipped;
+        match kind {
+            Kind::Media => {
+                if seen.insert(path.as_path()) {
+                    accepted.paths.push(path.clone());
+                }
+            }
+            Kind::Folder => skipped.folders += 1,
+            Kind::Unsupported => skipped.unsupported += 1,
+            Kind::Link => skipped.links += 1,
+            Kind::NotLocal => skipped.not_local += 1,
+            Kind::Unavailable => skipped.unavailable += 1,
         }
     }
-    Ok(Dropped { paths, skipped })
+    Ok(accepted)
+}
+
+/// The drive root (`C:\`) of a path in the supported local form, without touching the file system.
+#[cfg(windows)]
+fn local_root(path: &Path) -> Option<PathBuf> {
+    use std::path::Prefix;
+    let mut components = path.components();
+    let root = match components.next()? {
+        Component::Prefix(prefix) => match prefix.kind() {
+            Prefix::Disk(letter) | Prefix::VerbatimDisk(letter) if letter.is_ascii_alphabetic() => {
+                PathBuf::from(format!("{}:\\", char::from(letter.to_ascii_uppercase())))
+            }
+            _ => return None,
+        },
+        _ => return None,
+    };
+    if components.next()? != Component::RootDir {
+        return None;
+    }
+    let plain = components.all(|part| match part {
+        Component::Normal(name) => !name.as_encoded_bytes().contains(&b':'),
+        _ => false,
+    });
+    plain.then_some(root)
+}
+
+#[cfg(not(windows))]
+fn local_root(path: &Path) -> Option<PathBuf> {
+    let mut components = path.components();
+    if components.next()? != Component::RootDir {
+        return None;
+    }
+    let plain = components.all(|part| matches!(part, Component::Normal(_)));
+    plain.then(|| PathBuf::from("/"))
+}
+
+/// Whether a drive root is a local drive. Mapped network drives and unknown roots are not.
+#[cfg(windows)]
+fn local_volume(root: &Path) -> bool {
+    use std::os::windows::ffi::OsStrExt;
+    // GetDriveTypeW results, from the Win32 documentation.
+    const DRIVE_REMOVABLE: u32 = 2;
+    const DRIVE_FIXED: u32 = 3;
+    const DRIVE_CDROM: u32 = 5;
+    const DRIVE_RAMDISK: u32 = 6;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetDriveTypeW(root_path_name: *const u16) -> u32;
+    }
+    let wide: Vec<u16> = root.as_os_str().encode_wide().chain(Some(0)).collect();
+    // SAFETY: `wide` is a NUL-terminated UTF-16 string that lives for the whole call.
+    let kind = unsafe { GetDriveTypeW(wide.as_ptr()) };
+    matches!(
+        kind,
+        DRIVE_REMOVABLE | DRIVE_FIXED | DRIVE_CDROM | DRIVE_RAMDISK
+    )
+}
+
+#[cfg(not(windows))]
+fn local_volume(_root: &Path) -> bool {
+    true
+}
+
+/// Checks each parent folder below the drive root, top down, without following links.
+/// `None` means every parent is a plain folder. Results are cached per folder for one selection.
+fn check_parents(path: &Path, cache: &mut HashMap<PathBuf, Option<Kind>>) -> Option<Kind> {
+    let mut chain: Vec<&Path> = path
+        .parent()?
+        .ancestors()
+        .filter(|folder| folder.parent().is_some())
+        .collect();
+    chain.reverse();
+    for folder in chain {
+        let found = match cache.get(folder) {
+            Some(found) => *found,
+            None => {
+                let found = match fs::symlink_metadata(folder) {
+                    Ok(meta) if meta.file_type().is_symlink() => Some(Kind::Link),
+                    Ok(meta) if meta.is_dir() => None,
+                    _ => Some(Kind::Unavailable),
+                };
+                cache.insert(folder.to_path_buf(), found);
+                found
+            }
+        };
+        if found.is_some() {
+            return found;
+        }
+    }
+    None
+}
+
+/// Link-free metadata for one item. Never opens, lists or follows it.
+fn inspect(path: &Path) -> Kind {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => Kind::Link,
+        Ok(meta) if meta.is_dir() => Kind::Folder,
+        Ok(meta) if meta.is_file() && has_media_extension(path) => Kind::Media,
+        Ok(meta) if meta.is_file() => Kind::Unsupported,
+        _ => Kind::Unavailable,
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::Cell;
+    use std::io::ErrorKind;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
-    /// A unique temporary folder removed when the test ends.
+    /// A temporary folder that this test run created exclusively, and so may remove.
     struct TempDir(PathBuf);
 
     impl TempDir {
         fn new(name: &str) -> Self {
-            let dir =
-                std::env::temp_dir().join(format!("convertit-drop-{name}-{}", std::process::id()));
-            let _ = fs::remove_dir_all(&dir);
-            fs::create_dir_all(&dir).expect("create temp dir");
-            Self(dir)
+            static NEXT: AtomicUsize = AtomicUsize::new(0);
+            let base = std::env::temp_dir();
+            // Some Unix temp folders sit behind a symbolic link, which the policy rejects.
+            #[cfg(not(windows))]
+            let base = fs::canonicalize(&base).expect("resolve temp dir");
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |elapsed| elapsed.as_nanos());
+            for _ in 0..64 {
+                let dir = base.join(format!(
+                    "convertit-inputs-{name}-{}-{nanos}-{}",
+                    std::process::id(),
+                    NEXT.fetch_add(1, Ordering::Relaxed)
+                ));
+                // create_dir fails if the folder exists, so an existing folder is never adopted.
+                match fs::create_dir(&dir) {
+                    Ok(()) => return Self(dir),
+                    Err(error) if error.kind() == ErrorKind::AlreadyExists => continue,
+                    Err(error) => panic!("create temp dir: {error}"),
+                }
+            }
+            panic!("no unused temp dir name");
         }
 
         fn file(&self, name: &str) -> PathBuf {
@@ -133,6 +312,14 @@ mod tests {
         }
     }
 
+    /// A drive check that counts calls and reports every drive as local.
+    fn counting(calls: &Cell<usize>) -> impl FnMut(&Path) -> bool + '_ {
+        move |_| {
+            calls.set(calls.get() + 1);
+            true
+        }
+    }
+
     #[test]
     fn keeps_supported_files_and_explains_skips() {
         let tmp = TempDir::new("mixed");
@@ -143,32 +330,39 @@ mod tests {
         fs::create_dir(&folder).expect("create folder");
         tmp.file("clips.mp4/inside.mp4");
 
-        let dropped = accept_dropped(&[
+        let accepted = classify(&[
             video.clone(),
             folder,
             text,
             video.clone(),
             audio.clone(),
             tmp.0.join("missing.m4a"),
+            PathBuf::from("clip.mp4"),
         ])
         .expect("within limit");
 
-        assert_eq!(dropped.paths, vec![video, audio]);
+        // The folder's own media file is never listed: folders are not recursed into.
+        assert_eq!(accepted.paths, vec![video, audio]);
         assert_eq!(
-            display_names(&dropped.paths),
+            display_names(&accepted.paths),
             ["two aac tracks ü 音.mp4", "LOUD.WAV"]
         );
         assert_eq!(
-            dropped.skipped,
+            accepted.skipped,
             Skipped {
                 folders: 1,
                 unsupported: 1,
-                unavailable: 1
+                not_local: 1,
+                unavailable: 1,
+                ..Skipped::default()
             }
         );
         assert_eq!(
-            dropped.skipped.summary().as_deref(),
-            Some("3 items skipped: 1 folder, 1 unsupported file, 1 unavailable item")
+            accepted.skipped.summary().as_deref(),
+            Some(
+                "4 items skipped: 1 folder, 1 unsupported file, 1 item not on a local drive, \
+                 1 unavailable item"
+            )
         );
     }
 
@@ -181,42 +375,116 @@ mod tests {
     }
 
     #[test]
-    fn empty_or_unsupported_drops_accept_nothing() {
-        let empty = accept_dropped(&[]).expect("empty drop");
+    fn empty_or_unsupported_offers_accept_nothing() {
+        let empty = classify(&[]).expect("empty offer");
         assert!(empty.paths.is_empty());
         assert_eq!(empty.skipped.summary(), None);
 
         let tmp = TempDir::new("unsupported");
-        let dropped = accept_dropped(&[tmp.file("a.txt"), tmp.file("b.mkv"), tmp.0.clone()])
-            .expect("within limit");
-        assert!(dropped.paths.is_empty());
+        let accepted =
+            classify(&[tmp.file("a.txt"), tmp.file("b.mkv"), tmp.0.clone()]).expect("within limit");
+        assert!(accepted.paths.is_empty());
         assert_eq!(
-            dropped.skipped.summary().as_deref(),
+            accepted.skipped.summary().as_deref(),
             Some("3 items skipped: 1 folder, 2 unsupported files")
         );
     }
 
     #[test]
-    fn relative_paths_are_unavailable() {
-        let dropped = accept_dropped(&[PathBuf::from("clip.mp4")]).expect("within limit");
-        assert!(dropped.paths.is_empty());
-        assert_eq!(dropped.skipped.unavailable, 1);
+    fn bounds_every_offered_item_before_inspection() {
+        let tmp = TempDir::new("limit");
+        let video = tmp.file("a.mp4");
+        let calls = Cell::new(0);
+
+        // Duplicates and unsupported items count towards the bound too.
+        let mut offered = vec![video.clone(); MAX_OFFERED_ITEMS];
+        let at_limit = classify_with(&offered, counting(&calls)).expect("at limit");
+        assert_eq!(at_limit.paths, vec![video]);
+        assert_eq!(calls.get(), 1, "the drive is checked once per selection");
+
+        calls.set(0);
+        offered.push(tmp.0.join("notes.txt"));
+        assert_eq!(
+            classify_with(&offered, counting(&calls)).err(),
+            Some(TOO_MANY_ITEMS)
+        );
+        assert_eq!(calls.get(), 0, "nothing is inspected over the bound");
+        assert_eq!(
+            check_offered_count(MAX_OFFERED_ITEMS + 1),
+            Err(TOO_MANY_ITEMS)
+        );
     }
 
     #[test]
-    fn rejects_more_than_the_file_limit() {
-        let tmp = TempDir::new("limit");
-        let mut files: Vec<PathBuf> = (0..MAX_INPUT_FILES)
-            .map(|i| tmp.file(&format!("{i}.wav")))
-            .collect();
-        // A duplicate does not count towards the limit.
-        files.push(files[0].clone());
-        assert_eq!(
-            accept_dropped(&files).expect("at limit").paths.len(),
-            MAX_INPUT_FILES
-        );
+    fn network_drives_are_skipped_before_metadata() {
+        let tmp = TempDir::new("remote");
+        let video = tmp.file("a.mp4");
+        // Were the item inspected, an existing MP4 would be accepted.
+        let accepted = classify_with(&[video], |_| false).expect("within limit");
+        assert!(accepted.paths.is_empty());
+        assert_eq!(accepted.skipped.not_local, 1);
+    }
 
-        files.push(tmp.file("extra.m4a"));
-        assert_eq!(accept_dropped(&files).err(), Some(TOO_MANY_FILES));
+    #[cfg(windows)]
+    #[test]
+    fn only_drive_letter_paths_are_local() {
+        let tmp = TempDir::new("forms");
+        let video = tmp.file("a.mp4");
+        let calls = Cell::new(0);
+        let offered = [
+            r"\\server.invalid\share\a.mp4",
+            r"\\?\UNC\server.invalid\share\a.mp4",
+            r"\\.\pipe\a.mp4",
+            r"\\?\GLOBALROOT\Device\a.mp4",
+            r"C:a.mp4",
+            r"\a.mp4",
+            r"clip.mp4",
+            r"C:\Windows\..\a.mp4",
+            r"C:\notes.txt:hidden.mp4",
+        ]
+        .map(PathBuf::from);
+        let accepted = classify_with(&offered, counting(&calls)).expect("within limit");
+        assert!(accepted.paths.is_empty());
+        assert_eq!(accepted.skipped.not_local, offered.len());
+        assert_eq!(calls.get(), 0, "no drive was queried for these forms");
+
+        // A verbatim drive path is still a local drive path.
+        let verbatim = PathBuf::from(format!(r"\\?\{}", video.display()));
+        let accepted = classify(std::slice::from_ref(&verbatim)).expect("within limit");
+        assert_eq!(accepted.paths, vec![verbatim]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_temp_drive_is_local() {
+        let tmp = TempDir::new("drive");
+        let root = local_root(&tmp.0).expect("temp dir on a drive letter");
+        assert!(local_volume(&root));
+    }
+
+    #[test]
+    fn links_are_not_followed() {
+        #[cfg(unix)]
+        use std::os::unix::fs::{symlink as symlink_dir, symlink as symlink_file};
+        #[cfg(windows)]
+        use std::os::windows::fs::{symlink_dir, symlink_file};
+
+        let tmp = TempDir::new("links");
+        let target_dir = tmp.0.join("real");
+        fs::create_dir(&target_dir).expect("create folder");
+        let video = tmp.file("real/a.mp4");
+        let file_link = tmp.0.join("link.mp4");
+        let dir_link = tmp.0.join("linked");
+        // Creating links needs Developer Mode or elevation on Windows; skip if unavailable.
+        if symlink_file(&video, &file_link).is_err() || symlink_dir(&target_dir, &dir_link).is_err()
+        {
+            eprintln!("skipped: symbolic links cannot be created here");
+            return;
+        }
+
+        let accepted =
+            classify(&[file_link, dir_link.join("a.mp4"), dir_link]).expect("within limit");
+        assert!(accepted.paths.is_empty());
+        assert_eq!(accepted.skipped.links, 3);
     }
 }

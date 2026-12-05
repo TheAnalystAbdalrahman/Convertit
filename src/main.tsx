@@ -1,5 +1,6 @@
 import { Channel, invoke, isTauri } from '@tauri-apps/api/core';
-import { StrictMode, useEffect, useState } from 'react';
+import { StrictMode, useEffect, useRef, useState } from 'react';
+import { flushSync } from 'react-dom';
 import { createRoot } from 'react-dom/client';
 import './styles.css';
 
@@ -18,17 +19,53 @@ const TOOLS = [
 
 type Tool = (typeof TOOLS)[number];
 
-/** Sent by Rust for native drops. Paths never leave Rust; only names and a skip summary. */
+/**
+ * Sent by Rust for native drops. Paths never leave Rust; only names, counts and a skip summary.
+ * Rust commits a selection before sending `accepted`, and only if no newer picker run, drop or
+ * workspace change has happened since the drop began.
+ */
 type DropUpdate =
-  | { kind: 'enter' | 'leave' }
+  | { kind: 'enter' | 'leave' | 'ignored' }
+  | { kind: 'checking'; count: number }
   | { kind: 'accepted'; names: string[]; skipped: string | null }
   | { kind: 'rejected'; message: string };
+
+/** The file dialog's result. `stale` means the workspace changed while it was open. */
+type PickOutcome =
+  | { kind: 'chosen'; names: string[]; skipped: string | null }
+  | { kind: 'cancelled' | 'stale' };
+
+const IGNORED_DROP =
+  'Dropped files were ignored. Files can only be dropped in Convert, and its selection is unchanged.';
+
+const ACTIVATE_FAILED =
+  'Could not enable dropping or choosing files in Convert. Switch tools and back to try again.';
+const LEAVE_FAILED =
+  'Could not leave Convert safely, so it is still showing. Try again, or restart Convertit.';
 
 function countLabel(count: number) {
   return `${count} file${count === 1 ? '' : 's'}`;
 }
 
-function InputPicker({ desktop }: { desktop: boolean }) {
+function itemLabel(count: number) {
+  return `${count} item${count === 1 ? '' : 's'}`;
+}
+
+function skippedSuffix(skipped: string | null) {
+  return skipped ? ` ${skipped}.` : '';
+}
+
+function InputPicker({
+  desktop,
+  ready,
+  onDropNotice,
+}: {
+  desktop: boolean;
+  /** True only once Rust has acknowledged that Convert is the active workspace. */
+  ready: boolean;
+  /** Workspace-level notice for drops that Rust ignored; `''` clears it. Must be stable. */
+  onDropNotice: (message: string) => void;
+}) {
   const [names, setNames] = useState<string[]>([]);
   const [picking, setPicking] = useState(false);
   const [dragging, setDragging] = useState(false);
@@ -41,35 +78,56 @@ function InputPicker({ desktop }: { desktop: boolean }) {
     // Rust keeps only the latest channel, so a StrictMode re-run simply replaces it.
     const channel = new Channel<DropUpdate>((update) => {
       setDragging(update.kind === 'enter');
-      if (update.kind === 'accepted') {
-        setNames(update.names);
-        setStatus(
-          `${countLabel(update.names.length)} chosen from the drop.${update.skipped ? ` ${update.skipped}.` : ''}`,
-        );
-      } else if (update.kind === 'rejected') {
-        setStatus(`${update.message} Previous selection kept.`);
+      switch (update.kind) {
+        case 'enter':
+          onDropNotice('');
+          break;
+        case 'checking':
+          onDropNotice('');
+          setStatus(`Checking ${itemLabel(update.count)} from the drop…`);
+          break;
+        case 'accepted':
+          setNames(update.names);
+          setStatus(
+            `${countLabel(update.names.length)} chosen from the drop.${skippedSuffix(update.skipped)}`,
+          );
+          break;
+        case 'rejected':
+          setStatus(`${update.message} Previous selection kept.`);
+          break;
+        case 'ignored':
+          onDropNotice(IGNORED_DROP);
+          break;
+        case 'leave':
+          break;
       }
     });
     invoke('watch_input_drops', { channel }).catch(() =>
       setStatus('Dropping files is unavailable. Use Choose files instead.'),
     );
-  }, [desktop]);
+  }, [desktop, onDropNotice]);
 
   async function chooseFiles() {
     if (picking) return;
     setPicking(true);
     setStatus('Waiting for the file dialog…');
     try {
-      const chosen = await invoke<string[] | null>('choose_input_files');
-      if (chosen === null) {
-        setStatus(
-          names.length
-            ? `Dialog cancelled. Still ${countLabel(names.length)} chosen.`
-            : 'Dialog cancelled. No files chosen.',
-        );
-      } else {
-        setNames(chosen);
-        setStatus(`${countLabel(chosen.length)} chosen.`);
+      const outcome = await invoke<PickOutcome>('choose_input_files');
+      switch (outcome.kind) {
+        case 'cancelled':
+          setStatus(
+            names.length
+              ? `Dialog cancelled. Still ${countLabel(names.length)} chosen.`
+              : 'Dialog cancelled. No files chosen.',
+          );
+          break;
+        case 'stale':
+          setStatus('You left Convert before the dialog closed. Previous selection kept.');
+          break;
+        case 'chosen':
+          setNames(outcome.names);
+          setStatus(`${countLabel(outcome.names.length)} chosen.${skippedSuffix(outcome.skipped)}`);
+          break;
       }
     } catch (error) {
       setStatus(
@@ -88,7 +146,7 @@ function InputPicker({ desktop }: { desktop: boolean }) {
         <button
           type="button"
           className="btn"
-          disabled={!desktop || picking}
+          disabled={!desktop || !ready || picking}
           onClick={chooseFiles}
         >
           {picking ? 'Choosing…' : 'Choose files'}
@@ -113,6 +171,88 @@ function App() {
     desktop ? 'Connection unchecked.' : 'Open the desktop app to check the connection.',
   );
   const [active, setActive] = useState<Tool>(TOOLS[0]);
+  const [dropNotice, setDropNotice] = useState('');
+  // Whether Rust has acknowledged Convert as the active workspace. The browser preview has no
+  // backend, so it is never ready and the picker stays disabled there as before.
+  const [ready, setReady] = useState(false);
+  // A workspace transition (startup included) is awaiting Rust. The ref serializes clicks
+  // synchronously; the state mirrors it for rendering.
+  const transitionRef = useRef(desktop);
+  const [transitioning, setTransitioning] = useState(desktop);
+  const isConvert = active.name === 'Convert';
+
+  function beginTransition() {
+    transitionRef.current = true;
+    setTransitioning(true);
+  }
+
+  function endTransition() {
+    transitionRef.current = false;
+    setTransitioning(false);
+  }
+
+  // Rust accepts drops only while Convert is showing, so a drop elsewhere can't silently replace
+  // the Convert selection. Rust starts by ignoring drops; startup in Convert enables them here.
+  // The `current` flag drops results from a StrictMode-discarded run, so they can't overwrite
+  // the outcome of the run that stays mounted (both send the same idempotent `true`).
+  useEffect(() => {
+    if (!desktop) return;
+    let current = true;
+    beginTransition();
+    invoke('set_input_workspace', { convert: true })
+      .then(() => {
+        if (current) setReady(true);
+      })
+      .catch(() => {
+        if (current) setDropNotice(ACTIVATE_FAILED);
+      })
+      .finally(() => {
+        if (current) endTransition();
+      });
+    return () => {
+      current = false;
+    };
+  }, [desktop]);
+
+  async function selectTool(tool: Tool) {
+    // Ignore clicks while Rust has not answered, so invokes can never arrive out of order.
+    if (transitionRef.current || tool === active) return;
+    const entering = tool.name === 'Convert';
+    if (!desktop || (!isConvert && !entering)) {
+      setActive(tool);
+      setDropNotice('');
+      return;
+    }
+    beginTransition();
+    setReady(false);
+    if (entering) {
+      // Show Convert first, then let Rust accept drops; the picker unlocks on acknowledgement.
+      flushSync(() => {
+        setActive(tool);
+        setDropNotice('');
+      });
+      try {
+        await invoke('set_input_workspace', { convert: true });
+        setReady(true);
+      } catch {
+        setDropNotice(ACTIVATE_FAILED);
+      } finally {
+        endTransition();
+      }
+      return;
+    }
+    // Leaving Convert: only show the other tool once Rust has stopped accepting drops. On
+    // failure stay on Convert (picker disabled) so a drop can't land behind another tool.
+    try {
+      await invoke('set_input_workspace', { convert: false });
+      setActive(tool);
+      setDropNotice('');
+    } catch {
+      setDropNotice(LEAVE_FAILED);
+    } finally {
+      endTransition();
+    }
+  }
 
   async function checkDesktopConnection() {
     setChecking(true);
@@ -126,8 +266,6 @@ function App() {
       setChecking(false);
     }
   }
-
-  const isConvert = active.name === 'Convert';
 
   return (
     <div className="app">
@@ -160,7 +298,8 @@ function App() {
             className="tool"
             data-tool={tool.name.toLowerCase()}
             aria-pressed={tool === active}
-            onClick={() => setActive(tool)}
+            aria-disabled={transitioning || undefined}
+            onClick={() => void selectTool(tool)}
           >
             {tool.name}
           </button>
@@ -171,8 +310,11 @@ function App() {
         <h2>{active.name}</h2>
         <p className="plan">Planned: {active.plan}</p>
         <div hidden={!isConvert}>
-          <InputPicker desktop={desktop} />
+          <InputPicker desktop={desktop} ready={ready} onDropNotice={setDropNotice} />
         </div>
+        <p className="drop-notice" role="status">
+          {dropNotice}
+        </p>
         <p className="note">
           {isConvert
             ? 'Conversion is not available yet.'

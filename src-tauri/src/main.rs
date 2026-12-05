@@ -3,8 +3,8 @@
 mod inputs;
 
 use std::path::PathBuf;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 use tauri::ipc::Channel;
 use tauri::{DragDropEvent, Manager, WindowEvent};
@@ -27,6 +27,9 @@ mod engine_process;
 mod output_file;
 
 const MAIN_WINDOW: &str = "main";
+const BUSY: &str = "Wait until the file dialog is closed and earlier files have been checked.";
+const SELECTION_FAILED: &str = "The selection could not be updated.";
+const LEFT_CONVERT: &str = "You left Convert before the dropped files were checked.";
 
 #[derive(serde::Serialize)]
 struct AppInfo {
@@ -34,21 +37,104 @@ struct AppInfo {
     version: String,
 }
 
+/// Selection state, changed only under one short lock that is never held across an await.
+#[derive(Default)]
+struct Shared {
+    paths: Vec<PathBuf>,
+    /// Drops are only accepted while the page reports the Convert workspace. Starts false, so
+    /// nothing is accepted before the page has said which workspace is showing.
+    convert_active: bool,
+    /// Bumped by every picker run, drop and workspace change. Work started under an older value
+    /// is stale and cannot commit.
+    epoch: u64,
+}
+
 /// Chosen input paths stay on the native side; only display names reach the webview.
 #[derive(Default)]
 struct InputSelection {
-    paths: Mutex<Vec<PathBuf>>,
-    /// Set while the file dialog is open or a drop is being applied.
-    picking: AtomicBool,
+    shared: Mutex<Shared>,
+    /// Held while the file dialog is open or a drop is being checked: one operation at a time.
+    busy: Arc<AtomicBool>,
     drop_updates: Mutex<Option<Channel<DropUpdate>>>,
 }
 
+/// Releases the busy flag however the operation ends, including from the drop worker.
+#[derive(Debug)]
+struct BusyGuard(Arc<AtomicBool>);
+
+impl Drop for BusyGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+impl InputSelection {
+    fn try_busy(&self) -> Option<BusyGuard> {
+        self.busy
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .ok()
+            .map(|_| BusyGuard(Arc::clone(&self.busy)))
+    }
+
+    /// Starts an operation in Convert and returns its token, or `None` outside Convert.
+    fn begin(&self) -> Result<Option<u64>, &'static str> {
+        let mut shared = self.shared.lock().map_err(|_| SELECTION_FAILED)?;
+        if !shared.convert_active {
+            return Ok(None);
+        }
+        shared.epoch = shared.epoch.wrapping_add(1);
+        Ok(Some(shared.epoch))
+    }
+
+    fn convert_active(&self) -> bool {
+        self.shared.lock().is_ok_and(|shared| shared.convert_active)
+    }
+
+    /// A workspace change makes every operation in progress stale.
+    fn set_convert_active(&self, active: bool) -> Result<(), &'static str> {
+        let mut shared = self.shared.lock().map_err(|_| SELECTION_FAILED)?;
+        if shared.convert_active != active {
+            shared.convert_active = active;
+            shared.epoch = shared.epoch.wrapping_add(1);
+        }
+        Ok(())
+    }
+
+    fn is_current(&self, token: u64) -> bool {
+        self.shared
+            .lock()
+            .is_ok_and(|shared| shared.convert_active && shared.epoch == token)
+    }
+
+    /// Replaces the selection only if `token` is still current. `Ok(false)` means stale.
+    fn commit(&self, token: u64, paths: Vec<PathBuf>) -> Result<bool, &'static str> {
+        let mut shared = self.shared.lock().map_err(|_| SELECTION_FAILED)?;
+        if !shared.convert_active || shared.epoch != token {
+            return Ok(false);
+        }
+        shared.paths = paths;
+        Ok(true)
+    }
+
+    fn drop_channel(&self) -> Option<Channel<DropUpdate>> {
+        self.drop_updates
+            .lock()
+            .ok()
+            .and_then(|channel| channel.clone())
+    }
+}
+
 /// Drop progress for the main window. Carries file names and counts, never paths.
-#[derive(Clone, serde::Serialize)]
+#[derive(Clone, Debug, serde::Serialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 enum DropUpdate {
     Enter,
     Leave,
+    /// Dropped outside Convert: nothing was inspected and the selection is unchanged.
+    Ignored,
+    Checking {
+        count: usize,
+    },
     Accepted {
         names: Vec<String>,
         skipped: Option<String>,
@@ -58,12 +144,56 @@ enum DropUpdate {
     },
 }
 
-/// Clears the picking flag however the command exits.
-struct PickingGuard<'a>(&'a AtomicBool);
+/// The file dialog's result. Errors are returned as rejections.
+#[derive(serde::Serialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+enum PickOutcome {
+    Chosen {
+        names: Vec<String>,
+        skipped: Option<String>,
+    },
+    Cancelled,
+    /// The workspace changed while the dialog was open, so its result was discarded.
+    Stale,
+}
 
-impl Drop for PickingGuard<'_> {
-    fn drop(&mut self) {
-        self.0.store(false, Ordering::Release);
+/// How a classified picker choice or drop ended.
+enum Settled {
+    Committed {
+        names: Vec<String>,
+        skipped: Option<String>,
+    },
+    Rejected(String),
+    Stale,
+}
+
+/// Commits a classified selection under `token`, the same way for the dialog and drops.
+/// Empty, unsupported or oversized offers keep the current selection; stale ones change nothing.
+fn settle(
+    selection: &InputSelection,
+    token: u64,
+    classified: Result<inputs::Accepted, &'static str>,
+    verb: &str,
+) -> Settled {
+    if !selection.is_current(token) {
+        return Settled::Stale;
+    }
+    let accepted = match classified {
+        Ok(accepted) => accepted,
+        Err(message) => return Settled::Rejected(message.to_string()),
+    };
+    let skipped = accepted.skipped.summary();
+    if accepted.paths.is_empty() {
+        return Settled::Rejected(skipped.map_or_else(
+            || format!("No files were {verb}."),
+            |summary| format!("No supported files were {verb}. {summary}."),
+        ));
+    }
+    let names = inputs::display_names(&accepted.paths);
+    match selection.commit(token, accepted.paths) {
+        Ok(true) => Settled::Committed { names, skipped },
+        Ok(false) => Settled::Stale,
+        Err(message) => Settled::Rejected(message.to_string()),
     }
 }
 
@@ -76,56 +206,76 @@ fn get_app_info(app: tauri::AppHandle) -> AppInfo {
     }
 }
 
-/// Opens the native file dialog. `Ok(None)` means cancelled; the previous selection is kept.
+/// Opens the native file dialog, then applies the same bound and local-path policy as drops.
+/// Cancelled, rejected and stale results keep the previous selection.
 #[tauri::command]
 async fn choose_input_files(
     window: tauri::WebviewWindow,
     selection: tauri::State<'_, InputSelection>,
-) -> Result<Option<Vec<String>>, String> {
+) -> Result<PickOutcome, String> {
     if window.label() != MAIN_WINDOW {
         return Err("File selection is only available in the main window.".into());
     }
-    if selection
-        .picking
-        .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
-        .is_err()
-    {
-        return Err("The file dialog is already open.".into());
-    }
-    let _guard = PickingGuard(&selection.picking);
+    let _busy = selection.try_busy().ok_or_else(|| BUSY.to_string())?;
+    let token = selection
+        .begin()?
+        .ok_or_else(|| "Choose files from the Convert workspace.".to_string())?;
 
-    // blocking_pick_files must not run on the main thread.
+    // The dialog and the metadata checks are blocking: neither runs on the main thread.
     let parent = window.clone();
-    let picked = tauri::async_runtime::spawn_blocking(move || {
-        parent
+    let classified = tauri::async_runtime::spawn_blocking(move || {
+        let picked = parent
             .dialog()
             .file()
             .set_parent(&parent)
             .set_title("Choose media files")
             .add_filter("Media (MP4, M4A, WAV)", &inputs::MEDIA_EXTENSIONS)
             .blocking_pick_files()
+            .filter(|files| !files.is_empty())?;
+        if let Err(message) = inputs::check_offered_count(picked.len()) {
+            return Some(Err(message));
+        }
+        let mut offered = Vec::with_capacity(picked.len());
+        let mut not_files = 0;
+        for file in picked {
+            match file.into_path() {
+                Ok(path) => offered.push(path),
+                Err(_) => not_files += 1,
+            }
+        }
+        Some(inputs::classify(&offered).map(|mut accepted| {
+            accepted.skipped.not_local += not_files;
+            accepted
+        }))
     })
     .await
     .map_err(|_| "The file dialog could not be opened.".to_string())?;
 
-    let Some(picked) = picked.filter(|files| !files.is_empty()) else {
-        return Ok(None);
+    let Some(classified) = classified else {
+        return Ok(if selection.is_current(token) {
+            PickOutcome::Cancelled
+        } else {
+            PickOutcome::Stale
+        });
     };
-
-    let mut paths: Vec<PathBuf> = Vec::with_capacity(picked.len());
-    for file in picked {
-        let path = file
-            .into_path()
-            .map_err(|_| "A selected item is not a local file.".to_string())?;
-        inputs::push_unique(&mut paths, path)?;
+    match settle(&selection, token, classified, "chosen") {
+        Settled::Committed { names, skipped } => Ok(PickOutcome::Chosen { names, skipped }),
+        Settled::Stale => Ok(PickOutcome::Stale),
+        Settled::Rejected(message) => Err(message),
     }
-    let names = inputs::display_names(&paths);
+}
 
-    *selection
-        .paths
-        .lock()
-        .map_err(|_| "The selection could not be updated.".to_string())? = paths;
-    Ok(Some(names))
+/// The page reports whether Convert is showing. Drops are ignored anywhere else.
+#[tauri::command]
+fn set_input_workspace(
+    window: tauri::WebviewWindow,
+    convert: bool,
+    selection: tauri::State<'_, InputSelection>,
+) -> Result<(), String> {
+    if window.label() != MAIN_WINDOW {
+        return Err("Workspaces are only available in the main window.".into());
+    }
+    Ok(selection.set_convert_active(convert)?)
 }
 
 /// Registers where drop updates are sent. A later call (for example after a reload) replaces it.
@@ -146,8 +296,17 @@ fn watch_input_drops(
 }
 
 /// Native drops are handled here so dropped paths never pass through the webview.
-/// The whole main window is the drop target and updates the shared input selection;
-/// the webview shows the drop zone in the Convert workspace.
+///
+/// The OS drop target is the whole main window, but drops are only accepted while Convert is
+/// showing; elsewhere they are ignored and the page is told so. This handler runs on the event
+/// loop, so it does no file-system work of its own: it checks the workspace and the item count,
+/// then hands at most [`inputs::MAX_OFFERED_ITEMS`] paths to one blocking worker.
+///
+/// Residual limit: before this runs, Tauri 2.13 itself calls `is_file()` on every dropped path
+/// and registers each one in its internal fs scope (recursively for anything not a file), on
+/// the event loop. That work is neither bounded nor policy-checked by this app, so a slow or
+/// network path can still stall the window there. The scope grants nothing on its own: the
+/// app's capabilities include no fs plugin or asset-protocol permission.
 fn on_window_event(window: &tauri::Window, event: &WindowEvent) {
     let WindowEvent::DragDrop(drag) = event else {
         return;
@@ -156,56 +315,74 @@ fn on_window_event(window: &tauri::Window, event: &WindowEvent) {
         return;
     }
     let selection = window.state::<InputSelection>();
-    let update = match drag {
-        DragDropEvent::Enter { .. } => DropUpdate::Enter,
-        DragDropEvent::Leave => DropUpdate::Leave,
-        DragDropEvent::Drop { paths, .. } => apply_drop(&selection, paths),
-        _ => return,
+    // With no page listening, nobody could see what a drop did, so it is ignored.
+    let Some(channel) = selection.drop_channel() else {
+        return;
     };
-    let channel = selection
-        .drop_updates
-        .lock()
-        .ok()
-        .and_then(|channel| channel.clone());
-    if let Some(channel) = channel {
-        // A reloading page re-registers its channel; a missed update is harmless.
-        let _ = channel.send(update);
+    // A reloading page re-registers its channel; a missed update is harmless.
+    match drag {
+        DragDropEvent::Enter { .. } if selection.convert_active() => {
+            let _ = channel.send(DropUpdate::Enter);
+        }
+        DragDropEvent::Leave => {
+            let _ = channel.send(DropUpdate::Leave);
+        }
+        DragDropEvent::Drop { paths, .. } => match admit_drop(&selection, paths.len()) {
+            Err(update) => {
+                let _ = channel.send(update);
+            }
+            Ok((busy, token)) => {
+                let offered = paths.clone();
+                // Sent before the worker starts, so it always precedes the result.
+                let _ = channel.send(DropUpdate::Checking {
+                    count: offered.len(),
+                });
+                let app = window.app_handle().clone();
+                tauri::async_runtime::spawn_blocking(move || {
+                    let _busy = busy;
+                    let selection = app.state::<InputSelection>();
+                    let classified = inputs::classify(&offered);
+                    let _ = channel.send(drop_result(&selection, token, classified));
+                });
+            }
+        },
+        _ => {}
+    }
+}
+
+/// Decides on the event loop, without file-system access, whether a drop of `count` items is
+/// checked. On success the caller owns the busy flag until the worker finishes.
+fn admit_drop(selection: &InputSelection, count: usize) -> Result<(BusyGuard, u64), DropUpdate> {
+    let rejected = |message: &str| DropUpdate::Rejected {
+        message: message.to_string(),
+    };
+    if !selection.convert_active() {
+        return Err(DropUpdate::Ignored);
+    }
+    if count == 0 {
+        return Err(rejected("No files were dropped."));
+    }
+    inputs::check_offered_count(count).map_err(rejected)?;
+    let busy = selection.try_busy().ok_or_else(|| rejected(BUSY))?;
+    match selection.begin() {
+        Ok(Some(token)) => Ok((busy, token)),
+        Ok(None) => Err(DropUpdate::Ignored),
+        Err(message) => Err(rejected(message)),
     }
 }
 
 /// A successful drop replaces the selection, like a new choice in the file dialog.
-/// Empty, wholly unsupported or oversized drops keep the current selection.
-fn apply_drop(selection: &InputSelection, dropped: &[PathBuf]) -> DropUpdate {
-    let rejected = |message: &str| DropUpdate::Rejected {
-        message: message.to_string(),
-    };
-    if selection
-        .picking
-        .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
-        .is_err()
-    {
-        return rejected("Close the file dialog before dropping files.");
-    }
-    let _guard = PickingGuard(&selection.picking);
-
-    let inputs::Dropped { paths, skipped } = match inputs::accept_dropped(dropped) {
-        Ok(accepted) => accepted,
-        Err(message) => return rejected(message),
-    };
-    if paths.is_empty() {
-        return rejected(&skipped.summary().map_or_else(
-            || "No files were dropped.".to_string(),
-            |summary| format!("No supported files were dropped. {summary}."),
-        ));
-    }
-    let names = inputs::display_names(&paths);
-    match selection.paths.lock() {
-        Ok(mut current) => *current = paths,
-        Err(_) => return rejected("The selection could not be updated."),
-    }
-    DropUpdate::Accepted {
-        names,
-        skipped: skipped.summary(),
+fn drop_result(
+    selection: &InputSelection,
+    token: u64,
+    classified: Result<inputs::Accepted, &'static str>,
+) -> DropUpdate {
+    match settle(selection, token, classified, "dropped") {
+        Settled::Committed { names, skipped } => DropUpdate::Accepted { names, skipped },
+        Settled::Rejected(message) => DropUpdate::Rejected { message },
+        Settled::Stale => DropUpdate::Rejected {
+            message: LEFT_CONVERT.to_string(),
+        },
     }
 }
 
@@ -217,7 +394,141 @@ fn main() -> Result<(), tauri::Error> {
         .invoke_handler(tauri::generate_handler![
             get_app_info,
             choose_input_files,
+            set_input_workspace,
             watch_input_drops
         ])
         .run(tauri::generate_context!())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn in_convert() -> InputSelection {
+        let selection = InputSelection::default();
+        selection.set_convert_active(true).expect("set workspace");
+        selection
+    }
+
+    fn paths(selection: &InputSelection) -> Vec<PathBuf> {
+        selection.shared.lock().expect("lock").paths.clone()
+    }
+
+    fn offer(paths: &[&str]) -> Result<inputs::Accepted, &'static str> {
+        Ok(inputs::Accepted {
+            paths: paths.iter().map(PathBuf::from).collect(),
+            skipped: inputs::Skipped::default(),
+        })
+    }
+
+    #[test]
+    fn drops_are_ignored_until_convert_is_reported_and_after_leaving_it() {
+        let selection = InputSelection::default();
+        assert!(matches!(
+            admit_drop(&selection, 1),
+            Err(DropUpdate::Ignored)
+        ));
+
+        selection.set_convert_active(true).expect("set workspace");
+        let (busy, token) = admit_drop(&selection, 1).expect("admitted in Convert");
+        drop(busy);
+        assert!(matches!(
+            drop_result(&selection, token, offer(&["a.mp4"])),
+            DropUpdate::Accepted { .. }
+        ));
+
+        selection.set_convert_active(false).expect("set workspace");
+        assert!(matches!(
+            admit_drop(&selection, 1),
+            Err(DropUpdate::Ignored)
+        ));
+        assert_eq!(paths(&selection), [PathBuf::from("a.mp4")]);
+        assert!(
+            selection.try_busy().is_some(),
+            "an ignored drop does not hold the flag"
+        );
+    }
+
+    #[test]
+    fn oversized_and_empty_drops_are_rejected_before_any_work() {
+        let selection = in_convert();
+        for count in [0, inputs::MAX_OFFERED_ITEMS + 1] {
+            assert!(matches!(
+                admit_drop(&selection, count),
+                Err(DropUpdate::Rejected { .. })
+            ));
+        }
+        assert!(admit_drop(&selection, inputs::MAX_OFFERED_ITEMS).is_ok());
+    }
+
+    #[test]
+    fn one_picker_or_drop_at_a_time() {
+        let selection = in_convert();
+        let picker = selection.try_busy().expect("dialog opens");
+        assert!(
+            matches!(admit_drop(&selection, 1), Err(DropUpdate::Rejected { message }) if message == BUSY)
+        );
+        drop(picker);
+        let (_drop, _) = admit_drop(&selection, 1).expect("admitted");
+        assert!(
+            selection.try_busy().is_none(),
+            "the dialog waits for the drop check"
+        );
+    }
+
+    #[test]
+    fn a_workspace_round_trip_makes_work_in_progress_stale() {
+        let selection = in_convert();
+        let (_busy, token) = admit_drop(&selection, 1).expect("admitted");
+        selection.set_convert_active(false).expect("leave");
+        selection.set_convert_active(true).expect("return");
+
+        assert!(matches!(
+            drop_result(&selection, token, offer(&["late.mp4"])),
+            DropUpdate::Rejected { message } if message == LEFT_CONVERT
+        ));
+        assert!(paths(&selection).is_empty());
+    }
+
+    #[test]
+    fn a_newer_operation_supersedes_an_older_one() {
+        let selection = in_convert();
+        let older = selection.begin().expect("begin").expect("in Convert");
+        let newer = selection.begin().expect("begin").expect("in Convert");
+        assert!(matches!(
+            settle(&selection, older, offer(&["old.mp4"]), "chosen"),
+            Settled::Stale
+        ));
+        assert!(matches!(
+            settle(&selection, newer, offer(&["new.mp4"]), "chosen"),
+            Settled::Committed { .. }
+        ));
+        assert_eq!(paths(&selection), [PathBuf::from("new.mp4")]);
+    }
+
+    #[test]
+    fn rejected_offers_keep_the_selection_and_explain_why() {
+        let selection = in_convert();
+        let first = selection.begin().expect("begin").expect("in Convert");
+        settle(&selection, first, offer(&["kept.wav"]), "dropped");
+
+        let token = selection.begin().expect("begin").expect("in Convert");
+        let unsupported = Ok(inputs::Accepted {
+            paths: Vec::new(),
+            skipped: inputs::Skipped {
+                folders: 1,
+                ..inputs::Skipped::default()
+            },
+        });
+        assert!(matches!(
+            drop_result(&selection, token, unsupported),
+            DropUpdate::Rejected { message }
+                if message == "No supported files were dropped. 1 item skipped: 1 folder."
+        ));
+        assert!(matches!(
+            drop_result(&selection, token, Err(inputs::TOO_MANY_ITEMS)),
+            DropUpdate::Rejected { message } if message == inputs::TOO_MANY_ITEMS
+        ));
+        assert_eq!(paths(&selection), [PathBuf::from("kept.wav")]);
+    }
 }
