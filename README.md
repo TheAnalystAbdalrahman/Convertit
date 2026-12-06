@@ -15,7 +15,7 @@ Convert · Compress · Merge · Split · Rename
 
 ## Why
 
-Converting, shrinking and renaming files shouldn't need a subscription, an account or an upload to someone else's server. Convertit is a free desktop app being built to do this everyday file work on your own computer. Today you can turn the audio in MP4, M4A and WAV files into MP3 or M4A (keeping the original audio in M4A needs an AAC track), many files at a time, and rename many files at once with undo. Images, PDFs and video are still being built. It is the first in a series of free apps, with their source public on GitHub, built to replace software people are used to paying for every month.
+Converting, shrinking and renaming files shouldn't need a subscription, an account or an upload to someone else's server. Convertit is a free desktop app being built to do this everyday file work on your own computer. Today you can turn the audio in MP4, M4A and WAV files into MP3 or M4A (keeping the original audio in M4A needs an AAC track), convert and shrink JPEG, PNG and WebP images, many files at a time, and rename many files at once with undo. PDFs and video are still being built. It is the first in a series of free apps, with their source public on GitHub, built to replace software people are used to paying for every month.
 
 ## Principles
 
@@ -28,16 +28,19 @@ Converting, shrinking and renaming files shouldn't need a subscription, an accou
 
 **Version 0.1.0 · in development.** The desktop app opens with its Convert, Compress, Merge, Split and Rename sections.
 
-- **Convert.** Choose or drop MP4, M4A or WAV files and see each one's length and tracks. Convert them all at once into MP3, a smaller MP3, M4A at 128 kbit/s, or M4A with the original AAC audio. A few run at a time, and each file shows its own progress, result, Cancel and Show in folder. Files that cannot be converted are skipped, with the reason shown.
+- **Convert.** Choose or drop MP4, M4A or WAV files and see each one's length and tracks. Convert them all at once into MP3, a smaller MP3, M4A at 128 kbit/s, or M4A with the original AAC audio.
+- **Images.** Choose or drop JPEG, PNG or WebP images and see each one's type and size. Convert them to JPEG, PNG or WebP at high quality, balanced or small size. The picture is turned the way it is meant to be shown. Location and other photo details are removed, and transparent areas become white in JPEG. A few run at a time, and each file shows its own progress, result, Cancel and Show in folder. Files that cannot be converted are skipped, with the reason shown.
+
+Audio and images both run in the same list. A mixed selection converts the files that match the chosen format and skips the others, with the reason shown.
 - **Recent conversions.** Convert keeps a list of past conversions, even after a crash, with Retry for one that failed, was cancelled or was interrupted, if its original is unchanged.
 - **Rename.** Preview every new name, then rename the files and undo the last rename if you change your mind. Undo leaves alone any file edited or moved since.
 
-The Compress, Merge and Split sections don't do anything yet. To save space on audio, use the smaller MP3 or the 128 kbit/s M4A in Convert.
+The Compress, Merge and Split sections don't do anything yet. To save space, use the smaller MP3 or the 128 kbit/s M4A for audio, or the small-size quality for images, in Convert.
 
 | Feature | Status |
 |---|---|
 | Desktop app with navigation between Convert, Compress, Merge, Split and Rename sections | ✅ Available |
-| Choose MP4, M4A and WAV files in Convert (up to 1,000 at once) | ✅ Available |
+| Choose MP4, M4A and WAV files and JPEG, PNG and WebP images in Convert (up to 1,000 at once) | ✅ Available |
 | Drag and drop files into Convert | ✅ Available |
 | See details of each chosen MP4, M4A or WAV file (length, audio and video tracks) | ✅ Available |
 | Turn the audio in MP4, M4A and WAV files into MP3, or copy AAC audio into M4A | ✅ Available |
@@ -49,7 +52,7 @@ The Compress, Merge and Split sections don't do anything yet. To save space on a
 | Converted files never replace existing ones | ✅ Available |
 | Preview a bulk rename and spot name clashes before anything changes | ✅ Available |
 | Apply a bulk rename and undo it | ✅ Available |
-| Convert and compress JPEG, PNG and WebP images | 📋 Planned |
+| Convert and compress JPEG, PNG and WebP images | ✅ Available |
 | Merge, split and slim down PDFs | 📋 Planned |
 | Convert and compress common video formats | 📋 Planned |
 | Merge and split audio and video | 📋 Planned |
@@ -59,7 +62,7 @@ The Compress, Merge and Split sections don't do anything yet. To save space on a
 
 ## What's next
 
-1. **Images.** You will be able to convert and compress JPEG, PNG and WebP images.
+1. **Merging.** You will be able to join audio tracks and compatible video clips in the order you choose.
 2. **PDFs.** You will be able to merge PDFs in the order you choose and split them into page ranges.
 3. **Video.** You will be able to convert and shrink common video files.
 
@@ -76,6 +79,7 @@ The Compress, Merge and Split sections don't do anything yet. To save space on a
 - Convert runs many files as one batch, a few at a time (you can choose how many), with progress, a result, Cancel and Show in folder for each file, Cancel all, and a summary. A file that fails does not stop the others, and files that cannot be converted are listed with the reason before anything runs.
 - Convert adds two formats for saving space: a smaller MP3, and M4A at a fixed 128 kbit/s. Neither is always smaller than the original, so a result that ends up larger says so.
 - Convert records each conversion. Recent conversions lists them with Retry, which first checks that the original is unchanged, and Clear finished. If Convertit closes before a conversion finishes, the next start marks it as interrupted, along with any that were still waiting. It also removes the unfinished file a conversion left, if that is still the file Convertit made; one it cannot remove yet is tried again at the next start. FFmpeg stops when Convertit does.
+- Convert handles JPEG, PNG and WebP images: choose or drop them, see each one's type and size, and convert them to JPEG, PNG or WebP at high quality, balanced or small size, in the same list, history and Retry as audio. The picture is turned the way it is meant to be shown, and location and other photo details are removed. A colour profile is kept when it still describes the converted picture. Animated WebP and other image types are refused with a reason. Each result is checked before it is saved, and it never replaces an existing file.
 - Every change to `main` is built and checked on Windows automatically.
 
 ## Download
@@ -101,7 +105,7 @@ npm run tauri -- dev
 
 Select **Check connection** in the desktop window. The status should report the app name and version returned by Rust.
 
-- **Convert** reads and converts files with FFmpeg. To get the development engine, follow [fixtures/FFMPEG.md](fixtures/FFMPEG.md), then set `CONVERTIT_ENGINE_DIR` to the prepared folder before starting the app. Without it, Convert cannot read or convert files.
+- **Convert** reads and converts audio with FFmpeg. To get the development engine, follow [fixtures/FFMPEG.md](fixtures/FFMPEG.md), then set `CONVERTIT_ENGINE_DIR` to the prepared folder before starting the app. Without it, Convert cannot read newly chosen files, images included, or convert audio. Retrying an image conversion from the history does not need it.
 - **Rename** renames real files. Try it on copies first.
 
 To type-check and bundle the frontend, run `npm run build`. To run the frontend unit and component tests, run `npm test`. To compile the desktop executable with embedded frontend assets, run `npm run tauri -- build --no-bundle`. The executable is `src-tauri/target/release/convertit.exe`.
