@@ -206,12 +206,17 @@ impl Watch for JobWatch<'_> {
 /// the only audio track and fails if there are several. Setting `cancel` stops the job at
 /// the next step, including while FFprobe or FFmpeg runs; a job cancelled before it ends
 /// always ends as cancelled.
+///
+/// `reserved` hears about the temporary output while it would still delete itself if the
+/// process ended, so the caller can record it before it can outlast a crash. If it fails,
+/// the output is removed and the job fails with its message.
 pub fn run_job(
     engine: &Engine,
     source: &Path,
     preset: Preset,
     track: Option<u32>,
     cancel: &AtomicBool,
+    reserved: &mut dyn FnMut(&ReservedOutput) -> Result<(), String>,
     report: &mut dyn FnMut(JobUpdate),
 ) -> JobEnd {
     let cancelled = || cancel.load(Ordering::SeqCst);
@@ -247,14 +252,20 @@ pub fn run_job(
     let Some(dir) = source.parent() else {
         return stop("The source file has no folder.".into());
     };
-    let reserved = match ReservedOutput::create(dir) {
-        Ok(reserved) => reserved,
-        Err(error) => {
-            return stop(format!(
-                "The output could not be created next to the source. {error}"
-            ));
-        }
+    let not_created = |error: PublishError| {
+        format!("The output could not be created next to the source. {error}")
     };
+    let mut reservation = match ReservedOutput::create(dir) {
+        Ok(reservation) => reservation,
+        Err(error) => return stop(not_created(error)),
+    };
+    if let Err(message) = reserved(&reservation) {
+        return discard(reservation, cancel, message);
+    }
+    if let Err(error) = reservation.keep() {
+        return discard(reservation, cancel, not_created(error));
+    }
+    let reserved = reservation;
     let args = match media_convert::ffmpeg_args(preset, source, chosen.index, reserved.temp_path())
     {
         Ok(args) => args,
@@ -562,9 +573,15 @@ mod tests {
         cancel: &AtomicBool,
     ) -> (JobEnd, Vec<JobUpdate>) {
         let mut updates = Vec::new();
-        let end = run_job(engine, source, preset, track, cancel, &mut |update| {
-            updates.push(update)
-        });
+        let end = run_job(
+            engine,
+            source,
+            preset,
+            track,
+            cancel,
+            &mut |_| Ok(()),
+            &mut |update| updates.push(update),
+        );
         (end, updates)
     }
 
@@ -666,6 +683,7 @@ mod tests {
             Preset::Mp3,
             None,
             &cancel,
+            &mut |_| Ok(()),
             &mut |update| {
                 if matches!(update, JobUpdate::Progress(_)) {
                     cancel.store(true, Ordering::SeqCst);
@@ -693,6 +711,7 @@ mod tests {
             Preset::Mp3,
             None,
             &cancel,
+            &mut |_| Ok(()),
             &mut |update| {
                 if update == JobUpdate::Validating {
                     cancel.store(true, Ordering::SeqCst);
@@ -700,6 +719,38 @@ mod tests {
             },
         );
         assert_eq!(end, JobEnd::Cancelled { cleaned: true });
+        assert_eq!(names(&tmp.0), ["short.mp4"]);
+    }
+
+    #[test]
+    fn a_reservation_that_cannot_be_recorded_is_removed_before_ffmpeg_runs() {
+        let Some(engine) = engine() else { return };
+        let tmp = TempDir::new("unrecorded");
+        let source = tmp.0.join("short.mp4");
+        generate(&engine, &source, 1, "aac");
+        let mut seen = false;
+        let mut updates = Vec::new();
+        let end = run_job(
+            &engine,
+            &source,
+            Preset::Mp3,
+            None,
+            &AtomicBool::new(false),
+            &mut |reservation| {
+                seen = reservation.temp_path().exists();
+                Err("The job history could not be saved.".into())
+            },
+            &mut |update| updates.push(update),
+        );
+        assert_eq!(
+            end,
+            JobEnd::Failed {
+                message: "The job history could not be saved.".into(),
+                cleaned: true
+            }
+        );
+        assert!(seen, "the hook saw the reserved file");
+        assert!(updates.is_empty(), "FFmpeg never started");
         assert_eq!(names(&tmp.0), ["short.mp4"]);
     }
 

@@ -19,6 +19,14 @@
 //! fail with a sharing violation. That is why `DELETE` is requested only after the engine
 //! has finished.
 //!
+//! Until [`ReservedOutput::keep`], the file deletes itself: it is created through a second,
+//! provisional handle with `DELETE` access and `FILE_FLAG_DELETE_ON_CLOSE`. If the process
+//! ends before then, Windows closes that handle and removes the file, so a caller can
+//! record the file's identity first and never leave an unrecorded file behind. `keep`
+//! clears delete-on-close (`FILE_DISPOSITION_FLAG_ON_CLOSE` without `DELETE`, Windows 10
+//! 1709 and later) and closes the provisional handle, after which the engine can open the
+//! file. Publication keeps the file first if the caller has not.
+//!
 //! Publication and cleanup never reopen the temporary file by path. `ReOpenFile` derives a
 //! new handle from the guard, and that handle always refers to the same file object. It then
 //! renames the file with `FILE_RENAME_INFO` (`ReplaceIfExists` = FALSE) or marks it for
@@ -151,7 +159,8 @@ pub struct ReservedOutput(imp::Staged);
 
 impl ReservedOutput {
     /// Creates an empty, uniquely named temporary file in `dir`. See the module docs for
-    /// the accepted path forms.
+    /// the accepted path forms. The file deletes itself, even if the process ends, until
+    /// [`ReservedOutput::keep`].
     pub fn create(dir: &Path) -> Result<Self, PublishError> {
         imp::Staged::create(dir).map(Self)
     }
@@ -167,6 +176,19 @@ impl ReservedOutput {
     /// handle when it was created, so a file put in its place later never matches.
     pub fn identity(&self) -> (u64, [u8; 16]) {
         self.0.identity()
+    }
+
+    /// Stops the file from deleting itself when the process ends. Call this once its identity
+    /// is recorded and before the engine opens it, which fails until then.
+    pub fn keep(&mut self) -> Result<(), PublishError> {
+        self.0.keep()
+    }
+
+    /// Lets go of the reservation the way a crash would: its handles close and no cleanup
+    /// code runs.
+    #[cfg(test)]
+    pub(crate) fn abandon(self) {
+        self.0.abandon();
     }
 
     /// Renames the temporary file to the first candidate that does not exist yet.
@@ -401,6 +423,15 @@ mod imp {
             match *self {}
         }
 
+        pub fn keep(&mut self) -> Result<(), PublishError> {
+            match *self {}
+        }
+
+        #[cfg(test)]
+        pub fn abandon(self) {
+            match self {}
+        }
+
         pub fn identity(&self) -> (u64, [u8; 16]) {
             match *self {}
         }
@@ -416,6 +447,28 @@ mod imp {
             match self {}
         }
     }
+}
+
+/// Removes a temporary output that an earlier run reserved and never settled, if the file
+/// at `path` is still that one: a regular file named like a reservation whose volume and
+/// file ID are `identity`. Returns `true` once no such file is at `path`, including when
+/// another file took its place, which is left alone. A path not named like a reservation
+/// never held one, so it is never touched and gives `true`.
+#[cfg(windows)]
+pub fn remove_unsettled(path: &Path, identity: (u64, [u8; 16])) -> io::Result<bool> {
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("");
+    if !(name.starts_with(STAGING_PREFIX) && name.ends_with(".part")) {
+        return Ok(true);
+    }
+    imp::remove_if_same(path, identity)
+}
+
+#[cfg(not(windows))]
+pub fn remove_unsettled(_path: &Path, _identity: (u64, [u8; 16])) -> io::Result<bool> {
+    Err(io::ErrorKind::Unsupported.into())
 }
 
 /// Handle-level helpers the rename journal (#13) shares: a folder handle, a file's
@@ -440,8 +493,9 @@ mod imp {
     use windows_sys::Win32::Foundation::{INVALID_HANDLE_VALUE, RtlNtStatusToDosError};
     use windows_sys::Win32::Storage::FileSystem::{
         DELETE, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
-        FILE_DISPOSITION_FLAG_DELETE, FILE_DISPOSITION_FLAG_POSIX_SEMANTICS,
-        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_INFO_BY_HANDLE_CLASS,
+        FILE_DISPOSITION_FLAG_DELETE, FILE_DISPOSITION_FLAG_ON_CLOSE,
+        FILE_DISPOSITION_FLAG_POSIX_SEMANTICS, FILE_FLAG_BACKUP_SEMANTICS,
+        FILE_FLAG_DELETE_ON_CLOSE, FILE_FLAG_OPEN_REPARSE_POINT, FILE_INFO_BY_HANDLE_CLASS,
         FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TRAVERSE,
         FileAttributeTagInfo, FileDispositionInfo, FileDispositionInfoEx, FileIdInfo,
         FileStandardInfo, GetFileInformationByHandleEx, ReOpenFile, SetFileInformationByHandle,
@@ -511,8 +565,10 @@ mod imp {
         name: Vec<u16>,
         temp_path: PathBuf,
         id: FileId,
-        /// The creation handle; see "Ownership" in the module docs.
+        /// Attributes only; see "Ownership" in the module docs.
         guard: File,
+        /// The creation handle, with `DELETE` and delete-on-close, until `keep`.
+        provisional: Option<File>,
         settled: bool,
     }
 
@@ -540,29 +596,25 @@ mod imp {
                     .map_err(PublishError::InvalidPath)?
                     .to_path_buf();
                 // `write` only satisfies std's rule for `create_new`; `access_mode` replaces
-                // the requested access with attributes only.
+                // the requested access. Delete-on-close needs `DELETE`.
                 let created = OpenOptions::new()
                     .write(true)
                     .create_new(true)
-                    .access_mode(FILE_READ_ATTRIBUTES)
+                    .access_mode(DELETE | FILE_READ_ATTRIBUTES)
                     .share_mode(SHARE_ALL)
-                    .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+                    .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_DELETE_ON_CLOSE)
                     .open(&temp_path);
-                let guard = match created {
+                let provisional = match created {
                     Ok(file) => file,
                     Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
                     Err(error) => return Err(publish_error(error)),
                 };
+                // Closing `provisional` on any early return removes the new file.
+                let guard =
+                    reopen(&provisional, FILE_READ_ATTRIBUTES, SHARE_ALL).map_err(publish_error)?;
                 let id = match query::<FileId>(&guard, FileIdInfo) {
                     Ok(id) if id.volume == dir_id.volume => id,
                     result => {
-                        // Nothing has seen the path yet, so the new object is removed
-                        // through its own handle without a path check.
-                        if let Ok(deleter) =
-                            reopen(&guard, DELETE, FILE_SHARE_READ | FILE_SHARE_WRITE)
-                        {
-                            let _ = delete_by_handle(&deleter);
-                        }
                         return Err(match result {
                             Ok(_) => PublishError::DestinationChanged,
                             Err(_) => PublishError::Unsupported,
@@ -578,6 +630,7 @@ mod imp {
                     temp_path,
                     id,
                     guard,
+                    provisional: Some(provisional),
                     settled: false,
                 });
             }
@@ -588,6 +641,37 @@ mod imp {
             &self.temp_path
         }
 
+        pub fn keep(&mut self) -> Result<(), PublishError> {
+            let Some(provisional) = self.provisional.take() else {
+                return Ok(());
+            };
+            // ON_CLOSE without DELETE clears the delete-on-close state.
+            let flags: u32 = FILE_DISPOSITION_FLAG_ON_CLOSE;
+            // SAFETY: `flags` is a complete FILE_DISPOSITION_INFO_EX (one ULONG) that outlives
+            // the call, and the handle stays open for it.
+            let ok = unsafe {
+                SetFileInformationByHandle(
+                    provisional.as_raw_handle(),
+                    FileDispositionInfoEx,
+                    (&raw const flags).cast(),
+                    size_of::<u32>() as u32,
+                )
+            };
+            if ok == 0 {
+                let error = io::Error::last_os_error();
+                // Still provisional: discarding it closes the handle, which removes it.
+                self.provisional = Some(provisional);
+                return Err(publish_error(error));
+            }
+            Ok(())
+        }
+
+        #[cfg(test)]
+        pub fn abandon(mut self) {
+            // Drop then only closes the handles.
+            self.settled = true;
+        }
+
         pub fn identity(&self) -> (u64, [u8; 16]) {
             (self.id.volume, self.id.file)
         }
@@ -596,6 +680,7 @@ mod imp {
             mut self,
             candidates: &mut dyn Iterator<Item = PathBuf>,
         ) -> Result<PathBuf, PublishError> {
+            self.keep()?;
             // Sharing only reading fails while a writer or deleter still has the file open,
             // and from here on blocks new ones.
             let mover = reopen(&self.guard, DELETE | FILE_READ_ATTRIBUTES, FILE_SHARE_READ)
@@ -637,7 +722,11 @@ mod imp {
             self.remove()
         }
 
-        fn remove(&self) -> Result<(), PublishError> {
+        fn remove(&mut self) -> Result<(), PublishError> {
+            // A provisional file goes when its handles close, which follows at once.
+            if self.provisional.take().is_some() {
+                return Ok(());
+            }
             // Readers and writers that share DELETE may stay open. Not sharing DELETE stops
             // anyone from renaming the entry between the check and the deletion.
             let deleter = reopen(
@@ -710,6 +799,34 @@ mod imp {
 
     pub(super) fn path_id(path: &Path, flags: u32) -> io::Result<FileId> {
         query(&open_attributes(path, flags)?, FileIdInfo)
+    }
+
+    /// Deletes the entry at `path` itself if it is the regular file `identity`. Not sharing
+    /// DELETE stops anyone from renaming the entry between the check and the deletion.
+    /// Returns whether `path` is now free of that file.
+    pub(super) fn remove_if_same(path: &Path, identity: (u64, [u8; 16])) -> io::Result<bool> {
+        let file = match OpenOptions::new()
+            .access_mode(DELETE | FILE_READ_ATTRIBUTES)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+            .custom_flags(NO_FOLLOW)
+            .open(path)
+        {
+            Ok(file) => file,
+            // A missing folder gives NotFound too.
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(true),
+            Err(error) => return Err(error),
+        };
+        let id: FileId = query(&file, FileIdInfo)?;
+        let standard: StandardInfo = query(&file, FileStandardInfo)?;
+        let tag: AttributeTagInfo = query(&file, FileAttributeTagInfo)?;
+        if (id.volume, id.file) != identity
+            || standard.directory != 0
+            || tag.attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
+        {
+            return Ok(true);
+        }
+        delete_by_handle(&file)?;
+        Ok(true)
     }
 
     /// The volume serial number and 128-bit file ID of the object behind `file`.
@@ -897,6 +1014,40 @@ mod tests {
     }
 
     #[test]
+    fn an_unsettled_reservation_is_removed_only_while_it_is_the_same_file() {
+        let dir = TempDir::new("unsettled");
+        // A crash leaves the reservation behind without settling it.
+        let mut reserved = ReservedOutput::create(&dir.0).unwrap();
+        reserved.keep().unwrap();
+        let (path, identity) = (reserved.temp_path().to_path_buf(), reserved.identity());
+        reserved.abandon();
+        fs::write(&path, b"partial").unwrap();
+
+        // Another file in its place is left alone, and the reservation counts as gone.
+        let moved = dir.file("moved.part");
+        fs::rename(&path, &moved).unwrap();
+        fs::write(&path, b"someone else's").unwrap();
+        assert!(remove_unsettled(&path, identity).unwrap());
+        assert_eq!(fs::read(&path).unwrap(), b"someone else's");
+
+        fs::remove_file(&path).unwrap();
+        fs::rename(&moved, &path).unwrap();
+        assert!(remove_unsettled(&path, identity).unwrap());
+        assert!(!path.exists());
+        // Already removed, or its folder is gone.
+        assert!(remove_unsettled(&path, identity).unwrap());
+        let in_missing = dir.file("gone").join(path.file_name().unwrap());
+        assert!(remove_unsettled(&in_missing, identity).unwrap());
+
+        // Only reservation names are ever touched.
+        let other = dir.file("song.mp3");
+        fs::write(&other, b"music").unwrap();
+        let id = file_identity(&fs::File::open(&other).unwrap()).unwrap();
+        assert!(remove_unsettled(&other, id).unwrap());
+        assert_eq!(fs::read(&other).unwrap(), b"music");
+    }
+
+    #[test]
     fn publishes_the_written_file_under_a_free_name() {
         let dir = TempDir::new("publish");
         let reserved = ReservedOutput::create(&dir.0).unwrap();
@@ -962,10 +1113,41 @@ mod tests {
     }
 
     #[test]
+    fn a_reservation_removes_itself_if_abandoned_before_it_is_kept() {
+        let dir = TempDir::new("abandoned");
+        // As a crash before the caller recorded it: the handles close and no code runs.
+        let reserved = ReservedOutput::create(&dir.0).unwrap();
+        assert_eq!(names(&dir.0).len(), 1);
+        reserved.abandon();
+        assert!(names(&dir.0).is_empty());
+
+        // Once kept it stays, for recovery to remove by its recorded identity.
+        let mut reserved = ReservedOutput::create(&dir.0).unwrap();
+        reserved.keep().unwrap();
+        reserved.keep().unwrap();
+        let path = reserved.temp_path().to_path_buf();
+        reserved.abandon();
+        assert!(path.exists());
+        fs::remove_file(&path).unwrap();
+
+        // Discarding or publishing one that was never kept works as before.
+        let reserved = ReservedOutput::create(&dir.0).unwrap();
+        assert_eq!(reserved.discard(), Ok(()));
+        assert!(names(&dir.0).is_empty());
+        let reserved = ReservedOutput::create(&dir.0).unwrap();
+        fs::write(reserved.temp_path(), b"done").unwrap();
+        let out = dir.file("out.mp3");
+        assert_eq!(reserved.publish_first_free([out.clone()]), Ok(out.clone()));
+        assert_eq!(fs::read(&out).unwrap(), b"done");
+        assert_eq!(names(&dir.0), ["out.mp3"]);
+    }
+
+    #[test]
     fn never_publishes_or_removes_an_entry_it_did_not_create() {
         let dir = TempDir::new("owner");
         // Publication: the staged name was moved away and a foreign file put in its place.
-        let reserved = ReservedOutput::create(&dir.0).unwrap();
+        let mut reserved = ReservedOutput::create(&dir.0).unwrap();
+        reserved.keep().unwrap();
         let staged = reserved.temp_path().to_path_buf();
         fs::write(&staged, b"ours").unwrap();
         fs::rename(&staged, dir.file("moved-1.part")).unwrap();
@@ -977,7 +1159,8 @@ mod tests {
         assert!(!dir.file("out.mp3").exists());
 
         // Cleanup: the same swap, then the job is cancelled.
-        let reserved = ReservedOutput::create(&dir.0).unwrap();
+        let mut reserved = ReservedOutput::create(&dir.0).unwrap();
+        reserved.keep().unwrap();
         let staged = reserved.temp_path().to_path_buf();
         fs::rename(&staged, dir.file("moved-2.part")).unwrap();
         fs::write(&staged, b"foreign").unwrap();
@@ -1009,8 +1192,17 @@ mod tests {
         drop(holder);
         fs::remove_file(&control).unwrap();
 
-        // The reservation's guard does not: CRT-style and exclusive writers both open it.
-        let reserved = ReservedOutput::create(&dir.0).unwrap();
+        // Until it is kept, the reservation's provisional handle does the same.
+        let mut reserved = ReservedOutput::create(&dir.0).unwrap();
+        let blocked = OpenOptions::new()
+            .write(true)
+            .share_mode(crt_share)
+            .open(reserved.temp_path())
+            .unwrap_err();
+        assert_eq!(blocked.raw_os_error(), Some(32));
+
+        // Once kept, its guard does not: CRT-style and exclusive writers both open it.
+        reserved.keep().unwrap();
         let mut writer = OpenOptions::new()
             .write(true)
             .share_mode(crt_share)
@@ -1035,7 +1227,8 @@ mod tests {
 
         // Publishing while the writer is still open is refused. Cleanup cannot claim the
         // file either, so it is left in place rather than removed by path.
-        let reserved = ReservedOutput::create(&dir.0).unwrap();
+        let mut reserved = ReservedOutput::create(&dir.0).unwrap();
+        reserved.keep().unwrap();
         let staged = reserved.temp_path().to_path_buf();
         let mut writer = OpenOptions::new()
             .write(true)

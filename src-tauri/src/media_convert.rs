@@ -702,7 +702,8 @@ mod tests {
         for (preset, track) in [(Preset::Mp3, 2), (Preset::M4aCopy, 1)] {
             let chosen = choose_track(&info, Some(track)).unwrap();
             check_compatible(preset, chosen).unwrap();
-            let reserved = ReservedOutput::create(&out_dir.0).unwrap();
+            let mut reserved = ReservedOutput::create(&out_dir.0).unwrap();
+            reserved.keep().unwrap();
             let run = std::process::Command::new(engine.join("ffmpeg.exe"))
                 .args(ffmpeg_args(preset, &source, track, reserved.temp_path()).unwrap())
                 .output()
