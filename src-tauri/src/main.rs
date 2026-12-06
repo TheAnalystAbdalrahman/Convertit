@@ -795,10 +795,28 @@ fn start_batch(
         return Err("Conversion is only available in the main window.".into());
     }
     let sources = batch_sources(&selection, generation, &items, preset)?;
-    let slot = jobs.begin(items.len())?;
+    let plans = sources
+        .into_iter()
+        .zip(&items)
+        .map(|(source, item)| (source, preset, item.track))
+        .collect();
+    run_batch(window, plans, at_once, channel, &jobs, &outputs)
+}
+
+/// Runs `plans`, each a source, what to make of it and the audio track, as one batch: at
+/// most `at_once` at a time, each reported by its place in `plans`, then one summary.
+fn run_batch(
+    window: tauri::WebviewWindow,
+    plans: Vec<(PathBuf, job_store::JobPreset, Option<u32>)>,
+    at_once: usize,
+    channel: Channel<BatchEvent>,
+    jobs: &convert_job::ActiveJob,
+    outputs: &BatchOutputs,
+) -> Result<u64, String> {
+    let slot = jobs.begin(plans.len())?;
     let id = slot.id;
     if let Ok(mut latest) = outputs.0.lock() {
-        *latest = (id, vec![None; items.len()]);
+        *latest = (id, vec![None; plans.len()]);
     }
     let limit = batch::AtOnce::here().clamp(at_once);
     std::thread::Builder::new()
@@ -806,15 +824,16 @@ fn start_batch(
         .spawn(move || {
             let app = window.app_handle().clone();
             let tally = [(); 3].map(|_| std::sync::atomic::AtomicUsize::new(0));
-            batch::run_all(sources.len(), limit, |item| {
+            batch::run_all(plans.len(), limit, |item| {
                 let send = |event| {
                     let _ = channel.send(BatchEvent::Item { item, event });
                 };
+                let (source, preset, track) = plans[item].clone();
                 let plan = Plan::New {
-                    source: sources[item].clone(),
+                    source,
                     also: Vec::new(),
                     preset,
-                    track: items[item].track,
+                    track,
                 };
                 let end = convert_one(&app, plan, &slot.cancel[item], &mut |update| {
                     send(ConvertEvent::Update(update));
@@ -847,6 +866,61 @@ fn start_batch(
         })
         .map(|_| id)
         .map_err(|_| "The conversion could not be started.".to_string())
+}
+
+/// Cuts `parts` out of the file at `index` of selection `generation`, each part a new file
+/// next to it, at most `at_once` at a time, as a batch: progress, Cancel and Show in folder
+/// work for each part as for the items of [`start_batch`]. A fast cut reports where it
+/// really starts and ends. `track` picks the audio track an accurate cut re-encodes.
+///
+/// The parts are checked before anything is claimed: 1 to 20 of them, each ending after it
+/// starts and lasting at least 0.1 seconds, none listed twice. Each job then checks its
+/// part against the file's length.
+#[tauri::command]
+// Tauri passes each command argument separately.
+#[allow(clippy::too_many_arguments)]
+fn start_split(
+    window: tauri::WebviewWindow,
+    generation: u64,
+    index: usize,
+    parts: Vec<media_split::Part>,
+    cut: media_split::CutMode,
+    track: Option<u32>,
+    at_once: usize,
+    channel: Channel<BatchEvent>,
+    selection: tauri::State<'_, InputSelection>,
+    jobs: tauri::State<'_, convert_job::ActiveJob>,
+    outputs: tauri::State<'_, BatchOutputs>,
+) -> Result<u64, String> {
+    if window.label() != MAIN_WINDOW {
+        return Err("Splitting is only available in the main window.".into());
+    }
+    let plans = split_plans(&selection, generation, index, &parts, cut, track)?;
+    run_batch(window, plans, at_once, channel, &jobs, &outputs)
+}
+
+/// One plan for each part of the chosen file, in order, after the checks that need no
+/// probe: the file's length is checked by each job.
+fn split_plans(
+    selection: &InputSelection,
+    generation: u64,
+    index: usize,
+    parts: &[media_split::Part],
+    cut: media_split::CutMode,
+    track: Option<u32>,
+) -> Result<Vec<(PathBuf, job_store::JobPreset, Option<u32>)>, String> {
+    media_split::check_parts(parts, Some(u64::MAX)).map_err(|error| error.to_string())?;
+    if cut == media_split::CutMode::Accurate(media_convert::Preset::M4aCopy) {
+        return Err(media_split::SplitError::CopyNotAccurate.to_string());
+    }
+    let source = selection.source(index, generation)?;
+    Ok(parts
+        .iter()
+        .map(|&part| {
+            let preset = job_store::JobPreset::Cut(job_store::CutPreset { part, cut });
+            (source.clone(), preset, track)
+        })
+        .collect())
 }
 
 /// The source of each item, in order. Refuses an empty or oversized batch, a file named
@@ -1272,6 +1346,7 @@ fn main() -> Result<(), tauri::Error> {
             retry_conversion,
             conversion_limits,
             start_batch,
+            start_split,
             cancel_batch_item,
             show_batch_output,
             cancel_conversion,
@@ -1553,6 +1628,43 @@ mod tests {
     }
 
     const MP3: job_store::JobPreset = job_store::JobPreset::Media(media_convert::Preset::Mp3);
+
+    #[test]
+    fn a_split_plans_one_cut_of_the_chosen_file_for_each_part() {
+        let selection = in_convert();
+        let token = selection.begin().expect("begin").expect("in Convert");
+        settle(&selection, token, offer(&["a.mp4", "b.mp4"]), "chosen");
+        let (_, generation) = selection.snapshot().expect("snapshot");
+        let part = |start_ms, end_ms| media_split::Part { start_ms, end_ms };
+        let fast = media_split::CutMode::Fast;
+        let parts = [part(5_000, 9_000), part(0, 2_500)];
+        let plans = split_plans(&selection, generation, 1, &parts, fast, Some(2)).unwrap();
+        let cut = |part| job_store::JobPreset::Cut(job_store::CutPreset { part, cut: fast });
+        let source = plans[0].0.clone();
+        assert!(source.ends_with("b.mp4"), "{source:?}");
+        assert_eq!(
+            plans,
+            [
+                (source.clone(), cut(parts[0]), Some(2)),
+                (source, cut(parts[1]), Some(2))
+            ]
+        );
+
+        let refused = |parts: &[media_split::Part], cut, index, generation| {
+            split_plans(&selection, generation, index, parts, cut, None).unwrap_err()
+        };
+        assert!(refused(&[], fast, 0, generation).contains("at least one part"));
+        let twice = [part(0, 1_000), part(0, 1_000)];
+        assert!(refused(&twice, fast, 0, generation).contains("listed twice"));
+        assert!(refused(&[part(2_000, 1_000)], fast, 0, generation).contains("end after"));
+        assert!(refused(&[part(0, 50)], fast, 0, generation).contains("shorter than 0.1"));
+        let many: Vec<_> = (0..21).map(|n| part(n * 1_000, n * 1_000 + 500)).collect();
+        assert!(refused(&many, fast, 0, generation).contains("at most 20"));
+        let copy = media_split::CutMode::Accurate(media_convert::Preset::M4aCopy);
+        assert!(refused(&parts, copy, 0, generation).contains("cannot cut accurately"));
+        assert!(refused(&parts, fast, 2, generation).contains("no longer chosen"));
+        assert!(refused(&parts, fast, 0, generation + 1).contains("chosen files changed"));
+    }
 
     #[test]
     fn a_batch_names_each_chosen_file_once_from_one_selection() {
