@@ -11,6 +11,8 @@ test('sizes read as Rust writes them', () => {
   assert.equal(sizeText(1.5 * 1024 ** 3), '1.5 GB');
   assert.equal(savingText({ before: 2_000_000, after: 1_500_000 }), '1.9 MB to 1.4 MB, 25% smaller');
   assert.equal(savingText({ before: 1_000_000, after: 999_000 }), '977 KB to 976 KB, slightly smaller');
+  // Exact savings are not rounded down by floating point.
+  assert.equal(savingText({ before: 100_000, after: 71_000 }), '98 KB to 69 KB, 29% smaller');
 });
 
 test('only PDFs that could be read are compressed', () => {

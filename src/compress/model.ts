@@ -25,7 +25,7 @@ export function sizeText(bytes: number): string {
 
 /** Such as "1.2 MB to 900 KB, 27% smaller". */
 export function savingText({ before, after }: Sizes): string {
-  const percent = before > 0 ? Math.floor(((before - after) / before) * 100) : 0;
+  const percent = before > 0 ? Math.floor(((before - after) * 100) / before) : 0;
   const saving = percent >= 1 ? `${percent}% smaller` : 'slightly smaller';
   return `${sizeText(before)} to ${sizeText(after)}, ${saving}`;
 }

@@ -9,13 +9,14 @@ import { compressBlocker, compressRowStatus, compressStatus, type Sizes } from '
 const ROW_HEIGHT = 64;
 const LIST_HEIGHT = ROW_HEIGHT * 6;
 
-/** One batch on the page: its rows, each finished file's sizes by item, and Rust's ID for
- * it once Compress has answered. */
+/** One batch on the page: its rows, each finished file's sizes by row, Rust's ID for it
+ * once Compress has answered, and the selection it was started from. */
 interface Run {
   rows: Row[];
   sizes: ReadonlyMap<number, Sizes>;
   job: number | null;
   done: boolean;
+  selection: number;
 }
 
 function errorText(error: unknown, fallback: string) {
@@ -89,12 +90,9 @@ export function CompressPanel({
     };
   }, [desktop]);
 
-  // A new selection clears a finished batch. A running one keeps going.
-  const [shownSelection, setShownSelection] = useState(selection);
-  if (selection !== shownSelection) {
-    setShownSelection(selection);
-    if (batch?.done) setBatch(null);
-  }
+  // A batch from an earlier selection is cleared once it has ended, so its results never
+  // stand for the files chosen since. A running one keeps going and stays shown.
+  if (batch?.done && batch.selection !== selection) setBatch(null);
 
   const detailOf = (index: number) => details[index] ?? (unreadable ? { error: unreadable } : undefined);
   const planned = plan(names, detailOf);
@@ -113,7 +111,7 @@ export function CompressPanel({
     setNotice('');
     setCancelling(false);
     setStopping(new Set());
-    setBatch({ rows, sizes: new Map(), job: null, done: false });
+    setBatch({ rows, sizes: new Map(), job: null, done: false, selection });
     const channel = new Channel<BatchEvent>((message) => {
       if (message.kind === 'done') {
         update(current, (state) => ({ ...state, done: true }));
@@ -242,6 +240,11 @@ export function CompressPanel({
         file around them is packed tighter. A smaller copy is saved next to each PDF, such as report optimized.pdf.
         Signed, encrypted and damaged PDFs, and any that would not get smaller, are left as they are.
       </p>
+      {single && (
+        <p className="split-file">
+          <span className="file-name">{single.name}</span>
+        </p>
+      )}
 
       <div className="row">
         {running ? (

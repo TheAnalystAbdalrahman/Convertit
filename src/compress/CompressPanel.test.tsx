@@ -66,6 +66,7 @@ const button = (label: string) =>
 const rows = () => [...container.querySelectorAll('.virtual-list li')].map((row) => row.textContent);
 const hints = () => [...container.querySelectorAll('.row .hint')].map((item) => item.textContent);
 const status = () => container.querySelector('.job-status')?.textContent;
+const fileName = () => container.querySelector('.split-file .file-name')?.textContent;
 const send = (event: BatchEvent) => act(() => sent!(event));
 
 async function settle() {
@@ -150,6 +151,7 @@ test('one PDF reads as a single job', async () => {
   respond(2);
   render(['signed.pdf'], [pdf(1)]);
   await settle();
+  assert.equal(fileName(), 'signed.pdf');
   await act(async () => button('Compress')!.click());
   assert.equal(status(), 'Compressing signed.pdf…');
   assert.equal(button('Cancel')?.disabled, false);
@@ -158,6 +160,27 @@ test('one PDF reads as a single job', async () => {
   send({ kind: 'done', succeeded: 0, failed: 0, cancelled: 0, skipped: 1 });
   assert.equal(status(), message);
   assert.isUndefined(button('Show in folder'));
+});
+
+test('files chosen while a batch runs replace its results once it ends', async () => {
+  respond(3);
+  render(['a.pdf'], [pdf(2)]);
+  await settle();
+  await act(async () => button('Compress')!.click());
+  render(['b.pdf'], [pdf(5)], 2);
+  // The running batch keeps going and stays shown.
+  assert.equal(status(), 'Compressing a.pdf…');
+  assert.equal(fileName(), 'a.pdf');
+  const sizes = { before: 2_000_000, after: 1_500_000 };
+  send({ kind: 'item', item: 0, event: { kind: 'finished', name: 'a optimized.pdf', sizes } });
+  send({ kind: 'done', succeeded: 1, failed: 0, cancelled: 0, skipped: 0 });
+  // Once it ends, the page shows the new choice, ready to compress.
+  assert.equal(status(), '');
+  assert.equal(fileName(), 'b.pdf');
+  assert.isUndefined(button('Show in folder'));
+  assert.equal(button('Compress')?.disabled, false);
+  await act(async () => button('Compress')!.click());
+  assert.equal(status(), 'Compressing b.pdf…');
 });
 
 test('nothing to compress keeps Compress off and says why', async () => {
