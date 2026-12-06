@@ -427,16 +427,24 @@ pub mod test_pdf {
         assemble(&objects, true, "")
     }
 
-    /// A one-page PDF with a signature field, holding a signature when `signed`.
-    pub fn signed(signed: bool) -> Vec<u8> {
+    /// A one-page PDF with a signature field, holding a signature when `signed`, and shown
+    /// on the page as a widget when `widget`.
+    pub fn signed(signed: bool, widget: bool) -> Vec<u8> {
         let value = if signed { " /V 5 0 R" } else { "" };
-        let objects = [
+        let annots = if widget { " /Annots [4 0 R]" } else { "" };
+        let mut objects = vec![
             "<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [4 0 R] /SigFlags 3 >> >>".into(),
             "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".into(),
-            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Resources << >> /Annots [4 0 R] >>".into(),
-            format!("<< /Type /Annot /Subtype /Widget /FT /Sig /T (Signature1) /Rect [0 0 0 0] /P 3 0 R{value} >>"),
-            "<< /Type /Sig /Filter /Adobe.PPKLite /SubFilter /adbe.pkcs7.detached /ByteRange [0 0 0 0] /Contents <00> >>".into(),
+            format!(
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Resources << >>{annots} >>"
+            ),
+            format!(
+                "<< /Type /Annot /Subtype /Widget /FT /Sig /T (Signature1) /Rect [0 0 0 0] /P 3 0 R{value} >>"
+            ),
         ];
+        if signed {
+            objects.push("<< /Type /Sig /Filter /Adobe.PPKLite /SubFilter /adbe.pkcs7.detached /ByteRange [0 0 0 0] /Contents <00> >>".into());
+        }
         assemble(&objects, true, "")
     }
 

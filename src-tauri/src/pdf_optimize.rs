@@ -11,12 +11,14 @@
 //! compresses streams left uncompressed and recompresses Flate streams at the highest
 //! level. Images and fonts are not re-encoded, so every page renders as before.
 //!
-//! A job first reads the source's page count and asks qpdf whether the file is encrypted
-//! or digitally signed. Both are left as they are: rewriting would invalidate a signature
-//! and would have to re-encrypt. The rewritten file must hold as many pages as the source.
-//! It is kept only if it is smaller, as `<stem> optimized.pdf` next to the source, or the
-//! first free name after it. Otherwise it is removed and the job reports no saving. The
-//! source is only read.
+//! A job first reads the source's page count and asks qpdf for every object in the file.
+//! A PDF is left as it is when it is encrypted, when anything in it is or holds a
+//! signature, when qpdf had to repair it to read it, or when qpdf reports any problem while
+//! rewriting it: a rewrite would invalidate a signature, would have to re-encrypt, and
+//! could carry a repair's guesses into a file that looks fine. The rewritten file must hold
+//! as many pages as the source. It is kept only if it is smaller, as `<stem> optimized.pdf`
+//! next to the source, or the first free name after it. Otherwise it is removed and the job
+//! reports no saving. The source is only read.
 
 use std::ffi::OsString;
 use std::fs;
@@ -39,10 +41,12 @@ const OPTIMIZE_LIMITS: Limits = Limits {
     max_stderr: 256 * 1024,
 };
 
-/// The form-field report lists every field, so a very large form takes some room.
+/// The report lists every object's dictionary, without stream data: some 300 bytes an
+/// object, so this allows a document of well over 100,000 objects. A larger one is left as
+/// it is, as one that could not be checked.
 const CHECK_LIMITS: Limits = Limits {
     timeout: Duration::from_secs(2 * 60),
-    max_stdout: 32 * 1024 * 1024,
+    max_stdout: 64 * 1024 * 1024,
     max_stderr: 256 * 1024,
 };
 
@@ -51,6 +55,10 @@ const CHECK_LIMITS: Limits = Limits {
 pub enum Kept {
     Signed,
     Encrypted,
+    /// qpdf had to repair the file to read it.
+    Damaged,
+    /// qpdf warned while rewriting the file.
+    Problems,
 }
 
 impl Kept {
@@ -62,33 +70,57 @@ impl Kept {
             Self::Encrypted => {
                 "This PDF is encrypted. Convertit does not rewrite encrypted PDFs, so it was left as it is."
             }
+            Self::Damaged => {
+                "This PDF is damaged and had to be repaired to be read. Convertit does not rewrite damaged PDFs, so it was left as it is."
+            }
+            Self::Problems => {
+                "The PDF engine found problems in this PDF while rewriting it, so it was left as it is."
+            }
         }
     }
 }
 
-/// Asks qpdf for the file's form fields and encryption.
+/// Asks qpdf for the file's encryption and every object's dictionary.
 pub fn check_args(source: &Path) -> Result<Vec<OsString>, PdfError> {
     Ok(vec![
         "--no-warn".into(),
         "--json=2".into(),
-        "--json-key=acroform".into(),
         "--json-key=encrypt".into(),
+        "--json-key=qpdf".into(),
         pdf_info::engine_path(source)?.into_os_string(),
     ])
 }
 
-/// Reads qpdf's report from [`check_args`]: whether the file is encrypted, or has a
-/// signature field that holds a signature. `None` if the report cannot be read.
+/// Reads qpdf's report from [`check_args`]: whether the file is encrypted, or holds a
+/// signature anywhere. `None` if the report cannot be read.
 pub fn kept_by(report: &[u8]) -> Option<Option<Kept>> {
     let json: serde_json::Value = serde_json::from_slice(report).ok()?;
     if json["encrypt"]["encrypted"].as_bool()? {
         return Some(Some(Kept::Encrypted));
     }
-    let fields = json["acroform"]["fields"].as_array()?;
-    let signed = fields
-        .iter()
-        .any(|field| field["fieldtype"] == "/Sig" && !field["value"].is_null());
+    let objects = json["qpdf"].get(1)?.as_object()?;
+    let signed = objects.values().any(signs);
     Some(signed.then_some(Kept::Signed))
+}
+
+/// Whether `value`, or anything inside it, is or holds a signature: a signature or time
+/// stamp dictionary (`/Type /Sig` or `/DocTimeStamp`, or anything with the `/ByteRange` only
+/// signatures have), a signature field with a value, or a catalog's `/Perms`, which holds
+/// certification and usage-rights signatures. A field need not be on any page to count.
+fn signs(value: &serde_json::Value) -> bool {
+    match value {
+        serde_json::Value::Object(map) => {
+            let is = |key: &str, name: &str| map.get(key).and_then(|v| v.as_str()) == Some(name);
+            map.contains_key("/ByteRange")
+                || is("/Type", "/Sig")
+                || is("/Type", "/DocTimeStamp")
+                || (is("/FT", "/Sig") && map.get("/V").is_some_and(|v| !v.is_null()))
+                || map.get("/Perms").is_some_and(|perms| perms.is_object())
+                || map.values().any(signs)
+        }
+        serde_json::Value::Array(items) => items.iter().any(signs),
+        _ => false,
+    }
 }
 
 /// The qpdf command that rewrites `source` into `output`.
@@ -134,6 +166,12 @@ pub fn run(
         }
     };
     let pages = match pdf_info::page_count_watched(qpdf, source, &mut CancelWatch(cancel)) {
+        Ok(info) if info.repaired => {
+            return JobEnd::Skipped {
+                message: Kept::Damaged.message().into(),
+                cleaned: true,
+            };
+        }
         Ok(info) => info.pages,
         Err(error) => return stop(error.to_string()),
     };
@@ -202,8 +240,16 @@ pub fn run(
         &mut CancelWatch(cancel),
     );
     match run {
-        // 3: done, with warnings about a file qpdf repaired as it read it.
-        Ok(output) if matches!(output.status.code(), Some(0 | 3)) => {}
+        Ok(output) if output.status.code() == Some(0) => {}
+        // 3: written, but with warnings, such as a stream that could not be decoded. What
+        // qpdf did about them may change a page, so nothing is kept.
+        Ok(output) if output.status.code() == Some(3) && !cancelled() => {
+            let cleaned = reserved.discard().is_ok();
+            return JobEnd::Skipped {
+                message: Kept::Problems.message().into(),
+                cleaned,
+            };
+        }
         Ok(_) => {
             return convert_job::discard(
                 reserved,
@@ -264,31 +310,41 @@ mod tests {
 
     #[test]
     fn signed_and_encrypted_reports_are_kept_as_they_are() {
-        let report = |encrypted: bool, fields: &str| {
+        let report = |encrypted: bool, objects: &str| {
             format!(
-                r#"{{"version":2,"acroform":{{"fields":[{fields}],"hasacroform":true}},"encrypt":{{"encrypted":{encrypted}}}}}"#
+                r#"{{"version":2,"encrypt":{{"encrypted":{encrypted}}},"qpdf":[{{"jsonversion":2}},{{"trailer":{{"value":{{"/Root":"1 0 R"}}}},{objects}}}]}}"#
             )
         };
-        let signed = r#"{"fieldtype":"/Sig","value":"5 0 R"}"#;
-        let empty = r#"{"fieldtype":"/Sig","value":null}"#;
-        let text = r#"{"fieldtype":"/Tx","value":"u:hello"}"#;
-        assert_eq!(kept_by(report(false, "").as_bytes()), Some(None));
-        assert_eq!(
-            kept_by(report(false, &format!("{text},{signed}")).as_bytes()),
-            Some(Some(Kept::Signed))
-        );
+        let kept = |encrypted, objects: &str| kept_by(report(encrypted, objects).as_bytes());
+        let catalog = r#""obj:1 0 R":{"value":{"/Type":"/Catalog","/Pages":"2 0 R"}}"#;
+        let text = r#""obj:3 0 R":{"value":{"/FT":"/Tx","/V":"u:hello"}}"#;
+        assert_eq!(kept(false, catalog), Some(None));
+        assert_eq!(kept(false, &format!("{catalog},{text}")), Some(None));
         // An empty signature field holds nothing a rewrite could invalidate.
-        assert_eq!(
-            kept_by(report(false, &format!("{empty},{text}")).as_bytes()),
-            Some(None)
-        );
-        assert_eq!(
-            kept_by(report(true, signed).as_bytes()),
-            Some(Some(Kept::Encrypted))
-        );
+        let empty = r#""obj:4 0 R":{"value":{"/FT":"/Sig","/T":"u:Sign here"}}"#;
+        assert_eq!(kept(false, &format!("{catalog},{empty}")), Some(None));
+        // A stream's dictionary is looked at as well.
+        let stream = r#""obj:5 0 R":{"stream":{"dict":{"/Length":3}}}"#;
+        assert_eq!(kept(false, &format!("{catalog},{stream}")), Some(None));
+        for signed in [
+            // A signed field, whether or not any page shows it.
+            r#""obj:4 0 R":{"value":{"/FT":"/Sig","/V":"6 0 R"}}"#,
+            r#""obj:4 0 R":{"value":{"/Kids":[{"/FT":"/Sig","/V":{"/Filter":"/Adobe.PPKLite"}}]}}"#,
+            r#""obj:6 0 R":{"value":{"/Type":"/Sig","/Contents":"b:00"}}"#,
+            r#""obj:6 0 R":{"value":{"/Type":"/DocTimeStamp"}}"#,
+            r#""obj:6 0 R":{"value":{"/ByteRange":[0,10,20,30]}}"#,
+            r#""obj:1 0 R":{"value":{"/Type":"/Catalog","/Perms":{"/DocMDP":"6 0 R"}}}"#,
+        ] {
+            assert_eq!(kept(false, signed), Some(Some(Kept::Signed)), "{signed}");
+        }
+        assert_eq!(kept(true, catalog), Some(Some(Kept::Encrypted)));
         assert_eq!(kept_by(b"{}"), None);
         assert_eq!(kept_by(b"not json"), None);
         assert_eq!(kept_by(br#"{"encrypt":{"encrypted":false}}"#), None);
+        assert_eq!(
+            kept_by(br#"{"encrypt":{"encrypted":false},"qpdf":[{}]}"#),
+            None
+        );
     }
 
     #[test]
@@ -313,8 +369,8 @@ mod tests {
             [
                 "--no-warn",
                 "--json=2",
-                "--json-key=acroform",
                 "--json-key=encrypt",
+                "--json-key=qpdf",
                 r"C:\docs\a.pdf"
             ]
             .map(OsString::from)
@@ -337,8 +393,10 @@ mod tests {
         (end, updates)
     }
 
-    /// Each page's decoded content, in page order, read with qpdf's JSON.
-    fn contents_of(engine: &PdfEngine, path: &Path) -> Vec<Vec<String>> {
+    /// Each page in page order, read with qpdf's JSON: its boxes and rotation, its decoded
+    /// content streams, and each font it names with that font's dictionary, references
+    /// followed. Two files whose pages read the same draw the same text with the same fonts.
+    fn contents_of(engine: &PdfEngine, path: &Path) -> Vec<serde_json::Value> {
         let args: Vec<OsString> = vec![
             "--json=2".into(),
             "--json-key=pages".into(),
@@ -356,23 +414,47 @@ mod tests {
         assert!(matches!(output.status.code(), Some(0 | 3)), "{output:?}");
         let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
         let objects = &json["qpdf"][1];
+        let follow = |value: &serde_json::Value| -> serde_json::Value {
+            match value
+                .as_str()
+                .map(|reference| &objects[format!("obj:{reference}")])
+            {
+                Some(object) if !object.is_null() => object["value"].clone(),
+                _ => value.clone(),
+            }
+        };
         json["pages"]
             .as_array()
             .unwrap()
             .iter()
             .map(|page| {
-                page["contents"]
+                let reference = page["object"].as_str().unwrap();
+                let value = &objects[format!("obj:{reference}")]["value"];
+                let contents: Vec<_> = page["contents"]
                     .as_array()
                     .unwrap()
                     .iter()
                     .map(|stream| {
                         let key = format!("obj:{}", stream.as_str().unwrap());
-                        objects[&key]["stream"]["data"]
-                            .as_str()
-                            .unwrap()
-                            .to_string()
+                        objects[&key]["stream"]["data"].clone()
                     })
-                    .collect()
+                    .collect();
+                let fonts: serde_json::Map<_, _> = follow(&follow(&value["/Resources"])["/Font"])
+                    .as_object()
+                    .map(|fonts| {
+                        fonts
+                            .iter()
+                            .map(|(name, font)| (name.clone(), follow(font)))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                serde_json::json!({
+                    "mediaBox": value["/MediaBox"],
+                    "cropBox": value["/CropBox"],
+                    "rotate": value["/Rotate"],
+                    "contents": contents,
+                    "fonts": fonts,
+                })
             })
             .collect()
     }
@@ -411,9 +493,12 @@ mod tests {
         assert_eq!(updates, vec![JobUpdate::Optimizing, JobUpdate::Validating]);
         assert!(fs::metadata(&output).unwrap().len() < original.len() as u64);
         assert_eq!(pages_of(&engine, &output), pages_of(&engine, &source));
-        let contents = contents_of(&engine, &output);
-        assert_eq!(contents, contents_of(&engine, &source));
-        assert_eq!(contents.len(), 3);
+        let pages = contents_of(&engine, &output);
+        assert_eq!(pages, contents_of(&engine, &source));
+        assert_eq!(pages.len(), 3);
+        assert_eq!(pages[1]["mediaBox"], serde_json::json!([0, 0, 301, 200]));
+        assert_eq!(pages[1]["fonts"]["/F1"]["/BaseFont"], "/Helvetica");
+        assert!(pages[2]["contents"][0].as_str().unwrap().len() > 1000);
         assert_eq!(fs::read(&source).unwrap(), original);
 
         // Optimizing the result again saves nothing, so no file is added.
@@ -436,9 +521,14 @@ mod tests {
         };
         let temp = TempDir::new("optimize-kept");
         let signed = temp.0.join("signed.pdf");
-        fs::write(&signed, test_pdf::signed(true)).unwrap();
+        fs::write(&signed, test_pdf::signed(true, true)).unwrap();
+        // A signed field that no page shows.
+        let hidden = temp.0.join("hidden.pdf");
+        fs::write(&hidden, test_pdf::signed(true, false)).unwrap();
         let unsigned = temp.0.join("unsigned.pdf");
-        fs::write(&unsigned, test_pdf::signed(false)).unwrap();
+        fs::write(&unsigned, test_pdf::signed(false, true)).unwrap();
+        let damaged = temp.0.join("damaged.pdf");
+        fs::write(&damaged, test_pdf::build(2, false)).unwrap();
         let open = temp.0.join("plain.pdf");
         fs::write(&open, test_pdf::with_text(&[(300, 0)])).unwrap();
         let locked = temp.0.join("locked.pdf");
@@ -454,19 +544,25 @@ mod tests {
                 &[&args[..], &[input.into(), output.into()]].concat(),
             );
         }
-        let before: Vec<_> = [&signed, &locked, &protected]
-            .map(|path| fs::read(path).unwrap())
-            .into();
+        let kept = [&signed, &hidden, &damaged, &locked, &protected];
+        let before: Vec<_> = kept.map(|path| fs::read(path).unwrap()).into();
 
-        let (end, updates) = optimize(&engine, &signed);
-        assert_eq!(
-            end,
-            JobEnd::Skipped {
-                message: Kept::Signed.message().into(),
-                cleaned: true
-            }
-        );
-        assert!(updates.is_empty());
+        for (path, why) in [
+            (&signed, Kept::Signed),
+            (&hidden, Kept::Signed),
+            (&damaged, Kept::Damaged),
+        ] {
+            let (end, updates) = optimize(&engine, path);
+            assert_eq!(
+                end,
+                JobEnd::Skipped {
+                    message: why.message().into(),
+                    cleaned: true
+                },
+                "{path:?}"
+            );
+            assert!(updates.is_empty());
+        }
         let (end, _) = optimize(&engine, &locked);
         assert_eq!(
             end,
@@ -495,9 +591,23 @@ mod tests {
         );
         assert_eq!(updates, vec![JobUpdate::Optimizing, JobUpdate::Validating]);
 
-        let after: Vec<_> = [&signed, &locked, &protected]
-            .map(|path| fs::read(path).unwrap())
-            .into();
+        let after: Vec<_> = kept.map(|path| fs::read(path).unwrap()).into();
         assert_eq!(after, before);
+        // Nothing was added but, at most, the empty signature field's optimized copy.
+        let added: Vec<_> = fs::read_dir(&temp.0)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .filter(|name| {
+                ![
+                    &signed, &hidden, &unsigned, &damaged, &open, &locked, &protected,
+                ]
+                .iter()
+                .any(|path| path.file_name().unwrap() == name.as_str())
+            })
+            .collect();
+        assert!(
+            added.is_empty() || added == ["unsigned optimized.pdf"],
+            "{added:?}"
+        );
     }
 }
