@@ -281,6 +281,9 @@ fn webp_riff(bytes: &[u8]) -> Result<&[u8], ImageError> {
         }
         let data = &bytes[at as usize + 8..end as usize];
         match tag {
+            // The decoder reads a VP8X header only as the first chunk; another one later
+            // would be checked here but ignored there.
+            b"VP8X" if at != 12 => return Err(ImageError::Unreadable),
             b"VP8X" => canvas = Some(webp_size(tag, data).ok_or(ImageError::Unreadable)?),
             b"VP8 " | b"VP8L" => frames.push(webp_size(tag, data).ok_or(ImageError::Unreadable)?),
             _ => {}
@@ -1360,6 +1363,14 @@ mod tests {
                 height: 16_383
             }
         );
+        // A second VP8X header, after the image, is refused: the decoder would use the
+        // first canvas and the check the second.
+        let mut second = good.clone();
+        let header = good[vp8x..vp8x + 18].to_vec();
+        second.extend_from_slice(&header);
+        let riff = (second.len() - 8) as u32;
+        second[4..8].copy_from_slice(&riff.to_le_bytes());
+        assert_eq!(webp_riff(&second), Err(ImageError::Unreadable));
         // No image chunk at all.
         let mut empty = b"RIFF".to_vec();
         empty.extend_from_slice(&4_u32.to_le_bytes());
