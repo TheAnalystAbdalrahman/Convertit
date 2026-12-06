@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::image_convert::ImagePreset;
 use crate::media_convert::Preset;
+use crate::media_split::{CutMode, Part};
 use crate::output_file::ReservedOutput;
 use crate::rename_apply::replace_durably;
 
@@ -160,13 +161,23 @@ pub struct Details {
 
 /// What a job converts to: an audio preset, stored as its name as before images were
 /// supported, an image format and quality, stored as an object, or a merge of several
-/// files (#30), stored as `"merge"`.
+/// files (#30), stored as `"merge"`, or a part cut out of a file (#31), stored as an
+/// object with `part` and `cut`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum JobPreset {
     Media(Preset),
     Image(ImagePreset),
     Merge(MergePreset),
+    Cut(CutPreset),
+}
+
+/// One part cut out of a file, and how.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CutPreset {
+    pub part: Part,
+    pub cut: CutMode,
 }
 
 /// The one way Convertit merges files: their streams copied one after another.
@@ -699,6 +710,49 @@ mod tests {
         assert_eq!(store.get(&picture).unwrap().preset, image);
         assert!(store.get(&picture).unwrap().also.is_empty());
         assert!(!text.contains("also"), "{text}");
+    }
+
+    #[test]
+    fn cut_presets_round_trip_and_stay_apart_from_image_presets() {
+        let fast = JobPreset::Cut(CutPreset {
+            part: Part {
+                start_ms: 2_500,
+                end_ms: 4_000,
+            },
+            cut: CutMode::Fast,
+        });
+        let text = serde_json::to_string(&fast).unwrap();
+        assert_eq!(
+            text,
+            r#"{"part":{"startMs":2500,"endMs":4000},"cut":"fast"}"#
+        );
+        assert_eq!(serde_json::from_str::<JobPreset>(&text).unwrap(), fast);
+        let accurate = r#"{"part":{"startMs":0,"endMs":100},"cut":{"accurate":"mp3Small"}}"#;
+        assert_eq!(
+            serde_json::from_str::<JobPreset>(accurate).unwrap(),
+            JobPreset::Cut(CutPreset {
+                part: Part {
+                    start_ms: 0,
+                    end_ms: 100
+                },
+                cut: CutMode::Accurate(Preset::Mp3Small),
+            })
+        );
+        let image = r#"{"format":"png","quality":"small"}"#;
+        assert!(matches!(
+            serde_json::from_str::<JobPreset>(image).unwrap(),
+            JobPreset::Image(_)
+        ));
+        for refused in [
+            r#"{"part":{"startMs":0,"endMs":100},"cut":"fast","format":"png"}"#,
+            r#"{"part":{"startMs":0},"cut":"fast"}"#,
+            r#"{"part":{"startMs":0,"endMs":100},"cut":"slow"}"#,
+        ] {
+            assert!(
+                serde_json::from_str::<JobPreset>(refused).is_err(),
+                "{refused}"
+            );
+        }
     }
 
     #[test]

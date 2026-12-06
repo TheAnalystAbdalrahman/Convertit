@@ -21,8 +21,6 @@ mod media_convert;
 mod media_inspect;
 mod media_join;
 mod media_probe;
-// Called by the split job, the next part of #31.
-#[allow(dead_code)]
 mod media_split;
 mod output_file;
 mod output_path;
@@ -702,6 +700,22 @@ fn run_preset(
         job_store::JobPreset::Image(preset) => {
             image_convert::run_image_job(source, preset, cancel, reserved)
         }
+        job_store::JobPreset::Cut(preset) => match engine() {
+            Ok(engine) => convert_job::run_cut(
+                &engine,
+                source,
+                preset.part,
+                preset.cut,
+                track,
+                cancel,
+                reserved,
+                report,
+            ),
+            Err(message) => convert_job::JobEnd::Failed {
+                message,
+                cleaned: true,
+            },
+        },
         job_store::JobPreset::Merge(_) => match engine() {
             Ok(engine) => {
                 let sources: Vec<PathBuf> = std::iter::once(source.to_path_buf())
@@ -846,6 +860,9 @@ fn batch_sources(
 ) -> Result<Vec<PathBuf>, String> {
     if matches!(preset, job_store::JobPreset::Merge(_)) {
         return Err("Files are merged from the Merge page, not converted as a batch.".into());
+    }
+    if matches!(preset, job_store::JobPreset::Cut(_)) {
+        return Err("Files are split from the Split page, not converted as a batch.".into());
     }
     if items.is_empty() {
         return Err("Choose at least one file to convert.".into());
@@ -1572,6 +1589,18 @@ mod tests {
             batch_sources(&selection, generation, &items(&[0, 1]), merge)
                 .unwrap_err()
                 .contains("Merge page")
+        );
+        let cut = job_store::JobPreset::Cut(job_store::CutPreset {
+            part: media_split::Part {
+                start_ms: 0,
+                end_ms: 1_000,
+            },
+            cut: media_split::CutMode::Fast,
+        });
+        assert!(
+            batch_sources(&selection, generation, &items(&[0]), cut)
+                .unwrap_err()
+                .contains("Split page")
         );
     }
 

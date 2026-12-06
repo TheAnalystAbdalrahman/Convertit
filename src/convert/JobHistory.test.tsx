@@ -129,6 +129,24 @@ test('a merge retried from the history reports merging, then its result', async 
   assert.strictEqual(status(), 'Saved clip joined.mp4 next to the original.');
 });
 
+test('a cut retried from the history reports cutting, then its result', async () => {
+  const preset = { part: { startMs: 2_500, endMs: 4_500 }, cut: 'fast' as const };
+  answer(
+    { notice: null, jobs: [job({ preset, state: 'interrupted', output: null, canRetry: true })] },
+    (command) => (command === 'retry_conversion' ? 6 : true),
+  );
+  await render();
+  assert.deepEqual(rows(), ['clip.mp4Split 0:02.5 to 0:04.5, fast · InterruptedRetry']);
+  await act(async () => button('Retry')!.click());
+  act(() => sent!({ kind: 'cutting' }));
+  act(() => sent!({ kind: 'progress', outSeconds: 1, fraction: 0.5, done: false }));
+  assert.strictEqual(status(), 'Converting clip.mp4: 50%');
+  act(() => sent!({ kind: 'validating' }));
+  act(() => sent!({ kind: 'cutAt', startMs: 2_000, endMs: 4_550 }));
+  await act(async () => sent!({ kind: 'finished', name: 'clip 0m02.5s-0m04.5s.mp4' }));
+  assert.strictEqual(status(), 'Saved clip 0m02.5s-0m04.5s.mp4 next to the original.');
+});
+
 test('a retry Rust refuses shows its message', async () => {
   invoke.mockImplementation(async (command: string) => {
     if (command === 'list_jobs') return { notice: null, jobs: [job({ state: 'failed', canRetry: true })] };
@@ -182,4 +200,9 @@ test('image jobs name their format and quality', () => {
     describeJob(job({ preset: 'merge', also: 1, state: 'failed', output: null, message: 'Different sizes.' })),
     'Merge with 1 more file · Failed. Different sizes.',
   );
+  const cut = job({
+    preset: { part: { startMs: 0, endMs: 1_000 }, cut: { accurate: 'mp3' } },
+    output: 'clip 0m00s-0m01s.mp3',
+  });
+  assert.strictEqual(describeJob(cut), 'Split 0:00 to 0:01, accurate, MP3 · Saved to clip 0m00s-0m01s.mp3');
 });

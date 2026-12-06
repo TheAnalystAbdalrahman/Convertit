@@ -24,6 +24,7 @@ use crate::media_convert::{self, Preset, Progress, ProgressParser};
 use crate::media_inspect;
 use crate::media_join;
 use crate::media_probe::MediaInfo;
+use crate::media_split::{self, CutMode, Part};
 use crate::output_file::{PublishError, ReservedOutput};
 use crate::output_path::OutputPlanner;
 
@@ -49,6 +50,15 @@ pub enum JobUpdate {
     },
     /// FFmpeg is about to merge the files.
     Merging,
+    /// FFmpeg is about to cut the part.
+    Cutting,
+    /// A fast cut was checked. It starts at `start_ms`, the keyframe at or before the
+    /// requested start, and ends at `end_ms`, which video with B-frames can put a few frames
+    /// after the requested end.
+    CutAt {
+        start_ms: u64,
+        end_ms: u64,
+    },
     Progress(Progress),
     /// FFmpeg finished; FFprobe is checking the output.
     Validating,
@@ -532,6 +542,239 @@ pub fn run_join(
     }
 }
 
+/// FFprobe reading one packet to find where a fast cut starts.
+const SYNC_LIMITS: Limits = Limits {
+    timeout: Duration::from_secs(60),
+    max_stdout: 64 * 1024,
+    max_stderr: 64 * 1024,
+};
+
+/// FFprobe reading the first packets and the last seconds of a fast cut, to find where it
+/// ends: a few hundred packets, more for video with keyframes far apart.
+const SPAN_LIMITS: Limits = Limits {
+    timeout: Duration::from_secs(120),
+    max_stdout: 4 * 1024 * 1024,
+    max_stderr: 64 * 1024,
+};
+
+/// Cuts `part` out of `source` into a new file next to it, named after the part's range
+/// (#31). A fast cut copies the audio and video; it starts at the keyframe at or before
+/// the requested start, which is found with FFprobe first, and once the part is checked,
+/// [`JobUpdate::CutAt`] reports where it really starts and ends. An accurate cut
+/// re-encodes audio `track` (or the only one) with the mode's preset. The source is probed
+/// and the part checked against its length before anything is written, and the result is
+/// checked before it is published. `reserved` and `report` work as in [`run_job`].
+// One argument per piece of the job, as in run_job.
+#[allow(clippy::too_many_arguments)]
+pub fn run_cut(
+    engine: &Engine,
+    source: &Path,
+    part: Part,
+    mode: CutMode,
+    track: Option<u32>,
+    cancel: &AtomicBool,
+    reserved: &mut dyn FnMut(&ReservedOutput) -> Result<(), String>,
+    report: &mut dyn FnMut(JobUpdate),
+) -> JobEnd {
+    let cancelled = || cancel.load(Ordering::SeqCst);
+    let stop = |message: String| {
+        if cancelled() {
+            JobEnd::Cancelled { cleaned: true }
+        } else {
+            JobEnd::Failed {
+                message,
+                cleaned: true,
+            }
+        }
+    };
+    let source_extension = source
+        .extension()
+        .map(|extension| extension.to_string_lossy().to_lowercase())
+        .unwrap_or_default();
+    let (extension, muxer) = match mode {
+        CutMode::Fast => match media_join::muxer(&source_extension) {
+            Some(muxer) => (source_extension.clone(), muxer),
+            None => return stop(
+                "Fast cuts keep the file's type, and Convertit writes only MP4, M4A and WAV files."
+                    .into(),
+            ),
+        },
+        CutMode::Accurate(preset) => (preset.extension().to_string(), ""),
+    };
+    let info = match media_inspect::inspect_file_watched(engine, source, &mut CancelWatch(cancel)) {
+        Ok(info) => info,
+        Err(message) => return stop(message),
+    };
+    let length = media_split::length_ms(&info);
+    if let Err(error) = media_split::check_parts(&[part], length) {
+        return stop(error.to_string());
+    }
+    // The part ends where asked, or where the file does.
+    let end = part.end_ms.min(length.unwrap_or(part.end_ms)) as f64 / 1000.0;
+
+    // What FFprobe prints, if it runs and succeeds.
+    let probe = |args: Vec<OsString>, limits: &Limits| {
+        let run = engine_process::run_engine_watched(
+            &engine.ffprobe(),
+            &args,
+            limits,
+            &mut CancelWatch(cancel),
+        )
+        .ok()?;
+        run.status.success().then_some(run.stdout)
+    };
+    // A fast cut copies the streams from the keyframe at or before the start.
+    let (streams, sync, audio) = match mode {
+        CutMode::Fast => {
+            let streams: Vec<u32> = media_join::joined_streams(&info)
+                .iter()
+                .map(|stream| stream.index)
+                .collect();
+            let sync = media_split::sync_stream(&info).and_then(|stream| {
+                let file_start = media_split::start_time_args(source)
+                    .ok()
+                    .and_then(|args| probe(args, &SYNC_LIMITS))
+                    .map_or(0.0, |stdout| media_split::parse_start_time(&stdout));
+                let args =
+                    media_split::sync_point_args(source, stream, part.start_ms, file_start).ok()?;
+                media_split::parse_sync_point(&probe(args, &SYNC_LIMITS)?, file_start)
+            });
+            (streams, sync, None)
+        }
+        CutMode::Accurate(preset) => {
+            let chosen = media_convert::choose_track(&info, track).and_then(|chosen| {
+                media_convert::check_compatible(preset, chosen).map(|()| chosen)
+            });
+            match chosen {
+                Ok(chosen) => (Vec::new(), None, Some(chosen.clone())),
+                Err(error) => return stop(error.to_string()),
+            }
+        }
+    };
+    if cancelled() {
+        return JobEnd::Cancelled { cleaned: true };
+    }
+    let start = match mode {
+        CutMode::Fast => match media_split::actual_start_ms(part, sync) {
+            Some(start) => start,
+            None => {
+                return stop(
+                    "Convertit could not find where this part would start, so it was not cut. Try an accurate cut."
+                        .into(),
+                );
+            }
+        },
+        CutMode::Accurate(_) => part.start_ms,
+    };
+    let expected = end - start as f64 / 1000.0;
+
+    let Some(dir) = source.parent() else {
+        return stop("The file has no folder.".into());
+    };
+    let not_created =
+        |error: PublishError| format!("The part could not be created next to the file. {error}");
+    let mut reservation = match ReservedOutput::create(dir) {
+        Ok(reservation) => reservation,
+        Err(error) => return stop(not_created(error)),
+    };
+    if let Err(message) = reserved(&reservation) {
+        return discard(reservation, cancel, message);
+    }
+    if let Err(error) = reservation.keep() {
+        return discard(reservation, cancel, not_created(error));
+    }
+    let reserved = reservation;
+    let args = match (mode, &audio) {
+        (CutMode::Accurate(preset), Some(track)) => {
+            media_split::accurate_args(part, preset, source, track.index, reserved.temp_path())
+        }
+        _ => media_split::fast_args(part, source, &streams, muxer, reserved.temp_path()),
+    };
+    let args = match args {
+        Ok(args) => args,
+        Err(error) => return discard(reserved, cancel, error.to_string()),
+    };
+
+    report(JobUpdate::Cutting);
+    let mut watch = JobWatch {
+        parser: ProgressParser::new(Some(expected)),
+        cancel,
+        report,
+    };
+    let run =
+        engine_process::run_engine_watched(&engine.ffmpeg(), &args, &CONVERT_LIMITS, &mut watch);
+    let report = watch.report;
+    match run {
+        Ok(output) if output.status.success() => {}
+        Ok(output) => return discard(reserved, cancel, engine_failure(&output.stderr)),
+        Err(error) => return discard(reserved, cancel, error.to_string()),
+    }
+
+    if cancelled() {
+        return discard(reserved, cancel, String::new());
+    }
+    report(JobUpdate::Validating);
+    let checked =
+        media_inspect::inspect_file_watched(engine, reserved.temp_path(), &mut CancelWatch(cancel));
+    let checked = checked.and_then(|output| match &audio {
+        Some(track) => {
+            let CutMode::Accurate(preset) = mode else {
+                unreachable!("only accurate cuts choose a track")
+            };
+            media_convert::validate_output(preset, track, Some(expected), &output)
+                .map(|()| None)
+                .map_err(|error| error.to_string())
+        }
+        None => media_split::validate_fast(&info, expected, &output).map(|()| {
+            // Where the last frame shown ends, from the cut's own packets.
+            let shown = media_split::sync_stream(&output)
+                .and_then(|stream| {
+                    let length = output.duration_seconds;
+                    media_split::shown_span_args(reserved.temp_path(), stream, length).ok()
+                })
+                .and_then(|args| probe(args, &SPAN_LIMITS))
+                .and_then(|stdout| media_split::parse_shown_span(&stdout));
+            let end_ms = media_split::actual_end_ms(start, shown, &output).unwrap_or(part.end_ms);
+            Some(JobUpdate::CutAt {
+                start_ms: start,
+                end_ms,
+            })
+        }),
+    });
+    let cut_at = match checked {
+        Ok(cut_at) => cut_at,
+        Err(message) => return discard(reserved, cancel, message),
+    };
+    if cancelled() {
+        return discard(reserved, cancel, String::new());
+    }
+    if let Some(cut_at) = cut_at {
+        report(cut_at);
+    }
+
+    let temp = reserved.temp_path().to_path_buf();
+    let stem = source.file_stem().unwrap_or_default().to_string_lossy();
+    // Planned from a name in another folder, so the planner does not skip the name as the
+    // source's own.
+    let named = Path::new("parts").join(media_split::part_name(&stem, part, &extension));
+    let mut planner = OutputPlanner::new(dir, existing_names(dir));
+    let candidates = std::iter::from_fn(|| planner.plan(&named, &extension).ok());
+    match reserved.publish_first_free(candidates) {
+        Ok(output) => JobEnd::Finished {
+            output,
+            larger: false,
+        },
+        Err(error) => JobEnd::Failed {
+            message: error.to_string(),
+            cleaned: !matches!(
+                error,
+                PublishError::OwnershipLost | PublishError::DestinationChanged
+            ) && fs::symlink_metadata(&temp)
+                .is_err_and(|error| error.kind() == io::ErrorKind::NotFound),
+        },
+    }
+}
+
 /// The concat list FFmpeg reads, in the system temp folder; removed when dropped. Lists
 /// that a Convertit closed or killed mid-merge left behind are removed when the next one
 /// is created.
@@ -684,6 +927,7 @@ fn engine_failure(stderr: &[u8]) -> String {
 mod tests {
     use super::*;
     use crate::engine_locator;
+    use crate::media_probe::StreamKind;
     use sha2::{Digest, Sha256};
     use std::ffi::OsString;
     use std::process::Command;
@@ -1683,5 +1927,302 @@ mod tests {
         assert_ne!(other.0, path);
         drop(list);
         assert!(!path.exists());
+    }
+
+    fn cut(
+        engine: &Engine,
+        source: &Path,
+        part: Part,
+        mode: CutMode,
+        cancel: &AtomicBool,
+    ) -> (JobEnd, Vec<JobUpdate>) {
+        let mut updates = Vec::new();
+        let end = run_cut(
+            engine,
+            source,
+            part,
+            mode,
+            None,
+            cancel,
+            &mut |_| Ok(()),
+            &mut |update| updates.push(update),
+        );
+        (end, updates)
+    }
+
+    /// Writes `seconds` of 160x120 video at 25 frames a second, with a keyframe every two
+    /// seconds, and an AAC tone, to `output`.
+    fn sparse_keyframes(engine: &Engine, output: &Path, seconds: u32) {
+        let status = Command::new(engine.ffmpeg())
+            .args([
+                "-hide_banner",
+                "-v",
+                "error",
+                "-nostdin",
+                "-f",
+                "lavfi",
+                "-i",
+            ])
+            .arg(format!("testsrc=size=160x120:rate=25:duration={seconds}"))
+            .args(["-f", "lavfi", "-i"])
+            .arg(format!(
+                "sine=frequency=440:sample_rate=48000:duration={seconds}"
+            ))
+            .args(["-c:v", "mpeg4", "-g", "50", "-c:a", "aac", "-f", "mp4"])
+            .arg(output)
+            .status()
+            .unwrap();
+        assert!(status.success());
+    }
+
+    #[test]
+    fn a_fast_cut_starts_at_the_keyframe_before_and_says_so() {
+        let Some(engine) = engine() else {
+            return;
+        };
+        let tmp = TempDir::new("cut-fast");
+        let source = tmp.0.join("talk ü 音.mp4");
+        sparse_keyframes(&engine, &source, 6);
+        let before = sha256(&source);
+        let idle = AtomicBool::new(false);
+
+        let part = Part {
+            start_ms: 2_500,
+            end_ms: 4_500,
+        };
+        let (end, updates) = cut(&engine, &source, part, CutMode::Fast, &idle);
+        let output = tmp.0.join("talk ü 音 0m02.5s-0m04.5s.mp4");
+        assert_eq!(
+            end,
+            JobEnd::Finished {
+                output: output.clone(),
+                larger: false
+            }
+        );
+        assert_eq!(updates.first(), Some(&JobUpdate::Cutting));
+        assert!(updates.contains(&JobUpdate::Validating));
+        // The keyframes are at 0, 2 and 4 seconds; without B-frames the end is as asked, to
+        // within a frame.
+        let Some(&JobUpdate::CutAt { start_ms, end_ms }) = updates.last() else {
+            panic!("{updates:?}");
+        };
+        assert_eq!(start_ms, 2_000);
+        assert!((4_480..=4_540).contains(&end_ms), "{end_ms}");
+        let part = media_inspect::inspect_file(&engine, &output).unwrap();
+        let kinds: Vec<_> = part.streams.iter().map(|stream| stream.kind).collect();
+        assert_eq!(kinds, [StreamKind::Video, StreamKind::Audio]);
+        let length = part.duration_seconds.unwrap();
+        assert!((length - 2.5).abs() < 0.1, "{length}");
+
+        // A part starting on a keyframe starts where asked.
+        let part = Part {
+            start_ms: 4_000,
+            end_ms: 6_000,
+        };
+        let (_, updates) = cut(&engine, &source, part, CutMode::Fast, &idle);
+        let Some(&JobUpdate::CutAt { start_ms, end_ms }) = updates.last() else {
+            panic!("{updates:?}");
+        };
+        assert_eq!(start_ms, 4_000);
+        assert!((5_980..=6_040).contains(&end_ms), "{end_ms}");
+        assert_eq!(sha256(&source), before);
+        assert_eq!(
+            names(&tmp.0),
+            [
+                "talk ü 音 0m02.5s-0m04.5s.mp4",
+                "talk ü 音 0m04s-0m06s.mp4",
+                "talk ü 音.mp4"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_long_fast_cut_finds_its_end_in_its_last_seconds() {
+        let Some(engine) = engine() else {
+            return;
+        };
+        let tmp = TempDir::new("cut-long");
+        // 60 frames a second with two B-frames and a keyframe every 2 seconds.
+        let source = tmp.0.join("talk.mp4");
+        let status = Command::new(engine.ffmpeg())
+            .args([
+                "-hide_banner",
+                "-v",
+                "error",
+                "-nostdin",
+                "-f",
+                "lavfi",
+                "-i",
+            ])
+            .arg("testsrc=size=160x120:rate=60:duration=12")
+            .args(["-f", "lavfi", "-i"])
+            .arg("sine=frequency=440:sample_rate=48000:duration=12")
+            .args([
+                "-c:v", "mpeg4", "-g", "120", "-bf", "2", "-c:a", "aac", "-f", "mp4",
+            ])
+            .arg(&source)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let idle = AtomicBool::new(false);
+
+        // Over 8 seconds, so only the first packets and those from the keyframe at or
+        // before 3 seconds from the end are read.
+        let part = Part {
+            start_ms: 2_500,
+            end_ms: 10_500,
+        };
+        let (end, updates) = cut(&engine, &source, part, CutMode::Fast, &idle);
+        let output = tmp.0.join("talk 0m02.5s-0m10.5s.mp4");
+        assert_eq!(
+            end,
+            JobEnd::Finished {
+                output: output.clone(),
+                larger: false
+            }
+        );
+        let Some(&JobUpdate::CutAt { start_ms, end_ms }) = updates.last() else {
+            panic!("{updates:?}");
+        };
+        assert_eq!(start_ms, 2_000);
+        // The same end as from every packet, and B-frames keep a frame or more past 10.5 s.
+        let args = media_split::shown_span_args(&output, 0, None).unwrap();
+        let every = Command::new(engine.ffprobe()).args(&args).output().unwrap();
+        assert!(every.status.success());
+        let shown = media_split::parse_shown_span(&every.stdout).unwrap();
+        let expected = 2_000 + (shown * 1000.0).round() as u64;
+        assert!(
+            end_ms.abs_diff(expected) <= 1,
+            "{end_ms}, every packet: {expected}"
+        );
+        assert!((10_510..=10_600).contains(&end_ms), "{end_ms}");
+    }
+
+    #[test]
+    fn an_accurate_cut_starts_and_ends_where_asked() {
+        let Some(engine) = engine() else {
+            return;
+        };
+        let tmp = TempDir::new("cut-accurate");
+        // 440 Hz for two seconds, then 1760 Hz: the pitch shows where the part starts.
+        let source = tmp.0.join("tone.wav");
+        let status = Command::new(engine.ffmpeg())
+            .args([
+                "-hide_banner",
+                "-v",
+                "error",
+                "-nostdin",
+                "-f",
+                "lavfi",
+                "-i",
+            ])
+            .arg("aevalsrc=sin(2*PI*if(lt(t\\,2)\\,440\\,1760)*t):s=48000:d=4")
+            .args(["-c:a", "pcm_s16le", "-f", "wav"])
+            .arg(&source)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let idle = AtomicBool::new(false);
+
+        let part = Part {
+            start_ms: 2_000,
+            end_ms: 3_234,
+        };
+        let (end, updates) = cut(
+            &engine,
+            &source,
+            part,
+            CutMode::Accurate(Preset::M4aSmall),
+            &idle,
+        );
+        let output = tmp.0.join("tone 0m02s-0m03.234s.m4a");
+        assert_eq!(
+            end,
+            JobEnd::Finished {
+                output: output.clone(),
+                larger: false
+            }
+        );
+        assert!(
+            !updates
+                .iter()
+                .any(|update| matches!(update, JobUpdate::CutAt { .. })),
+            "an accurate cut starts where asked"
+        );
+        let length = media_inspect::inspect_file(&engine, &output)
+            .unwrap()
+            .duration_seconds
+            .unwrap();
+        // Within one AAC frame, 21 ms at 48 kHz.
+        assert!((length - 1.234).abs() < 0.025, "{length}");
+        let found = pitch_at(&engine, &output, 0.0);
+        assert!((found - 1760.0).abs() < 50.0, "{found} Hz");
+        // MP3 works too, within one MP3 frame (24 ms) and the encoder's padding.
+        let mp3 = CutMode::Accurate(Preset::Mp3Small);
+        let (end, _) = cut(&engine, &source, part, mp3, &idle);
+        let JobEnd::Finished { output, .. } = end else {
+            panic!("{end:?}");
+        };
+        assert_eq!(output, tmp.0.join("tone 0m02s-0m03.234s.mp3"));
+        let length = media_inspect::inspect_file(&engine, &output)
+            .unwrap()
+            .duration_seconds
+            .unwrap();
+        assert!((length - 1.234).abs() < 0.06, "{length}");
+
+        // A fast cut of PCM audio starts within a packet of the request.
+        let part = Part {
+            start_ms: 1_500,
+            end_ms: 2_500,
+        };
+        let (end, updates) = cut(&engine, &source, part, CutMode::Fast, &idle);
+        assert!(matches!(end, JobEnd::Finished { .. }), "{end:?}");
+        let Some(&JobUpdate::CutAt { start_ms, end_ms }) = updates.last() else {
+            panic!("{updates:?}");
+        };
+        assert!((1_450..=1_500).contains(&start_ms), "{start_ms}");
+        assert!((2_480..=2_530).contains(&end_ms), "{end_ms}");
+    }
+
+    #[test]
+    fn parts_outside_the_file_and_cancelled_cuts_leave_nothing() {
+        let Some(engine) = engine() else {
+            return;
+        };
+        let tmp = TempDir::new("cut-refused");
+        let source = tmp.0.join("short.m4a");
+        tone(&engine, &source, 2, 44_100, M4A);
+        let idle = AtomicBool::new(false);
+        let late = Part {
+            start_ms: 1_000,
+            end_ms: 2_500,
+        };
+        let (end, updates) = cut(&engine, &source, late, CutMode::Fast, &idle);
+        let JobEnd::Failed { message, cleaned } = end else {
+            panic!("{end:?}");
+        };
+        assert!(message.contains("goes past the end"), "{message}");
+        assert!(cleaned);
+        assert!(updates.is_empty(), "nothing ran: {updates:?}");
+        let copy = CutMode::Accurate(Preset::M4aCopy);
+        let part = Part {
+            start_ms: 0,
+            end_ms: 1_000,
+        };
+        let (end, _) = cut(&engine, &source, part, copy, &idle);
+        assert!(matches!(end, JobEnd::Failed { .. }), "{end:?}");
+
+        let stopped = AtomicBool::new(true);
+        let (end, _) = cut(&engine, &source, part, CutMode::Fast, &stopped);
+        assert_eq!(end, JobEnd::Cancelled { cleaned: true });
+        let (end, _) = cut(
+            &engine,
+            &tmp.0.join("short.ogg"),
+            part,
+            CutMode::Fast,
+            &idle,
+        );
+        assert!(matches!(end, JobEnd::Failed { .. }), "{end:?}");
+        assert_eq!(names(&tmp.0), ["short.m4a"]);
     }
 }

@@ -12,8 +12,39 @@ export interface ImagePreset {
 /** What a conversion makes: an audio preset's name, or an image format and quality. */
 export type Preset = AudioPreset | ImagePreset;
 
-/** What a recorded job did: a conversion's preset, or `'merge'` for files joined into one. */
-export type JobPreset = Preset | 'merge';
+/** A part of a file, in milliseconds from its start. */
+export interface CutPart {
+  startMs: number;
+  endMs: number;
+}
+
+/** Fast copies the streams from the keyframe before the start; accurate re-encodes the audio. */
+export type CutMode = 'fast' | { accurate: AudioPreset };
+
+/** A part cut out of a file, and how. */
+export interface CutPreset {
+  part: CutPart;
+  cut: CutMode;
+}
+
+/** What a recorded job did: a conversion's preset, `'merge'` for files joined into one, or a
+ * part cut out of a file. */
+export type JobPreset = Preset | 'merge' | CutPreset;
+
+export function isCutPreset(preset: JobPreset): preset is CutPreset {
+  return typeof preset === 'object' && 'part' in preset;
+}
+
+/** A time as people read it, as Rust writes it: `0:05`, `1:02:03` or `1:05.25`. */
+export function clock(ms: number): string {
+  const hours = Math.floor(ms / 3_600_000);
+  const minutes = Math.floor(ms / 60_000) % 60;
+  const seconds = Math.floor(ms / 1000) % 60;
+  const two = (value: number) => String(value).padStart(2, '0');
+  const whole = hours > 0 ? `${hours}:${two(minutes)}:${two(seconds)}` : `${minutes}:${two(seconds)}`;
+  const rest = ms % 1000;
+  return rest === 0 ? whole : `${whole}.${String(rest).padStart(3, '0').replace(/0+$/, '')}`;
+}
 
 export function isImagePreset(preset: Preset): preset is ImagePreset {
   return typeof preset === 'object';
@@ -46,9 +77,14 @@ export const QUALITIES: { value: ImageQuality; label: string; hint: string }[] =
   { value: 'small', label: 'Small size', hint: 'Smallest files; detail may soften.' },
 ];
 
-/** Such as "MP3", "WebP, small size" or "Merge". */
+/** Such as "MP3", "WebP, small size", "Merge" or "Split 0:02.5 to 0:04.5, fast". */
 export function presetLabel(preset: JobPreset): string {
   if (preset === 'merge') return 'Merge';
+  if (isCutPreset(preset)) {
+    const { part, cut } = preset;
+    const how = cut === 'fast' ? 'fast' : `accurate, ${presetLabel(cut.accurate)}`;
+    return `Split ${clock(part.startMs)} to ${clock(part.endMs)}, ${how}`;
+  }
   if (!isImagePreset(preset)) return PRESETS.find((item) => item.value === preset)?.label ?? preset;
   const quality = QUALITIES.find((item) => item.value === preset.quality)?.label ?? preset.quality;
   return `${IMAGE_FORMAT_NAMES[preset.format] ?? preset.format}, ${quality.toLowerCase()}`;
@@ -64,6 +100,8 @@ export interface Progress {
 export type ConvertEvent =
   | { kind: 'started'; track: number }
   | { kind: 'merging' }
+  | { kind: 'cutting' }
+  | { kind: 'cutAt'; startMs: number; endMs: number }
   | ({ kind: 'progress' } & Progress)
   | { kind: 'validating' }
   | { kind: 'finished'; name: string; larger?: boolean }
@@ -101,12 +139,16 @@ export function advance(state: JobState, event: ConvertEvent): JobState {
   switch (event.kind) {
     case 'started':
     case 'merging':
+    case 'cutting':
       // Stays indeterminate until FFmpeg reports how far it got.
       return { stage: 'converting', name, fraction: null };
     case 'progress':
       return { stage: 'converting', name, fraction: event.fraction };
     case 'validating':
       return { stage: 'validating', name, fraction: 1 };
+    case 'cutAt':
+      // The Split page shows where a fast cut starts; elsewhere the ending says enough.
+      return state;
     case 'finished':
       return {
         stage: 'ended',
