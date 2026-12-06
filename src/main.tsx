@@ -2,6 +2,7 @@ import { Channel, invoke, isTauri } from '@tauri-apps/api/core';
 import { StrictMode, useEffect, useRef, useState } from 'react';
 import { flushSync } from 'react-dom';
 import { createRoot } from 'react-dom/client';
+import { ConvertPanel } from './convert/ConvertPanel';
 import { describe, type FileDetail, type InspectUpdate } from './convert/inspection';
 import { RenameWorkspace } from './rename/RenameWorkspace';
 import './styles.css';
@@ -29,12 +30,12 @@ type Tool = (typeof TOOLS)[number];
 type DropUpdate =
   | { kind: 'enter' | 'leave' | 'ignored' }
   | { kind: 'checking'; count: number }
-  | { kind: 'accepted'; names: string[]; skipped: string | null }
+  | { kind: 'accepted'; names: string[]; skipped: string | null; generation: number }
   | { kind: 'rejected'; message: string };
 
 /** The file dialog's result. `stale` means the workspace changed while it was open. */
 type PickOutcome =
-  | { kind: 'chosen'; names: string[]; skipped: string | null }
+  | { kind: 'chosen'; names: string[]; skipped: string | null; generation: number }
   | { kind: 'cancelled' | 'stale' };
 
 const IGNORED_DROP =
@@ -76,12 +77,22 @@ function InputPicker({
   );
   const [details, setDetails] = useState<(FileDetail | undefined)[]>([]);
   const [inspectStatus, setInspectStatus] = useState('');
+  // Set when no file can be read at all, so Convert says why instead of waiting.
+  const [unreadable, setUnreadable] = useState<string | null>(null);
+  // Counts accepted selections, so Convert can tell a new pick from the same names.
+  const [selection, setSelection] = useState(0);
+  // The native selection the details describe; Convert starts only from that one.
+  const [generation, setGeneration] = useState<number | null>(null);
   const inspectRun = useRef(0);
 
-  /** Reads the newly chosen files with FFprobe. Updates from an older run are ignored. */
-  function inspect(count: number) {
+  /** Reads selection `selected` with FFprobe. Updates from an older run are ignored, and
+   * Rust refuses the run if another selection was committed first. */
+  function inspect(count: number, selected: number) {
     const run = ++inspectRun.current;
+    setSelection(run);
+    setGeneration(null);
     setDetails([]);
+    setUnreadable(null);
     setInspectStatus(`Reading ${countLabel(count)}…`);
     let read = 0;
     let failed = 0;
@@ -90,6 +101,7 @@ function InputPicker({
       switch (update.kind) {
         case 'engineUnavailable':
           setInspectStatus(`Files could not be read. ${update.message}`);
+          setUnreadable(update.message);
           break;
         case 'file': {
           read += 1;
@@ -113,13 +125,17 @@ function InputPicker({
           );
           break;
         case 'started':
+          setGeneration(update.generation);
+          break;
         case 'superseded':
           break;
       }
     });
-    invoke('inspect_inputs', { channel }).catch((error) => {
+    invoke('inspect_inputs', { generation: selected, channel }).catch((error) => {
       if (run === inspectRun.current) {
-        setInspectStatus(typeof error === 'string' ? error : 'Files could not be read.');
+        const message = typeof error === 'string' ? error : 'Files could not be read.';
+        setInspectStatus(message);
+        setUnreadable(message);
       }
     });
   }
@@ -139,7 +155,7 @@ function InputPicker({
           break;
         case 'accepted':
           setNames(update.names);
-          inspect(update.names.length);
+          inspect(update.names.length, update.generation);
           setStatus(
             `${countLabel(update.names.length)} chosen from the drop.${skippedSuffix(update.skipped)}`,
           );
@@ -178,7 +194,7 @@ function InputPicker({
           break;
         case 'chosen':
           setNames(outcome.names);
-          inspect(outcome.names.length);
+          inspect(outcome.names.length, outcome.generation);
           setStatus(`${countLabel(outcome.names.length)} chosen.${skippedSuffix(outcome.skipped)}`);
           break;
       }
@@ -192,9 +208,9 @@ function InputPicker({
   }
 
   return (
-    <section className="picker" aria-labelledby="picker-title" aria-busy={picking}>
+    <section className="picker" aria-labelledby="picker-title">
       <h3 id="picker-title">Input files</h3>
-      <div className="dropzone" data-dragging={dragging || undefined}>
+      <div className="dropzone" data-dragging={dragging || undefined} aria-busy={picking}>
         <p>{dragging ? 'Release to add the dropped files.' : 'Drop MP4, M4A or WAV files here, or'}</p>
         <button
           type="button"
@@ -224,6 +240,14 @@ function InputPicker({
           })}
         </ol>
       )}
+      <ConvertPanel
+        desktop={desktop}
+        selection={selection}
+        generation={generation}
+        names={names}
+        details={details}
+        unreadable={unreadable}
+      />
     </section>
   );
 }
@@ -386,7 +410,7 @@ function App() {
         {!isRename && (
           <p className="note">
             {isConvert
-              ? 'Conversion is not available yet.'
+              ? 'Converted files are saved next to the originals, which are never changed.'
               : 'Not available in this build. Convertit does not open, change or save any files yet.'}
           </p>
         )}

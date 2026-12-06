@@ -106,25 +106,47 @@ impl InputSelection {
             .is_ok_and(|shared| shared.convert_active && shared.epoch == token)
     }
 
-    /// Replaces the selection only if `token` is still current. `Ok(false)` means stale.
-    fn commit(&self, token: u64, paths: Vec<PathBuf>) -> Result<bool, &'static str> {
+    /// Replaces the selection only if `token` is still current, and returns the new
+    /// selection's generation. `Ok(None)` means stale.
+    fn commit(&self, token: u64, paths: Vec<PathBuf>) -> Result<Option<u64>, &'static str> {
         let mut shared = self.shared.lock().map_err(|_| SELECTION_FAILED)?;
         if !shared.convert_active || shared.epoch != token {
-            return Ok(false);
+            return Ok(None);
         }
         shared.paths = paths;
         shared.generation = shared.generation.wrapping_add(1);
-        Ok(true)
+        Ok(Some(shared.generation))
     }
 
     /// The chosen paths and their generation.
+    #[cfg(test)]
     fn snapshot(&self) -> Result<(Vec<PathBuf>, u64), &'static str> {
         let shared = self.shared.lock().map_err(|_| SELECTION_FAILED)?;
         Ok((shared.paths.clone(), shared.generation))
     }
 
+    /// The paths of selection `generation`, or `None` once another selection replaced it.
+    fn paths_of(&self, generation: u64) -> Result<Option<Vec<PathBuf>>, &'static str> {
+        let shared = self.shared.lock().map_err(|_| SELECTION_FAILED)?;
+        Ok((shared.generation == generation).then(|| shared.paths.clone()))
+    }
+
     fn generation(&self) -> Option<u64> {
         self.shared.lock().ok().map(|shared| shared.generation)
+    }
+
+    /// The file at `index` of selection `generation`, the one the page inspected and chose
+    /// settings for. A newer selection refuses, so its file never gets the older choices.
+    fn source(&self, index: usize, generation: u64) -> Result<PathBuf, &'static str> {
+        let shared = self.shared.lock().map_err(|_| SELECTION_FAILED)?;
+        if shared.generation != generation {
+            return Err("The chosen files changed. Check the file and track, then convert again.");
+        }
+        shared
+            .paths
+            .get(index)
+            .cloned()
+            .ok_or("That file is no longer chosen.")
     }
 
     fn drop_channel(&self) -> Option<Channel<DropUpdate>> {
@@ -149,6 +171,8 @@ enum DropUpdate {
     Accepted {
         names: Vec<String>,
         skipped: Option<String>,
+        /// The committed selection; inspection is asked for this one only.
+        generation: u64,
     },
     Rejected {
         message: String,
@@ -162,6 +186,8 @@ enum PickOutcome {
     Chosen {
         names: Vec<String>,
         skipped: Option<String>,
+        /// The committed selection; inspection is asked for this one only.
+        generation: u64,
     },
     Cancelled,
     /// The workspace changed while the dialog was open, so its result was discarded.
@@ -173,6 +199,7 @@ enum Settled {
     Committed {
         names: Vec<String>,
         skipped: Option<String>,
+        generation: u64,
     },
     Rejected(String),
     Stale,
@@ -202,8 +229,12 @@ fn settle(
     }
     let names = inputs::display_names(&accepted.paths);
     match selection.commit(token, accepted.paths) {
-        Ok(true) => Settled::Committed { names, skipped },
-        Ok(false) => Settled::Stale,
+        Ok(Some(generation)) => Settled::Committed {
+            names,
+            skipped,
+            generation,
+        },
+        Ok(None) => Settled::Stale,
         Err(message) => Settled::Rejected(message.to_string()),
     }
 }
@@ -270,7 +301,15 @@ async fn choose_input_files(
         });
     };
     match settle(&selection, token, classified, "chosen") {
-        Settled::Committed { names, skipped } => Ok(PickOutcome::Chosen { names, skipped }),
+        Settled::Committed {
+            names,
+            skipped,
+            generation,
+        } => Ok(PickOutcome::Chosen {
+            names,
+            skipped,
+            generation,
+        }),
         Settled::Stale => Ok(PickOutcome::Stale),
         Settled::Rejected(message) => Err(message),
     }
@@ -283,6 +322,8 @@ enum InspectUpdate {
     Started {
         count: usize,
         engine_version: String,
+        /// Which selection these results describe; Start sends it back.
+        generation: u64,
     },
     /// The engine is missing or failed verification; no file was inspected.
     EngineUnavailable {
@@ -298,11 +339,13 @@ enum InspectUpdate {
     Superseded,
 }
 
-/// Inspects the current selection with FFprobe, one file at a time, off the event loop.
-/// Results go to `channel` as they arrive; a newer selection stops the run.
+/// Inspects selection `generation` with FFprobe, one file at a time, off the event loop.
+/// Results go to `channel` as they arrive. A newer selection stops the run, or prevents it
+/// when it was committed before the run began.
 #[tauri::command]
 async fn inspect_inputs(
     window: tauri::WebviewWindow,
+    generation: u64,
     channel: Channel<InspectUpdate>,
 ) -> Result<(), String> {
     if window.label() != MAIN_WINDOW {
@@ -311,7 +354,10 @@ async fn inspect_inputs(
     let app = window.app_handle().clone();
     tauri::async_runtime::spawn_blocking(move || {
         let selection = app.state::<InputSelection>();
-        let (paths, generation) = selection.snapshot()?;
+        let Some(paths) = selection.paths_of(generation)? else {
+            let _ = channel.send(InspectUpdate::Superseded);
+            return Ok(());
+        };
         let engine = match app.state::<media_inspect::EngineCache>().get() {
             Ok(engine) => engine,
             Err(message) => {
@@ -322,6 +368,7 @@ async fn inspect_inputs(
         let _ = channel.send(InspectUpdate::Started {
             count: paths.len(),
             engine_version: engine.version.clone(),
+            generation,
         });
         for (index, path) in paths.iter().enumerate() {
             if selection.generation() != Some(generation) {
@@ -389,31 +436,31 @@ enum ConvertEvent {
     End(ConvertEnd),
 }
 
-/// Converts the chosen file at `index` with `preset`. `track` picks the audio stream when
-/// the file has several. One conversion runs at a time.
+/// Converts the file at `index` of selection `generation` with `preset`. `track` picks the
+/// audio stream when the file has several. One conversion runs at a time.
 ///
-/// Synchronous on purpose: the job is claimed before this returns, so a Cancel sent right
-/// after Start always finds it. The work runs on its own thread and reports over `channel`,
+/// Returns the job's ID, which Cancel names. Synchronous on purpose: the job is claimed
+/// before this returns, so a Cancel sent right after Start always finds it. The work runs on its own thread and reports over `channel`,
 /// ending with exactly one [`ConvertEnd`].
 #[tauri::command]
+// Tauri passes each command argument separately.
+#[allow(clippy::too_many_arguments)]
 fn start_conversion(
     window: tauri::WebviewWindow,
     index: usize,
+    generation: u64,
     preset: media_convert::Preset,
     track: Option<u32>,
     channel: Channel<ConvertEvent>,
     selection: tauri::State<'_, InputSelection>,
     jobs: tauri::State<'_, convert_job::ActiveJob>,
-) -> Result<(), String> {
+) -> Result<u64, String> {
     if window.label() != MAIN_WINDOW {
         return Err("Conversion is only available in the main window.".into());
     }
-    let (paths, _) = selection.snapshot()?;
-    let source = paths
-        .get(index)
-        .ok_or("That file is no longer chosen.")?
-        .clone();
+    let source = selection.source(index, generation)?;
     let slot = jobs.begin()?;
+    let id = slot.id;
     std::thread::Builder::new()
         .name("convertit-convert".into())
         .spawn(move || {
@@ -440,6 +487,11 @@ fn start_conversion(
                 message: "The conversion stopped unexpectedly.".into(),
                 cleaned: false,
             });
+            if let convert_job::JobEnd::Finished { output } = &end
+                && let Ok(mut last) = app.state::<LastOutput>().0.lock()
+            {
+                *last = Some(output.clone());
+            }
             // Released before the ending is sent, so the page can start the next job at once.
             let close = slot.release();
             let _ = channel.send(ConvertEvent::End((&end).into()));
@@ -447,20 +499,77 @@ fn start_conversion(
                 let _ = window.close();
             }
         })
-        .map(drop)
+        .map(|_| id)
         .map_err(|_| "The conversion could not be started.".to_string())
 }
 
-/// Asks the running conversion to stop; `false` if none is running.
+/// The last converted file, the only path "Show in folder" may open.
+#[derive(Default)]
+struct LastOutput(Mutex<Option<PathBuf>>);
+
+/// Opens File Explorer with the last converted file selected.
+#[tauri::command]
+fn show_conversion_output(
+    window: tauri::WebviewWindow,
+    last: tauri::State<'_, LastOutput>,
+) -> Result<(), String> {
+    if window.label() != MAIN_WINDOW {
+        return Err("Conversion is only available in the main window.".into());
+    }
+    let path = last
+        .0
+        .lock()
+        .ok()
+        .and_then(|path| path.clone())
+        .ok_or("There is no converted file to show.")?;
+    reveal_in_explorer(&path).map_err(|_| "File Explorer could not be opened.".to_string())
+}
+
+/// Starts File Explorer with `path` selected. Explorer reports odd exit codes even on
+/// success, so only a failure to start counts.
+#[cfg(windows)]
+fn reveal_in_explorer(path: &std::path::Path) -> std::io::Result<()> {
+    use std::os::windows::process::CommandExt;
+    let windows =
+        std::env::var_os("SystemRoot").map_or_else(|| PathBuf::from(r"C:\Windows"), PathBuf::from);
+    let target = explorer_target(path).ok_or(std::io::ErrorKind::InvalidInput)?;
+    std::process::Command::new(windows.join("explorer.exe"))
+        .raw_arg(format!("/select,\"{target}\""))
+        .spawn()
+        .map(drop)
+}
+
+/// The path as Explorer's `/select,` expects it: a plain drive path such as `C:\x\a.mp3`,
+/// without the `\\?\` prefix. `None` for anything else, including a path with a quote,
+/// which would end the quoted argument (Windows file names cannot contain one).
+fn explorer_target(path: &std::path::Path) -> Option<String> {
+    let path = path.to_str()?;
+    let plain = path.strip_prefix(r"\\?\").unwrap_or(path);
+    let bytes = plain.as_bytes();
+    let drive =
+        bytes.len() > 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes[2] == b'\\';
+    // A quote would end Explorer's quoted argument early; a trailing backslash would escape
+    // the closing quote.
+    (drive && !plain.contains('"') && !plain.ends_with('\\')).then(|| plain.to_string())
+}
+
+#[cfg(not(windows))]
+fn reveal_in_explorer(_path: &std::path::Path) -> std::io::Result<()> {
+    Err(std::io::ErrorKind::Unsupported.into())
+}
+
+/// Asks conversion `job`, as start_conversion numbered it, to stop; `false` if it is no
+/// longer running.
 #[tauri::command]
 fn cancel_conversion(
     window: tauri::WebviewWindow,
+    job: u64,
     jobs: tauri::State<'_, convert_job::ActiveJob>,
 ) -> Result<bool, String> {
     if window.label() != MAIN_WINDOW {
         return Err("Conversion is only available in the main window.".into());
     }
-    Ok(jobs.cancel())
+    Ok(jobs.cancel(job))
 }
 
 /// The page reports whether Convert is showing. Drops are ignored anywhere else.
@@ -585,7 +694,15 @@ fn drop_result(
     classified: Result<inputs::Accepted, &'static str>,
 ) -> DropUpdate {
     match settle(selection, token, classified, "dropped") {
-        Settled::Committed { names, skipped } => DropUpdate::Accepted { names, skipped },
+        Settled::Committed {
+            names,
+            skipped,
+            generation,
+        } => DropUpdate::Accepted {
+            names,
+            skipped,
+            generation,
+        },
         Settled::Rejected(message) => DropUpdate::Rejected { message },
         Settled::Stale => DropUpdate::Rejected {
             message: LEFT_CONVERT.to_string(),
@@ -600,6 +717,7 @@ fn main() -> Result<(), tauri::Error> {
         .manage(rename_session::RenameSelection::default())
         .manage(media_inspect::EngineCache::default())
         .manage(convert_job::ActiveJob::default())
+        .manage(LastOutput::default())
         .on_window_event(on_window_event)
         .invoke_handler(tauri::generate_handler![
             get_app_info,
@@ -610,7 +728,8 @@ fn main() -> Result<(), tauri::Error> {
             rename_session::preview_renames,
             inspect_inputs,
             start_conversion,
-            cancel_conversion
+            cancel_conversion,
+            show_conversion_output
         ])
         .run(tauri::generate_context!())
 }
@@ -648,6 +767,25 @@ mod tests {
             ))),
             serde_json::json!({"kind": "progress", "outSeconds": null, "fraction": null, "done": false})
         );
+    }
+
+    #[test]
+    fn explorer_gets_plain_drive_paths_only() {
+        let target = |p: &str| explorer_target(std::path::Path::new(p));
+        assert_eq!(
+            target(r"C:\a b\song.mp3").as_deref(),
+            Some(r"C:\a b\song.mp3")
+        );
+        assert_eq!(
+            target(r"\\?\D:\x\ü 音.m4a").as_deref(),
+            Some(r"D:\x\ü 音.m4a")
+        );
+        assert_eq!(target(r"\\server\share\a.mp3"), None);
+        assert_eq!(target(r"\\?\UNC\server\share\a.mp3"), None);
+        assert_eq!(target("relative.mp3"), None);
+        assert_eq!(target(r#"C:\a"b\song.mp3"#), None);
+        assert_eq!(target(r"C:\"), None);
+        assert_eq!(target(r"C:\music\"), None);
     }
 
     fn in_convert() -> InputSelection {
@@ -752,6 +890,47 @@ mod tests {
         let (paths, after) = selection.snapshot().expect("snapshot");
         assert_eq!(paths, [PathBuf::from("a.mp4")]);
         assert_ne!(after, start);
+    }
+
+    #[test]
+    fn inspection_reads_only_the_selection_it_was_asked_for() {
+        let selection = in_convert();
+        let token = selection.begin().expect("begin").expect("in Convert");
+        let Settled::Committed { generation: a, .. } =
+            settle(&selection, token, offer(&["a.mp4"]), "chosen")
+        else {
+            panic!("not committed");
+        };
+        // B is committed before A's inspection takes its snapshot.
+        let token = selection.begin().expect("begin").expect("in Convert");
+        let Settled::Committed { generation: b, .. } =
+            settle(&selection, token, offer(&["b.mp4"]), "chosen")
+        else {
+            panic!("not committed");
+        };
+        assert_eq!(selection.paths_of(a), Ok(None));
+        assert_eq!(
+            selection.paths_of(b),
+            Ok(Some(vec![PathBuf::from("b.mp4")]))
+        );
+    }
+
+    #[test]
+    fn a_conversion_starts_only_from_the_selection_it_was_set_up_for() {
+        let selection = in_convert();
+        let token = selection.begin().expect("begin").expect("in Convert");
+        settle(&selection, token, offer(&["a.mp4", "b.mp4"]), "chosen");
+        let (_, inspected) = selection.snapshot().expect("snapshot");
+        assert_eq!(selection.source(1, inspected), Ok(PathBuf::from("b.mp4")));
+        assert_eq!(
+            selection.source(2, inspected),
+            Err("That file is no longer chosen.")
+        );
+        // A pick or drop replaces the files while Start is on its way.
+        let token = selection.begin().expect("begin").expect("in Convert");
+        settle(&selection, token, offer(&["c.mp4", "d.mp4"]), "chosen");
+        let refused = selection.source(1, inspected).expect_err("older selection");
+        assert!(refused.contains("chosen files changed"), "{refused}");
     }
 
     #[test]

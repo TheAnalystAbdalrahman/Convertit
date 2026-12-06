@@ -74,6 +74,8 @@ pub enum JobEnd {
 struct SlotState {
     /// The running job's cancel flag; `None` when no job runs.
     cancel: Option<Arc<AtomicBool>>,
+    /// The ID of the latest job; a cancel names the job it is meant for.
+    job: u64,
     /// The window asked to close during the job: close it once the job has cleaned up.
     close_after: bool,
 }
@@ -90,6 +92,8 @@ pub struct ActiveJob(Arc<Mutex<SlotState>>);
 pub struct JobSlot {
     state: Arc<Mutex<SlotState>>,
     pub cancel: Arc<AtomicBool>,
+    /// This job's ID, for [`ActiveJob::cancel`].
+    pub id: u64,
     released: bool,
 }
 
@@ -106,29 +110,34 @@ impl ActiveJob {
         let cancel = Arc::new(AtomicBool::new(false));
         state.cancel = Some(Arc::clone(&cancel));
         state.close_after = false;
+        state.job = state.job.wrapping_add(1);
         Ok(JobSlot {
             state: Arc::clone(&self.0),
             cancel,
+            id: state.job,
             released: false,
         })
     }
 
-    /// Asks the running conversion to stop. Returns `false` when none is running, so
-    /// cancelling after completion does nothing.
-    pub fn cancel(&self) -> bool {
-        self.stop(false)
+    /// Asks job `id` to stop. Returns `false` when it is no longer running, so a cancel
+    /// that arrives after its job ended never stops the next one.
+    pub fn cancel(&self, id: u64) -> bool {
+        self.stop(Some(id), false)
     }
 
-    /// Like [`cancel`](Self::cancel), and also asks for the window to close once the job
-    /// has cleaned up. Returns `false` when no job runs, so the window can close now.
+    /// Asks the running job, whichever it is, to stop and the window to close once the
+    /// job has cleaned up. Returns `false` when no job runs, so the window can close now.
     pub fn cancel_for_close(&self) -> bool {
-        self.stop(true)
+        self.stop(None, true)
     }
 
-    fn stop(&self, close: bool) -> bool {
+    fn stop(&self, id: Option<u64>, close: bool) -> bool {
         let Ok(mut state) = self.0.lock() else {
             return false;
         };
+        if id.is_some_and(|id| id != state.job) {
+            return false;
+        }
         let Some(cancel) = state.cancel.as_ref() else {
             return false;
         };
@@ -366,14 +375,20 @@ mod tests {
     #[test]
     fn one_job_runs_at_a_time_and_cancel_reaches_it() {
         let job = ActiveJob::default();
-        assert!(!job.cancel(), "nothing to cancel");
+        assert!(!job.cancel(1), "nothing to cancel");
         let slot = job.begin().unwrap();
+        let first = slot.id;
         assert!(job.begin().is_err());
-        assert!(job.cancel());
+        assert!(job.cancel(first));
         assert!(slot.cancel.load(Ordering::SeqCst));
         drop(slot);
-        assert!(!job.cancel(), "cancelling after completion does nothing");
+        assert!(
+            !job.cancel(first),
+            "cancelling after completion does nothing"
+        );
         let slot = job.begin().unwrap();
+        // A cancel meant for the first job arrives late: the second keeps running.
+        assert!(!job.cancel(first));
         assert!(
             !slot.cancel.load(Ordering::SeqCst),
             "a new job starts uncancelled"
