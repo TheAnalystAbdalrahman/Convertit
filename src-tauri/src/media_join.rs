@@ -11,8 +11,15 @@
 //! equal parameters do not mean one decoder setup reads every file. Anything else is
 //! explained before work starts; nothing is re-encoded. Subtitles, data streams and cover
 //! pictures are left out.
+//!
+//! The join uses FFmpeg's concat demuxer with a list file of the inputs, and copies the
+//! streams into the container of the first file. Chapters are left out.
 
+use std::ffi::OsString;
 use std::fmt;
+use std::path::Path;
+
+use crate::media_convert::duration_tolerance;
 
 use crate::media_probe::{MediaInfo, Ratio, StreamInfo, StreamKind};
 
@@ -50,6 +57,8 @@ const JOINABLE_VIDEO: &[&str] = &["h264", "hevc", "av1", "vp9", "mpeg4"];
 pub enum JoinError {
     TooFew,
     TooMany,
+    /// The first file's type cannot be written, named by its extension.
+    Container(String),
     /// The file has neither audio nor video to join.
     NothingToJoin {
         file: String,
@@ -66,6 +75,8 @@ pub enum JoinError {
         first: String,
         what: String,
     },
+    /// A path is relative, or cannot be written in a concat list.
+    UnusablePath,
 }
 
 impl fmt::Display for JoinError {
@@ -73,6 +84,10 @@ impl fmt::Display for JoinError {
         match self {
             Self::TooFew => f.write_str("Choose at least two files to merge."),
             Self::TooMany => write!(f, "Up to {MAX_JOIN_FILES} files can be merged at once."),
+            Self::Container(extension) => write!(
+                f,
+                "Merged files can be MP4, M4A or WAV; the first file is {extension}."
+            ),
             Self::NothingToJoin { file } => {
                 write!(f, "{file} has no audio or video to merge.")
             }
@@ -84,7 +99,18 @@ impl fmt::Display for JoinError {
                 f,
                 "{file} cannot be merged with {first} without re-encoding: {what}"
             ),
+            Self::UnusablePath => f.write_str("A file's path cannot be passed to FFmpeg."),
         }
+    }
+}
+
+/// The container FFmpeg writes for a joined file named like the first input.
+pub fn muxer(extension: &str) -> Option<&'static str> {
+    match extension.to_ascii_lowercase().as_str() {
+        "mp4" => Some("mp4"),
+        "m4a" => Some("ipod"),
+        "wav" => Some("wav"),
+        _ => None,
     }
 }
 
@@ -137,9 +163,16 @@ fn number(value: Option<u32>) -> String {
 fn difference(stream: &StreamInfo, first: &StreamInfo) -> Option<String> {
     let kind = kind_name(first.kind);
     let (a, b) = (&stream.details, &first.details);
+    // The message names whichever side FFprobe over-described: `stream` is the later
+    // file's, `first` the first file's.
     if a.truncated || b.truncated {
+        let whose = match (a.truncated, b.truncated) {
+            (true, false) => "its",
+            (false, true) => "the first file's",
+            _ => "both files'",
+        };
         return Some(format!(
-            "FFprobe described its {kind} in more detail than Convertit can compare."
+            "FFprobe described {whose} {kind} in more detail than Convertit can compare."
         ));
     }
     let differs = |what: &str, found: String, expected: String| {
@@ -310,6 +343,133 @@ pub fn check(files: &[(&str, &MediaInfo)]) -> Result<(), JoinError> {
             if let Some(what) = difference(stream, expected) {
                 return Err(mismatch(what));
             }
+        }
+    }
+    Ok(())
+}
+
+/// The concat demuxer's list of `sources`, each as a `file:` URL in single quotes, with
+/// quotes escaped as the list format requires.
+pub fn concat_list(sources: &[&Path]) -> Result<String, JoinError> {
+    let mut list = String::from("ffconcat version 1.0\n");
+    for source in sources {
+        if !source.is_absolute() {
+            return Err(JoinError::UnusablePath);
+        }
+        // A line break would end the directive; a path that is not Unicode cannot be
+        // written in the list at all.
+        let path = source
+            .to_str()
+            .filter(|path| !path.contains(['\n', '\r']))
+            .ok_or(JoinError::UnusablePath)?;
+        list.push_str("file 'file:");
+        list.push_str(&path.replace('\'', r"'\''"));
+        list.push_str("'\n");
+    }
+    Ok(list)
+}
+
+/// FFmpeg's arguments to join the files in `list` into `output`, written as `muxer`, with
+/// progress on stdout. Only `streams`, the first file's stream indexes from
+/// [`joined_streams`], are copied, in that order: the concat demuxer numbers its streams as
+/// the first file does, so each keeps its place.
+pub fn ffmpeg_args(
+    list: &Path,
+    output: &Path,
+    muxer: &str,
+    streams: &[u32],
+) -> Result<Vec<OsString>, JoinError> {
+    if !list.is_absolute() || !output.is_absolute() || streams.is_empty() {
+        return Err(JoinError::UnusablePath);
+    }
+    let mut args: Vec<OsString> = [
+        "-hide_banner",
+        "-nostdin",
+        "-v",
+        "error",
+        "-nostats",
+        "-progress",
+        "pipe:1",
+        "-protocol_whitelist",
+        "file",
+        "-f",
+        "concat",
+        "-safe",
+        "0",
+        "-i",
+    ]
+    .into_iter()
+    .map(OsString::from)
+    .collect();
+    args.push(prefixed(list));
+    for index in streams {
+        args.push("-map".into());
+        args.push(format!("0:{index}").into());
+    }
+    let rest = [
+        "-c",
+        "copy",
+        "-sn",
+        "-dn",
+        "-map_chapters",
+        "-1",
+        "-f",
+        muxer,
+        "-y",
+    ];
+    args.extend(rest.into_iter().map(OsString::from));
+    args.push(prefixed(output));
+    Ok(args)
+}
+
+fn prefixed(path: &Path) -> OsString {
+    let mut value = OsString::from("file:");
+    value.push(path.as_os_str());
+    value
+}
+
+/// The joined length: the sum of the inputs' lengths, when all are known.
+pub fn expected_duration(files: &[&MediaInfo]) -> Option<f64> {
+    files.iter().map(|info| info.duration_seconds).sum()
+}
+
+/// How far a join of `count` files may be from `expected` seconds: the usual tolerance,
+/// plus a tenth of a second for each boundary, where codecs pad or trim a few frames.
+pub fn join_tolerance(expected: f64, count: usize) -> f64 {
+    duration_tolerance(expected) + 0.1 * count.saturating_sub(1) as f64
+}
+
+/// Checks the joined file against the first input: the same streams in the same order with
+/// the same format, sample rate, channels and picture size, and a length close to
+/// `expected` when that is known.
+pub fn validate(
+    first: &MediaInfo,
+    count: usize,
+    expected: Option<f64>,
+    output: &MediaInfo,
+) -> Result<(), String> {
+    let wrong = || "The merged file did not come out as expected.".to_string();
+    let (want, got) = (joined_streams(first), joined_streams(output));
+    if want.len() != got.len() || output.streams.len() != got.len() {
+        return Err(wrong());
+    }
+    for (want, got) in want.iter().zip(&got) {
+        let same = want.kind == got.kind
+            && want.codec == got.codec
+            && want.channels == got.channels
+            && want.details.sample_rate == got.details.sample_rate
+            && want.details.width == got.details.width
+            && want.details.height == got.details.height;
+        if !same {
+            return Err(wrong());
+        }
+    }
+    if let Some(expected) = expected {
+        let found = output.duration_seconds.ok_or_else(wrong)?;
+        if (found - expected).abs() > join_tolerance(expected, count) {
+            return Err(format!(
+                "The merged file is {found:.1} seconds long, but the files add up to {expected:.1}."
+            ));
         }
     }
     Ok(())
@@ -556,14 +716,19 @@ mod tests {
         // A detail too long to keep makes the stream unknown, on either side.
         let mut long = first.clone();
         long.streams[1].details.truncated = true;
-        for pair in [[&first, &long], [&long, &first], [&long, &long]] {
+        for (pair, whose) in [
+            ([&first, &long], "its"),
+            ([&long, &first], "the first file's"),
+            ([&long, &long], "both files'"),
+        ] {
+            let message = check(&[("a.mp4", pair[0]), ("b.mp4", pair[1])])
+                .unwrap_err()
+                .to_string();
             assert!(
-                check(&[("a.mp4", pair[0]), ("b.mp4", pair[1])])
-                    .unwrap_err()
-                    .to_string()
-                    .ends_with(
-                        "FFprobe described its audio in more detail than Convertit can compare."
-                    )
+                message.ends_with(&format!(
+                    "FFprobe described {whose} audio in more detail than Convertit can compare."
+                )),
+                "{message}"
             );
         }
     }
@@ -610,5 +775,80 @@ mod tests {
                 file: "empty.m4a".into()
             })
         );
+    }
+
+    #[test]
+    fn the_list_quotes_paths_and_the_arguments_are_fixed() {
+        let list = concat_list(&[
+            Path::new(r"C:\Music\it's here ü 音.m4a"),
+            Path::new(r"D:\b.m4a"),
+        ])
+        .unwrap();
+        assert_eq!(
+            list,
+            "ffconcat version 1.0\nfile 'file:C:\\Music\\it'\\''s here ü 音.m4a'\nfile 'file:D:\\b.m4a'\n"
+        );
+        assert_eq!(
+            concat_list(&[Path::new("b.m4a")]),
+            Err(JoinError::UnusablePath)
+        );
+        assert_eq!(
+            concat_list(&[Path::new("C:\\two\nlines.m4a")]),
+            Err(JoinError::UnusablePath)
+        );
+        let args = ffmpeg_args(
+            Path::new(r"C:\t\list.txt"),
+            Path::new(r"C:\t\out.part"),
+            "ipod",
+            &[2, 0],
+        )
+        .unwrap();
+        let args: Vec<_> = args
+            .iter()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            args.windows(2)
+                .any(|w| w == ["-protocol_whitelist", "file"])
+        );
+        assert!(args.windows(4).any(|w| w == ["-f", "concat", "-safe", "0"]));
+        assert!(args.windows(2).any(|w| w == ["-c", "copy"]));
+        // Each stream is mapped by index, in the order given.
+        let maps: Vec<_> = args
+            .windows(2)
+            .filter(|w| w[0] == "-map")
+            .map(|w| w[1].as_str())
+            .collect();
+        assert_eq!(maps, ["0:2", "0:0"]);
+        assert_eq!(args.last().unwrap(), r"file:C:\t\out.part");
+        for (list, streams) in [("list.txt", &[0][..]), (r"C:\t\list.txt", &[])] {
+            assert_eq!(
+                ffmpeg_args(Path::new(list), Path::new(r"C:\o"), "mp4", streams),
+                Err(JoinError::UnusablePath)
+            );
+        }
+        assert_eq!(muxer("M4A"), Some("ipod"));
+        assert_eq!(muxer("wav"), Some("wav"));
+        assert_eq!(muxer("mkv"), None);
+    }
+
+    #[test]
+    fn the_result_must_match_the_first_file_and_add_up() {
+        let first = media(10.0, vec![video(1280, 720), audio("aac", 48_000, 2)]);
+        let joined = media(20.05, vec![video(1280, 720), audio("aac", 48_000, 2)]);
+        assert_eq!(validate(&first, 2, Some(20.0), &joined), Ok(()));
+        assert!(
+            validate(&first, 2, Some(30.0), &joined)
+                .unwrap_err()
+                .contains("add up to 30.0")
+        );
+        let no_audio = media(20.0, vec![video(1280, 720)]);
+        assert!(validate(&first, 2, Some(20.0), &no_audio).is_err());
+        let mut extra = joined.clone();
+        let mut subtitle = audio("mov_text", 0, 0);
+        subtitle.kind = StreamKind::Subtitle;
+        extra.streams.push(subtitle);
+        assert!(validate(&first, 2, Some(20.0), &extra).is_err());
+        assert_eq!(join_tolerance(10.0, 3), 0.5 + 0.2);
     }
 }

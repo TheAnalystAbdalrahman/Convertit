@@ -1,9 +1,12 @@
-//! Runs one local audio conversion from start to finish (#15, #16, #17).
+//! Runs one local audio conversion, or one merge of media files, from start to finish
+//! (#15, #16, #17, #30).
 //!
 //! A job probes the source, picks and checks the audio track, reserves a temporary output
 //! in the source's folder, runs FFmpeg with progress and cancellation, validates the result
 //! with FFprobe and only then publishes it under a free name. Any failure or cancellation
-//! removes the temporary output. The source is only ever read.
+//! removes the temporary output. The source is only ever read. A merge does the same for
+//! several sources, whose streams it copies one after another into a file next to the
+//! first.
 
 use std::ffi::OsString;
 use std::fs;
@@ -19,6 +22,8 @@ use crate::engine_locator::Engine;
 use crate::engine_process::{self, Limits, Watch};
 use crate::media_convert::{self, Preset, Progress, ProgressParser};
 use crate::media_inspect;
+use crate::media_join;
+use crate::media_probe::MediaInfo;
 use crate::output_file::{PublishError, ReservedOutput};
 use crate::output_path::OutputPlanner;
 
@@ -42,6 +47,9 @@ pub enum JobUpdate {
     Started {
         track: u32,
     },
+    /// FFmpeg is about to merge the files.
+    #[cfg_attr(not(test), allow(dead_code))]
+    Merging,
     Progress(Progress),
     /// FFmpeg finished; FFprobe is checking the output.
     Validating,
@@ -353,6 +361,212 @@ pub fn run_job(
             ) && fs::symlink_metadata(&temp)
                 .is_err_and(|error| error.kind() == io::ErrorKind::NotFound),
         },
+    }
+}
+
+/// Merges `sources`, in order, into one file next to the first, named after it with
+/// " joined", by copying their audio and video streams without re-encoding (#30).
+///
+/// Every source is probed first, and the merge is refused with a reason unless the files
+/// can be joined (see [`media_join::check`]). The list of sources FFmpeg reads is written
+/// to the system temp folder and removed when the job ends. The result must have the first
+/// file's streams and the sources' total length before it is published; otherwise, and on
+/// cancellation, it is removed. `reserved` and `report` work as in [`run_job`].
+// The Merge page (#30) calls it next.
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn run_join(
+    engine: &Engine,
+    sources: &[PathBuf],
+    cancel: &AtomicBool,
+    reserved: &mut dyn FnMut(&ReservedOutput) -> Result<(), String>,
+    report: &mut dyn FnMut(JobUpdate),
+) -> JobEnd {
+    let cancelled = || cancel.load(Ordering::SeqCst);
+    let stop = |message: String| {
+        if cancelled() {
+            JobEnd::Cancelled { cleaned: true }
+        } else {
+            JobEnd::Failed {
+                message,
+                cleaned: true,
+            }
+        }
+    };
+    let Some(first) = sources.first() else {
+        return stop(media_join::JoinError::TooFew.to_string());
+    };
+    let extension = first
+        .extension()
+        .map(|extension| extension.to_string_lossy().to_lowercase())
+        .unwrap_or_default();
+    let Some(muxer) = media_join::muxer(&extension) else {
+        let shown = if extension.is_empty() {
+            "of no known type".to_string()
+        } else {
+            extension.to_uppercase()
+        };
+        return stop(media_join::JoinError::Container(shown).to_string());
+    };
+    // Counted before probing, so a long list is refused at once.
+    if sources.len() < 2 || sources.len() > media_join::MAX_JOIN_FILES {
+        let error = if sources.len() < 2 {
+            media_join::JoinError::TooFew
+        } else {
+            media_join::JoinError::TooMany
+        };
+        return stop(error.to_string());
+    }
+    let names: Vec<String> = sources
+        .iter()
+        .map(|source| {
+            source.file_name().map_or_else(
+                || source.display().to_string(),
+                |name| name.to_string_lossy().into_owned(),
+            )
+        })
+        .collect();
+    let mut infos: Vec<MediaInfo> = Vec::with_capacity(sources.len());
+    for (source, name) in sources.iter().zip(&names) {
+        if cancelled() {
+            return JobEnd::Cancelled { cleaned: true };
+        }
+        match media_inspect::inspect_file_watched(engine, source, &mut CancelWatch(cancel)) {
+            Ok(info) => infos.push(info),
+            Err(message) => return stop(format!("{name}: {message}")),
+        }
+    }
+    let files: Vec<(&str, &MediaInfo)> = names.iter().map(String::as_str).zip(&infos).collect();
+    if let Err(error) = media_join::check(&files) {
+        return stop(error.to_string());
+    }
+    let expected = media_join::expected_duration(&infos.iter().collect::<Vec<_>>());
+    let paths: Vec<&Path> = sources.iter().map(PathBuf::as_path).collect();
+    let list = match media_join::concat_list(&paths) {
+        Ok(list) => list,
+        Err(error) => return stop(error.to_string()),
+    };
+    let list = match ListFile::create(&list) {
+        Ok(list) => list,
+        Err(error) => {
+            return stop(format!(
+                "The list of files to merge could not be written. {error}"
+            ));
+        }
+    };
+    if cancelled() {
+        return JobEnd::Cancelled { cleaned: true };
+    }
+    let Some(dir) = first.parent() else {
+        return stop("The first file has no folder.".into());
+    };
+    let not_created = |error: PublishError| {
+        format!("The merged file could not be created next to the first file. {error}")
+    };
+    let mut reservation = match ReservedOutput::create(dir) {
+        Ok(reservation) => reservation,
+        Err(error) => return stop(not_created(error)),
+    };
+    if let Err(message) = reserved(&reservation) {
+        return discard(reservation, cancel, message);
+    }
+    if let Err(error) = reservation.keep() {
+        return discard(reservation, cancel, not_created(error));
+    }
+    let reserved = reservation;
+    let streams: Vec<u32> = media_join::joined_streams(&infos[0])
+        .iter()
+        .map(|stream| stream.index)
+        .collect();
+    let args = match media_join::ffmpeg_args(&list.0, reserved.temp_path(), muxer, &streams) {
+        Ok(args) => args,
+        Err(error) => return discard(reserved, cancel, error.to_string()),
+    };
+
+    report(JobUpdate::Merging);
+    let mut watch = JobWatch {
+        parser: ProgressParser::new(expected),
+        cancel,
+        report,
+    };
+    let run =
+        engine_process::run_engine_watched(&engine.ffmpeg(), &args, &CONVERT_LIMITS, &mut watch);
+    let report = watch.report;
+    drop(list);
+    match run {
+        Ok(output) if output.status.success() => {}
+        Ok(output) => return discard(reserved, cancel, engine_failure(&output.stderr)),
+        Err(error) => return discard(reserved, cancel, error.to_string()),
+    }
+
+    if cancelled() {
+        return discard(reserved, cancel, String::new());
+    }
+    report(JobUpdate::Validating);
+    let checked =
+        media_inspect::inspect_file_watched(engine, reserved.temp_path(), &mut CancelWatch(cancel))
+            .and_then(|output| media_join::validate(&infos[0], infos.len(), expected, &output));
+    if let Err(message) = checked {
+        return discard(reserved, cancel, message);
+    }
+    if cancelled() {
+        return discard(reserved, cancel, String::new());
+    }
+
+    let temp = reserved.temp_path().to_path_buf();
+    let stem = first.file_stem().unwrap_or_default().to_string_lossy();
+    // Planned from a name in another folder, so the planner does not skip the name as the
+    // source's own.
+    let named = Path::new("merged").join(format!("{stem} joined.{extension}"));
+    let mut planner = OutputPlanner::new(dir, existing_names(dir));
+    let candidates = std::iter::from_fn(|| planner.plan(&named, &extension).ok());
+    match reserved.publish_first_free(candidates) {
+        Ok(output) => JobEnd::Finished {
+            output,
+            larger: false,
+        },
+        Err(error) => JobEnd::Failed {
+            message: error.to_string(),
+            cleaned: !matches!(
+                error,
+                PublishError::OwnershipLost | PublishError::DestinationChanged
+            ) && fs::symlink_metadata(&temp)
+                .is_err_and(|error| error.kind() == io::ErrorKind::NotFound),
+        },
+    }
+}
+
+/// The concat list FFmpeg reads, in the system temp folder; removed when dropped.
+#[cfg_attr(not(test), allow(dead_code))]
+struct ListFile(PathBuf);
+
+#[cfg_attr(not(test), allow(dead_code))]
+impl ListFile {
+    fn create(contents: &str) -> io::Result<Self> {
+        use std::io::Write;
+        use std::sync::atomic::AtomicU64;
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |since| since.as_nanos());
+        let path = std::env::temp_dir().join(format!(
+            "convertit-merge-{}-{nanos}-{}.ffconcat",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)?;
+        let list = Self(path);
+        file.write_all(contents.as_bytes())?;
+        file.sync_all()?;
+        Ok(list)
+    }
+}
+
+impl Drop for ListFile {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
     }
 }
 
@@ -1059,5 +1273,304 @@ mod tests {
         assert!(updates.is_empty());
         assert_eq!(names(&tmp.0), ["song.mp4"]);
         assert_eq!(sha256(&source), before);
+    }
+
+    /// Writes a `seconds` long 440 Hz tone sampled at `rate` Hz to `output`; `output_args`
+    /// choose the codec and container.
+    fn tone(engine: &Engine, output: &Path, seconds: u32, rate: u32, output_args: &[&str]) {
+        pitched(engine, output, seconds, 440, rate, output_args);
+    }
+
+    /// Like [`tone`], at `frequency` Hz.
+    fn pitched(
+        engine: &Engine,
+        output: &Path,
+        seconds: u32,
+        frequency: u32,
+        rate: u32,
+        output_args: &[&str],
+    ) {
+        let source = format!("sine=frequency={frequency}:sample_rate={rate}:duration={seconds}");
+        let status = Command::new(engine.ffmpeg())
+            .args([
+                "-hide_banner",
+                "-v",
+                "error",
+                "-nostdin",
+                "-f",
+                "lavfi",
+                "-i",
+                &source,
+            ])
+            .args(["-ac", "2"])
+            .args(output_args)
+            .arg(output)
+            .status()
+            .unwrap();
+        assert!(status.success());
+    }
+
+    fn merge(
+        engine: &Engine,
+        sources: &[PathBuf],
+        cancel: &AtomicBool,
+    ) -> (JobEnd, Vec<JobUpdate>) {
+        let mut updates = Vec::new();
+        let end = run_join(engine, sources, cancel, &mut |_| Ok(()), &mut |update| {
+            updates.push(update)
+        });
+        (end, updates)
+    }
+
+    const M4A: &[&str] = &["-c:a", "aac", "-f", "mp4"];
+
+    /// The pitch of the first audio of `path` from `start` for half a second, in Hz, by
+    /// counting zero crossings.
+    fn pitch_at(engine: &Engine, path: &Path, start: f64) -> f64 {
+        let output = Command::new(engine.ffmpeg())
+            .args([
+                "-hide_banner",
+                "-v",
+                "error",
+                "-nostdin",
+                "-ss",
+                &start.to_string(),
+            ])
+            .arg("-i")
+            .arg(path)
+            .args(["-t", "0.5", "-map", "0:a:0", "-ac", "1", "-ar", "48000"])
+            .args(["-f", "s16le", "pipe:1"])
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        let samples: Vec<i16> = output
+            .stdout
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&pair| i16::from_le_bytes(pair))
+            .collect();
+        let crossings = samples
+            .windows(2)
+            .filter(|pair| (pair[0] < 0) != (pair[1] < 0))
+            .count();
+        crossings as f64 / 2.0 / (samples.len() as f64 / 48_000.0)
+    }
+
+    #[test]
+    fn merges_matching_files_next_to_the_first_in_order() {
+        let Some(engine) = engine() else {
+            return;
+        };
+        let tmp = TempDir::new("merge");
+        // Each file has its own pitch, so the order can be heard in the result.
+        let sources: Vec<PathBuf> = [
+            ("b.m4a", 2, 300),
+            ("a.m4a", 1, 1200),
+            ("c ü 音's.m4a", 1, 2400),
+        ]
+        .into_iter()
+        .map(|(name, seconds, frequency)| {
+            let path = tmp.0.join(name);
+            pitched(&engine, &path, seconds, frequency, 44_100, M4A);
+            path
+        })
+        .collect();
+        let before: Vec<_> = sources.iter().map(|source| sha256(source)).collect();
+        let idle = AtomicBool::new(false);
+
+        let (end, updates) = merge(&engine, &sources, &idle);
+        let output = tmp.0.join("b joined.m4a");
+        assert_eq!(
+            end,
+            JobEnd::Finished {
+                output: output.clone(),
+                larger: false
+            }
+        );
+        assert_eq!(updates.first(), Some(&JobUpdate::Merging));
+        assert!(updates.contains(&JobUpdate::Validating));
+        let joined = media_inspect::inspect_file(&engine, &output).unwrap();
+        assert_eq!(joined.streams.len(), 1);
+        assert_eq!(joined.streams[0].codec.as_deref(), Some("aac"));
+        let length = joined.duration_seconds.unwrap();
+        assert!((length - 4.0).abs() < 0.3, "{length}");
+        for (start, frequency) in [(0.7, 300.0), (2.25, 1200.0), (3.25, 2400.0)] {
+            let found = pitch_at(&engine, &output, start);
+            assert!(
+                (found - frequency).abs() < frequency * 0.1,
+                "{start}: {found} Hz"
+            );
+        }
+
+        // A second merge never overwrites the first.
+        let (end, _) = merge(&engine, &sources, &idle);
+        assert_eq!(
+            end,
+            JobEnd::Finished {
+                output: tmp.0.join("b joined (1).m4a"),
+                larger: false
+            }
+        );
+        let after: Vec<_> = sources.iter().map(|source| sha256(source)).collect();
+        assert_eq!(before, after);
+        assert_eq!(
+            names(&tmp.0),
+            [
+                "a.m4a",
+                "b joined (1).m4a",
+                "b joined.m4a",
+                "b.m4a",
+                "c ü 音's.m4a"
+            ]
+        );
+    }
+
+    #[test]
+    fn merges_wav_and_video_files() {
+        let Some((engine, corpus)) = setup() else {
+            return;
+        };
+        let tmp = TempDir::new("merge-kinds");
+        let wavs: Vec<PathBuf> = ["one.wav", "two.WAV"]
+            .into_iter()
+            .map(|name| {
+                let path = tmp.0.join(name);
+                tone(
+                    &engine,
+                    &path,
+                    1,
+                    48_000,
+                    &["-c:a", "pcm_s16le", "-f", "wav"],
+                );
+                path
+            })
+            .collect();
+        let idle = AtomicBool::new(false);
+        let (end, _) = merge(&engine, &wavs, &idle);
+        assert_eq!(
+            end,
+            JobEnd::Finished {
+                output: tmp.0.join("one joined.wav"),
+                larger: false
+            }
+        );
+        let joined = media_inspect::inspect_file(&engine, &tmp.0.join("one joined.wav")).unwrap();
+        assert!((joined.duration_seconds.unwrap() - 2.0).abs() < 0.1);
+
+        // A clip with video and audio, twice.
+        let clips: Vec<PathBuf> = ["clip.mp4", "again.mp4"]
+            .into_iter()
+            .map(|name| {
+                let path = tmp.0.join(name);
+                fs::copy(corpus.join("one_aac.mp4"), &path).unwrap();
+                path
+            })
+            .collect();
+        let (end, _) = merge(&engine, &clips, &idle);
+        let output = tmp.0.join("clip joined.mp4");
+        assert_eq!(
+            end,
+            JobEnd::Finished {
+                output: output.clone(),
+                larger: false
+            }
+        );
+        let one = media_inspect::inspect_file(&engine, &clips[0]).unwrap();
+        let joined = media_inspect::inspect_file(&engine, &output).unwrap();
+        let kinds = |info: &MediaInfo| info.streams.iter().map(|s| s.kind).collect::<Vec<_>>();
+        assert_eq!(kinds(&joined), kinds(&one));
+        let expected = 2.0 * one.duration_seconds.unwrap();
+        assert!((joined.duration_seconds.unwrap() - expected).abs() < 0.3);
+
+        // Audio before video stays in that order.
+        let first = tmp.0.join("audio first.mp4");
+        let status = Command::new(engine.ffmpeg())
+            .args(["-hide_banner", "-v", "error", "-nostdin"])
+            .args(["-f", "lavfi", "-i", "sine=frequency=440:duration=1"])
+            .args(["-f", "lavfi", "-i", "testsrc2=s=64x48:d=1"])
+            .args([
+                "-map", "0:a", "-map", "1:v", "-c:a", "aac", "-c:v", "mpeg4", "-f", "mp4",
+            ])
+            .arg(&first)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let second = tmp.0.join("audio second.mp4");
+        fs::copy(&first, &second).unwrap();
+        let (end, _) = merge(&engine, &[first.clone(), second], &idle);
+        let JobEnd::Finished { output, .. } = end else {
+            panic!("{end:?}");
+        };
+        let joined = media_inspect::inspect_file(&engine, &output).unwrap();
+        let one = media_inspect::inspect_file(&engine, &first).unwrap();
+        assert_eq!(kinds(&joined), kinds(&one));
+        assert_eq!(kinds(&joined)[0], crate::media_probe::StreamKind::Audio);
+    }
+
+    #[test]
+    fn refused_merges_name_the_reason_and_leave_nothing() {
+        let Some(engine) = engine() else {
+            return;
+        };
+        let tmp = TempDir::new("merge-refused");
+        let a = tmp.0.join("a.m4a");
+        let b = tmp.0.join("b.m4a");
+        tone(&engine, &a, 1, 44_100, M4A);
+        tone(&engine, &b, 1, 48_000, M4A);
+        let idle = AtomicBool::new(false);
+        let refused = |sources: &[PathBuf]| match merge(&engine, sources, &idle).0 {
+            JobEnd::Failed {
+                message,
+                cleaned: true,
+            } => message,
+            end => panic!("{end:?}"),
+        };
+        let message = refused(&[a.clone(), b.clone()]);
+        assert!(
+            message.starts_with("b.m4a cannot be merged with a.m4a"),
+            "{message}"
+        );
+        assert!(
+            message.contains("sample rate is 48000 Hz, not 44100 Hz"),
+            "{message}"
+        );
+        assert_eq!(
+            refused(std::slice::from_ref(&a)),
+            "Choose at least two files to merge."
+        );
+        let mp3 = tmp.0.join("song.mp3");
+        tone(
+            &engine,
+            &mp3,
+            1,
+            44_100,
+            &["-c:a", "libmp3lame", "-f", "mp3"],
+        );
+        assert_eq!(
+            refused(&[mp3.clone(), mp3.clone()]),
+            "Merged files can be MP4, M4A or WAV; the first file is MP3."
+        );
+        let missing = tmp.0.join("missing.m4a");
+        assert!(refused(&[a.clone(), missing]).starts_with("missing.m4a: "));
+        assert_eq!(names(&tmp.0), ["a.m4a", "b.m4a", "song.mp3"]);
+
+        // Cancelled before it starts.
+        let (end, updates) = merge(&engine, &[a.clone(), a], &AtomicBool::new(true));
+        assert_eq!(end, JobEnd::Cancelled { cleaned: true });
+        assert!(updates.is_empty());
+        assert_eq!(names(&tmp.0), ["a.m4a", "b.m4a", "song.mp3"]);
+    }
+
+    #[test]
+    fn the_list_file_is_removed_when_dropped() {
+        let list = ListFile::create("ffconcat version 1.0\n").unwrap();
+        let path = list.0.clone();
+        assert!(path.is_absolute());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "ffconcat version 1.0\n");
+        let other = ListFile::create("").unwrap();
+        assert_ne!(other.0, path);
+        drop(list);
+        assert!(!path.exists());
     }
 }
