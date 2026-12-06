@@ -2,6 +2,7 @@ import { Channel, invoke } from '@tauri-apps/api/core';
 import { useCallback, useEffect, useId, useRef, useState } from 'react';
 import { describeJob, hasFinished, type HistoryJob, type HistoryView } from './history';
 import { advance, type ConvertEvent, type JobState, runningText } from './job';
+import { StatusLine } from '../StatusLine';
 
 function errorText(error: unknown, fallback: string) {
   return typeof error === 'string' ? error : fallback;
@@ -141,9 +142,14 @@ export function JobHistory({
           </button>
         </div>
       )}
-      <p role="status" className="job-status" data-ok={retry.stage === 'ended' ? retry.ok : undefined}>
-        {running ? (cancelling ? 'Cancelling…' : runningText(retry)) : retry.stage === 'ended' ? retry.message : ''}
-      </p>
+      <StatusLine
+        className="job-status"
+        ok={retry.stage === 'ended' ? retry.ok : undefined}
+        text={
+          running ? (cancelling ? 'Cancelling…' : runningText(retry)) : retry.stage === 'ended' ? retry.message : ''
+        }
+        urgent={!running || cancelling}
+      />
       <div className="row">
         <button
           type="button"

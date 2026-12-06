@@ -8,6 +8,7 @@ import { describeDetail, detailOf, type FileDetail, type InspectUpdate } from '.
 import { MergePanel } from './merge/MergePanel';
 import { RenameWorkspace } from './rename/RenameWorkspace';
 import { SplitPanel } from './split/SplitPanel';
+import { StatusLine } from './StatusLine';
 import './styles.css';
 
 interface AppInfo {
@@ -114,6 +115,8 @@ function InputPicker({
   );
   const [details, setDetails] = useState<(FileDetail | undefined)[]>([]);
   const [inspectStatus, setInspectStatus] = useState('');
+  // While files are being read, their count is read out at most every few seconds.
+  const [reading, setReading] = useState(false);
   // Set when no file can be read at all, so Convert says why instead of waiting.
   const [unreadable, setUnreadable] = useState<string | null>(null);
   // Counts accepted selections, so Convert can tell a new pick from the same names.
@@ -131,6 +134,7 @@ function InputPicker({
     setDetails([]);
     setUnreadable(null);
     setInspectStatus(`Reading ${countLabel(count)}…`);
+    setReading(true);
     let read = 0;
     let failed = 0;
     const channel = new Channel<InspectUpdate>((update) => {
@@ -138,6 +142,7 @@ function InputPicker({
       switch (update.kind) {
         case 'engineUnavailable':
           setInspectStatus(`Files could not be read. ${update.message}`);
+          setReading(false);
           setUnreadable(update.message);
           break;
         case 'file': {
@@ -153,6 +158,7 @@ function InputPicker({
           break;
         }
         case 'done':
+          setReading(false);
           setInspectStatus(
             failed
               ? `Read ${countLabel(count)}. ${failed} could not be read; the others are ready.`
@@ -170,6 +176,7 @@ function InputPicker({
       if (run === inspectRun.current) {
         const message = typeof error === 'string' ? error : 'Files could not be read.';
         setInspectStatus(message);
+        setReading(false);
         setUnreadable(message);
       }
     });
@@ -257,7 +264,8 @@ function InputPicker({
         </button>
       </div>
       <p role="status">{status}</p>
-      {names.length > 0 && <p role="status">{inspectStatus}</p>}
+      {/* Always mounted, so its live region is in place before the first file is read. */}
+      <StatusLine text={names.length > 0 ? inspectStatus : ''} urgent={!reading} />
       {names.length > 0 && tool === 'convert' && (
         <ol className="files" tabIndex={0} aria-label={`Chosen files, ${countLabel(names.length)}`}>
           {names.map((name, index) => {
