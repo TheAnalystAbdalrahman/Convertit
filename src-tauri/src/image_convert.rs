@@ -206,11 +206,13 @@ pub fn decode(bytes: &[u8]) -> Result<Decoded, ImageError> {
     if format == Format::Jpeg && !jpeg_is_complete(bytes) {
         return Err(ImageError::Unreadable);
     }
-    // The WebP decoder sizes metadata buffers from chunk headers, so a damaged header
-    // could ask for gigabytes; every chunk must fit in the file first.
-    if format == Format::Webp && !webp_chunks_fit(bytes) {
-        return Err(ImageError::Unreadable);
-    }
+    // The WebP decoder sizes metadata buffers from chunk headers, and reads a little past
+    // the RIFF data, so a damaged header could ask for gigabytes. It only sees the RIFF
+    // data, once every chunk in it is known to fit.
+    let bytes = match format {
+        Format::Webp => webp_riff(bytes).ok_or(ImageError::Unreadable)?,
+        Format::Jpeg | Format::Png => bytes,
+    };
     if format == Format::Webp {
         let decoder = WebPDecoder::new(Cursor::new(bytes)).map_err(|_| ImageError::Unreadable)?;
         if decoder.has_animation() {
@@ -246,29 +248,30 @@ pub fn decode(bytes: &[u8]) -> Result<Decoded, ImageError> {
     Ok(Decoded { image, icc })
 }
 
-/// Whether every RIFF chunk of a WebP file lies within it.
-fn webp_chunks_fit(bytes: &[u8]) -> bool {
-    let Some(&[a, b, c, d]) = bytes.get(4..8) else {
-        return false;
+/// A WebP file's RIFF data, without anything after it, when every chunk in it lies
+/// within it and the file holds all of it.
+fn webp_riff(bytes: &[u8]) -> Option<&[u8]> {
+    let &[a, b, c, d] = bytes.get(4..8)? else {
+        return None;
     };
     let riff_end = 8 + u64::from(u32::from_le_bytes([a, b, c, d]));
     if riff_end > bytes.len() as u64 {
-        return false;
+        return None;
     }
     let mut at = 12_u64;
     while at + 8 <= riff_end {
         let start = at as usize + 4;
-        let Some(&[a, b, c, d]) = bytes.get(start..start + 4) else {
-            return false;
+        let &[a, b, c, d] = bytes.get(start..start + 4)? else {
+            return None;
         };
         let size = u64::from(u32::from_le_bytes([a, b, c, d]));
         let end = at + 8 + size;
         if end > riff_end {
-            return false;
+            return None;
         }
         at = end + (size & 1);
     }
-    true
+    bytes.get(..riff_end as usize)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -565,18 +568,24 @@ pub fn has_transparency(image: &DynamicImage) -> bool {
 }
 
 /// Cells across and down in [`look`].
-const GRID: usize = 8;
+const GRID: u32 = 8;
+/// The fewest pixels a cell of [`look`] has a side, so that lossy formats' colour
+/// subsampling, which spreads colour over 2 by 2 pixels, averages out within a cell.
+const MIN_CELL: u32 = 4;
 /// The most a cell's average colour may differ, out of 255, before a result is refused.
 const MAX_CELL_DIFFERENCE: f32 = 40.0;
 
-/// How `image` looks laid on white, as the average colour of each cell of a grid.
+/// How `image` looks laid on white, as the average colour of each cell of a grid of up to
+/// [`GRID`] by [`GRID`] cells. Images of the same size get the same grid.
 fn look(image: &DynamicImage) -> Vec<[f32; 3]> {
     use image::GenericImageView;
     let (width, height) = image.dimensions();
-    let mut sums = vec![([0.0_f32; 3], 0_u32); GRID * GRID];
+    let across = (width / MIN_CELL).clamp(1, GRID) as usize;
+    let down = (height / MIN_CELL).clamp(1, GRID) as usize;
+    let mut sums = vec![([0.0_f32; 3], 0_u32); across * down];
     for (x, y, pixel) in image.pixels() {
         let cell =
-            (y as usize * GRID / height as usize) * GRID + x as usize * GRID / width as usize;
+            (y as usize * down / height as usize) * across + x as usize * across / width as usize;
         let [r, g, b, a] = pixel.0.map(f32::from);
         let alpha = a / 255.0;
         let (sum, count) = &mut sums[cell];
@@ -1205,22 +1214,30 @@ mod tests {
             quality: Quality::High,
         };
         let good = encode(&decoded, preset).unwrap();
-        assert!(webp_chunks_fit(&good));
+        assert_eq!(webp_riff(&good), Some(&good[..]));
         let iccp = good
             .windows(4)
             .position(|window| window == b"ICCP")
             .unwrap();
         let mut huge = good.clone();
         huge[iccp + 4..iccp + 8].copy_from_slice(&0xF000_0000_u32.to_le_bytes());
-        assert!(!webp_chunks_fit(&huge));
+        assert_eq!(webp_riff(&huge), None);
         assert_eq!(decode(&huge).unwrap_err(), ImageError::Unreadable);
         let mut long_riff = good.clone();
         long_riff[4..8].copy_from_slice(&(good.len() as u32).to_le_bytes());
         assert_eq!(decode(&long_riff).unwrap_err(), ImageError::Unreadable);
-        // Trailing bytes after the RIFF data are allowed.
+        // Trailing bytes after the RIFF data are allowed, but the decoder never sees them,
+        // not even a chunk header claiming gigabytes.
         let mut trailed = good.clone();
         trailed.extend_from_slice(b"pad");
-        assert!(webp_chunks_fit(&trailed));
+        assert_eq!(webp_riff(&trailed), Some(&good[..]));
+        let mut trap = good.clone();
+        trap.extend_from_slice(b"ICCP");
+        trap.extend_from_slice(&0xF000_0000_u32.to_le_bytes());
+        trap.extend_from_slice(&[0; 16]);
+        let again = decode(&trap).unwrap();
+        assert_eq!(again.icc, decoded.icc);
+        assert_eq!(again.image.width(), 16);
     }
 
     #[test]
@@ -1295,6 +1312,43 @@ mod tests {
         .unwrap();
         assert!(!out.windows(4).any(|window| window == b"gAMA"));
         assert_eq!(value(&out), [188, 188, 188]);
+    }
+
+    #[test]
+    fn small_saturated_images_survive_lossy_colour_subsampling() {
+        let red = Rgb([255, 0, 0]);
+        let blue = Rgb([0, 0, 255]);
+        let checker = |width, height| {
+            DynamicImage::ImageRgb8(RgbImage::from_fn(width, height, |x, y| {
+                if (x + y) % 2 == 0 { red } else { blue }
+            }))
+        };
+        let stripes = DynamicImage::ImageRgb8(RgbImage::from_fn(17, 2, |x, _| {
+            if x % 2 == 0 {
+                Rgb([0, 255, 0])
+            } else {
+                Rgb([255, 0, 255])
+            }
+        }));
+        let images = [
+            checker(8, 8),
+            checker(3, 3),
+            checker(1, 1),
+            checker(9, 5),
+            stripes,
+        ];
+        for image in images {
+            let decoded = Decoded { image, icc: None };
+            for format in FORMATS {
+                for quality in QUALITIES {
+                    let preset = ImagePreset { format, quality };
+                    let out = encode(&decoded, preset).unwrap();
+                    let size = (decoded.image.width(), decoded.image.height());
+                    check(&out, &decoded.image, format)
+                        .unwrap_or_else(|error| panic!("{size:?} {preset:?}: {error}"));
+                }
+            }
+        }
     }
 
     /// The CRC-32 PNG chunks carry.

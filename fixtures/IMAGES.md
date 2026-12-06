@@ -9,7 +9,8 @@ Convertit converts JPEG, PNG and WebP images into any of the three, locally, wit
 files of at most 256 MB and 100 megapixels. The file's contents decide its type, not its
 name. Other images are refused with a reason that names them when they are recognized: GIF,
 BMP, TIFF, AVIF, HEIC and animated WebP. A JPEG that ends early, and a WebP whose parts claim
-to be longer than the file, are refused as damaged.
+to be longer than the file, are refused as damaged. Anything after a WebP's RIFF data is
+ignored.
 
 **Outputs and presets:**
 
@@ -46,8 +47,9 @@ chunks (cHRM) are ignored.
 **Checks on every result:** before a result is published under a free name next to the
 source, it is decoded again. It must be the chosen format, have the source's displayed
 width and height, keep transparency exactly when the source has it and the format can hold
-it, and look like the source: on an 8 by 8 grid, laid on white, no cell's average colour
-may differ by more than 40 out of 255. Otherwise the job fails and the temporary file is
+it, and look like the source: on a grid of up to 8 by 8 cells, each at least 4 pixels a
+side so that colour subsampling in lossy formats averages out, laid on white, no cell's
+average colour may differ by more than 40 out of 255. Otherwise the job fails and the temporary file is
 removed. An existing file is never overwritten.
 
 **Larger results:** a result can be larger than its source, for example a flat PNG turned
