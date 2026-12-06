@@ -439,8 +439,8 @@ enum ConvertEvent {
 /// Converts the file at `index` of selection `generation` with `preset`. `track` picks the
 /// audio stream when the file has several. One conversion runs at a time.
 ///
-/// Synchronous on purpose: the job is claimed before this returns, so a Cancel sent right
-/// after Start always finds it. The work runs on its own thread and reports over `channel`,
+/// Returns the job's ID, which Cancel names. Synchronous on purpose: the job is claimed
+/// before this returns, so a Cancel sent right after Start always finds it. The work runs on its own thread and reports over `channel`,
 /// ending with exactly one [`ConvertEnd`].
 #[tauri::command]
 // Tauri passes each command argument separately.
@@ -454,12 +454,13 @@ fn start_conversion(
     channel: Channel<ConvertEvent>,
     selection: tauri::State<'_, InputSelection>,
     jobs: tauri::State<'_, convert_job::ActiveJob>,
-) -> Result<(), String> {
+) -> Result<u64, String> {
     if window.label() != MAIN_WINDOW {
         return Err("Conversion is only available in the main window.".into());
     }
     let source = selection.source(index, generation)?;
     let slot = jobs.begin()?;
+    let id = slot.id;
     std::thread::Builder::new()
         .name("convertit-convert".into())
         .spawn(move || {
@@ -498,7 +499,7 @@ fn start_conversion(
                 let _ = window.close();
             }
         })
-        .map(drop)
+        .map(|_| id)
         .map_err(|_| "The conversion could not be started.".to_string())
 }
 
@@ -557,16 +558,18 @@ fn reveal_in_explorer(_path: &std::path::Path) -> std::io::Result<()> {
     Err(std::io::ErrorKind::Unsupported.into())
 }
 
-/// Asks the running conversion to stop; `false` if none is running.
+/// Asks conversion `job`, as start_conversion numbered it, to stop; `false` if it is no
+/// longer running.
 #[tauri::command]
 fn cancel_conversion(
     window: tauri::WebviewWindow,
+    job: u64,
     jobs: tauri::State<'_, convert_job::ActiveJob>,
 ) -> Result<bool, String> {
     if window.label() != MAIN_WINDOW {
         return Err("Conversion is only available in the main window.".into());
     }
-    Ok(jobs.cancel())
+    Ok(jobs.cancel(job))
 }
 
 /// The page reports whether Convert is showing. Drops are ignored anywhere else.

@@ -77,7 +77,7 @@ test('the chosen preset and track are checked before Convert is enabled', () => 
 
 test('a running job shows progress, can be cancelled and reports its ending', async () => {
   // Rust answers Start as soon as it has claimed the job; the job then reports on the channel.
-  invoke.mockResolvedValue(true);
+  invoke.mockResolvedValue(7);
   render();
   await act(async () => button('Convert')!.click());
   assert.deepEqual(invoke.mock.calls[0][1], {
@@ -94,6 +94,7 @@ test('a running job shows progress, can be cancelled and reports its ending', as
 
   await act(async () => button('Cancel')!.click());
   assert.strictEqual(invoke.mock.calls[1][0], 'cancel_conversion');
+  assert.deepEqual(invoke.mock.calls[1][1], { job: 7 });
   assert.strictEqual(status(), 'Cancelling…');
   act(() => sent!({ kind: 'cancelled', cleaned: true }));
   assert.strictEqual(status(), 'Conversion cancelled. No output was kept.');
@@ -164,7 +165,9 @@ test('the chosen file is sent, and a new selection starts again at its first fil
 test('a Cancel clicked before Rust answers Start is sent once it has', async () => {
   let answer: () => void = () => {};
   invoke.mockImplementation((command: string) =>
-    command === 'start_conversion' ? new Promise<void>((resolve) => (answer = resolve)) : Promise.resolve(true),
+    command === 'start_conversion'
+      ? new Promise<number>((resolve) => (answer = () => resolve(1)))
+      : Promise.resolve(true),
   );
   render();
   act(() => button('Convert')!.click());
@@ -225,7 +228,7 @@ test('an older Start answering late does not let a newer Cancel go out too early
   const answers: (() => void)[] = [];
   invoke.mockImplementation((command: string) =>
     command === 'start_conversion'
-      ? new Promise<void>((resolve) => answers.push(resolve))
+      ? new Promise<number>((resolve) => answers.push(() => resolve(answers.length)))
       : Promise.resolve(true),
   );
   render();
@@ -256,4 +259,24 @@ test('Convert waits until it knows which native selection the details describe',
   );
   await act(async () => button('Convert')!.click());
   assert.include(invoke.mock.calls[0][1], { generation: 3 });
+});
+
+test('a Cancel names its own job, so a late one cannot stop the next', async () => {
+  let job = 0;
+  invoke.mockImplementation(async (command: string) =>
+    command === 'start_conversion' ? ++job : false,
+  );
+  render();
+  await act(async () => button('Convert')!.click());
+  await act(async () => button('Cancel')!.click());
+  // Job 1 ends before its Cancel arrives; job 2 starts.
+  act(() => sent!({ kind: 'finished', name: 'clip.mp3' }));
+  await act(async () => button('Convert')!.click());
+  const cancels = invoke.mock.calls.filter((call) => call[0] === 'cancel_conversion');
+  assert.deepEqual(
+    cancels.map((call) => call[1]),
+    [{ job: 1 }],
+  );
+  await act(async () => button('Cancel')!.click());
+  assert.deepEqual(invoke.mock.calls.at(-1), ['cancel_conversion', { job: 2 }]);
 });

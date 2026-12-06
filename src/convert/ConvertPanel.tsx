@@ -47,6 +47,9 @@ export function ConvertPanel({
   // The run whose start_conversion has not answered yet. A Cancel then waits for it,
   // because Rust claims the job only when that call runs.
   const pending = useRef<{ run: number; cancel: boolean } | null>(null);
+  // The native ID of each run's job. Cancel names it, so a late Cancel cannot stop a
+  // newer job.
+  const jobs = useRef(new Map<number, number>());
 
   // A new selection starts again at its first file and that file's first track. A running
   // job keeps going: the panel is not remounted.
@@ -67,6 +70,8 @@ export function ConvertPanel({
   async function start() {
     if (running || reason || generation === null) return;
     const current = ++run.current;
+    // Only the newest run can be cancelled.
+    jobs.current.clear();
     const name = names[index];
     setNotice('');
     setCancelling(false);
@@ -77,7 +82,14 @@ export function ConvertPanel({
     const mine = { run: current, cancel: false };
     pending.current = mine;
     try {
-      await invoke('start_conversion', { index, generation, preset, track: chosenTrack, channel });
+      const job = await invoke<number>('start_conversion', {
+        index,
+        generation,
+        preset,
+        track: chosenTrack,
+        channel,
+      });
+      jobs.current.set(current, job);
     } catch (error) {
       if (current !== run.current) return;
       setJob({
@@ -96,8 +108,10 @@ export function ConvertPanel({
   }
 
   async function sendCancel(current: number) {
+    const job = jobs.current.get(current);
+    if (job === undefined) return;
     try {
-      await invoke<boolean>('cancel_conversion');
+      await invoke<boolean>('cancel_conversion', { job });
     } catch (error) {
       if (current !== run.current) return;
       setCancelling(false);
