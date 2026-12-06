@@ -250,10 +250,10 @@ fn apply_with(
         ))));
     }
     let all: Vec<&Entry> = journal.entries.iter().collect();
-    let problems = move_batch(&all, Side::To, true, Edits::Allowed, hook)?;
-    if let Some(problem) = problems.into_iter().next() {
-        let moved = touched(&all, &problem);
-        return roll_back(store, &journal.batch, &moved, problem.message, hook).map(Err);
+    let moves = move_batch(&all, Side::To, true, Edits::Allowed, hook)?;
+    if let Some(problem) = moves.problems.first() {
+        let moved = moves.touched(&all);
+        return roll_back(store, &journal.batch, &moved, problem.clone(), hook).map(Err);
     }
     let mut applied = journal.clone();
     applied.stage = Stage::Applied;
@@ -288,7 +288,7 @@ fn roll_back(
     problem: String,
     hook: Hook,
 ) -> Result<ApplyError, Crashed> {
-    let leftovers = move_batch(all, Side::From, false, Edits::Allowed, hook)?;
+    let leftovers = move_batch(all, Side::From, false, Edits::Allowed, hook)?.problems;
     let restored = leftovers.is_empty();
     if restored {
         hook().map_err(|_| Crashed)?;
@@ -389,14 +389,26 @@ enum Edits {
     Refused,
 }
 
-/// A file a move could not handle.
+/// What a move did.
 #[derive(Debug)]
-struct Problem {
-    /// Index into the entries given to [`move_batch`].
-    entry: usize,
-    message: String,
-    /// The file failed in the first phase, so this move never renamed it.
-    untouched: bool,
+struct Moves {
+    /// One message per file the move could not handle.
+    problems: Vec<String>,
+    /// Which of the given entries this move renamed at least once.
+    moved: Vec<bool>,
+}
+
+impl Moves {
+    /// The entries this move renamed, which a rollback must move back. The others are left
+    /// wherever they are, even if another program renamed them meanwhile.
+    fn touched<'a>(&self, entries: &[&'a Entry]) -> Vec<&'a Entry> {
+        entries
+            .iter()
+            .zip(&self.moved)
+            .filter(|(_, moved)| **moved)
+            .map(|(entry, _)| *entry)
+            .collect()
+    }
 }
 
 /// Moves each entry's file to `dest` in two phases: first to its temporary name, then to
@@ -408,21 +420,19 @@ fn move_batch(
     fail_fast: bool,
     edits: Edits,
     hook: Hook,
-) -> Result<Vec<Problem>, Crashed> {
-    let mut problems = Vec::new();
+) -> Result<Moves, Crashed> {
+    let mut moves = Moves {
+        problems: Vec::new(),
+        moved: vec![false; entries.len()],
+    };
     for phase in [Side::Temp, dest] {
         for (index, entry) in entries.iter().enumerate() {
-            let problem = |message| Problem {
-                entry: index,
-                message,
-                untouched: phase == Side::Temp,
-            };
             let at = match locate(entry) {
                 Ok(at) => at,
                 Err(message) => {
-                    problems.push(problem(message));
+                    moves.problems.push(message);
                     if fail_fast {
-                        return Ok(problems);
+                        return Ok(moves);
                     }
                     continue;
                 }
@@ -436,49 +446,40 @@ fn move_batch(
                 _ => continue,
             };
             hook().map_err(|_| Crashed)?;
-            if let Err(message) = move_entry(entry, at, next, edits) {
-                problems.push(problem(message));
-                if fail_fast {
-                    return Ok(problems);
+            match move_entry(entry, at, next, edits) {
+                Ok(()) => moves.moved[index] = true,
+                Err(message) => {
+                    moves.problems.push(message);
+                    if fail_fast {
+                        return Ok(moves);
+                    }
                 }
             }
         }
     }
-    Ok(problems)
+    Ok(moves)
 }
 
-/// The entries a failed fail-fast move may have renamed, which a rollback must move back. A
-/// file that failed before it was renamed is left alone, wherever someone else put it.
-fn touched<'a>(entries: &[&'a Entry], problem: &Problem) -> Vec<&'a Entry> {
-    entries
-        .iter()
-        .enumerate()
-        .filter(|&(index, _)| !(problem.untouched && index == problem.entry))
-        .map(|(_, entry)| *entry)
-        .collect()
-}
-
-fn messages(problems: Vec<Problem>) -> Vec<String> {
-    problems
-        .into_iter()
-        .map(|problem| problem.message)
-        .collect()
-}
-
-/// Which of its three names the entry's file has now.
+/// Which of its three names the entry's file has now. A file found under two of them has
+/// another hard link there, so which name Convertit renamed is unknown: it is left alone.
 fn locate(entry: &Entry) -> Result<Side, String> {
+    let mut found_at = None;
     for side in [Side::From, Side::Temp, Side::To] {
         if let Ok(Some((found, name))) = find(&entry.path(side))
             && found.same_file(&entry.identity)
             && name == entry.name(side)
         {
-            return Ok(side);
+            if found_at.is_some() {
+                return Err(format!(
+                    "\"{}\" now also has another of its names, through a hard link, so \
+                     Convertit leaves it as it is.",
+                    entry.from
+                ));
+            }
+            found_at = Some(side);
         }
     }
-    Err(format!(
-        "\"{}\" is no longer where Convertit left it.",
-        entry.from
-    ))
+    found_at.ok_or_else(|| format!("\"{}\" is no longer where Convertit left it.", entry.from))
 }
 
 fn move_entry(entry: &Entry, from: Side, to: Side, edits: Edits) -> Result<(), String> {
@@ -549,7 +550,7 @@ fn recover_with(store: &JournalStore, hook: Hook) -> Result<Vec<Recovered>, Cras
             }
             Stage::Applying => {
                 let all: Vec<&Entry> = journal.entries.iter().collect();
-                let problems = messages(move_batch(&all, Side::From, false, Edits::Allowed, hook)?);
+                let problems = move_batch(&all, Side::From, false, Edits::Allowed, hook)?.problems;
                 if problems.is_empty() {
                     hook().map_err(|_| Crashed)?;
                     let _ = store.remove(&journal.batch);
@@ -563,7 +564,7 @@ fn recover_with(store: &JournalStore, hook: Hook) -> Result<Vec<Recovered>, Cras
                 let undoing: Vec<&Entry> =
                     journal.entries.iter().filter(|entry| entry.undo).collect();
                 let problems =
-                    messages(move_batch(&undoing, Side::To, false, Edits::Allowed, hook)?);
+                    move_batch(&undoing, Side::To, false, Edits::Allowed, hook)?.problems;
                 if problems.is_empty() {
                     journal.stage = Stage::Applied;
                     journal
@@ -699,14 +700,9 @@ fn undo_with(
         )));
     }
     let undoing: Vec<&Entry> = journal.entries.iter().filter(|entry| entry.undo).collect();
-    let (problem, moved) = match move_batch(&undoing, Side::From, true, Edits::Refused, hook)?
-        .into_iter()
-        .next()
-    {
-        Some(problem) => {
-            let moved = touched(&undoing, &problem);
-            (problem.message, moved)
-        }
+    let moves = move_batch(&undoing, Side::From, true, Edits::Refused, hook)?;
+    let (problem, moved) = match moves.problems.first() {
+        Some(problem) => (problem.clone(), moves.touched(&undoing)),
         None => {
             // The undo is done only once the journal says so. If it cannot, the files go back
             // to their new names, where recovery would also put them.
@@ -733,7 +729,7 @@ fn undo_with(
             }
         }
     };
-    let leftovers = move_batch(&moved, Side::To, false, Edits::Allowed, hook)?;
+    let leftovers = move_batch(&moved, Side::To, false, Edits::Allowed, hook)?.problems;
     if !leftovers.is_empty() {
         return Ok(Err(format!(
             "{problem} Some files could not be put back; Convertit will try again when it \
@@ -1295,6 +1291,59 @@ mod tests {
         assert_eq!(report.skipped, ["\"b.txt\" was moved, renamed or deleted."]);
         let names: Vec<String> = fixture.snapshot().into_keys().collect();
         assert_eq!(names, ["B.txt", "c.txt"]);
+    }
+
+    #[test]
+    fn a_failed_undo_leaves_files_it_never_reached_alone() {
+        let fixture = Fixture::new(&["a.txt", "c.txt"]);
+        let pairs = [("a.txt", "b.txt"), ("c.txt", "d.txt")];
+        let batch = apply(&fixture.store, &fixture.plan(&pairs)).unwrap().batch;
+        let mut calls = 0;
+        let result = undo_with(&fixture.store, &batch, &mut || {
+            calls += 1;
+            // Another program renames both files before Convertit moves either.
+            if calls == 2 {
+                fs::rename(fixture.files.join("b.txt"), fixture.files.join("B.txt")).unwrap();
+                fs::rename(fixture.files.join("d.txt"), fixture.files.join("c.txt")).unwrap();
+            }
+            Ok(())
+        })
+        .unwrap();
+        let message = result.unwrap_err();
+        assert!(message.contains("keep their new names"), "{message}");
+        let names: Vec<String> = fixture.snapshot().into_keys().collect();
+        assert_eq!(names, ["B.txt", "c.txt"]);
+        assert!(recover(&fixture.store).is_empty());
+        assert_eq!(fixture.snapshot().into_keys().collect::<Vec<_>>(), names);
+    }
+
+    #[test]
+    fn recovery_keeps_the_journal_when_a_hard_link_takes_an_old_name() {
+        let fixture = Fixture::new(&["a.txt"]);
+        fs::hard_link(fixture.files.join("a.txt"), fixture.files.join("h.txt")).unwrap();
+        // Crash after `a.txt` moved to its temporary name, before it gets its new one.
+        let mut hook = crash_at(2);
+        assert!(
+            apply_with(
+                &fixture.store,
+                &fixture.plan(&[("a.txt", "b.txt")]),
+                &mut hook
+            )
+            .is_err()
+        );
+        fs::rename(fixture.files.join("h.txt"), fixture.files.join("a.txt")).unwrap();
+        let temp: Vec<String> = fixture
+            .snapshot()
+            .into_keys()
+            .filter(|name| name.ends_with(".tmp"))
+            .collect();
+        assert_eq!(temp.len(), 1);
+
+        let report = recover(&fixture.store);
+        assert_eq!(report.len(), 1);
+        assert!(report[0].problems[0].contains("hard link"), "{report:?}");
+        assert_eq!(fixture.journals(), 1);
+        assert!(fixture.files.join(&temp[0]).exists());
     }
 
     #[test]
