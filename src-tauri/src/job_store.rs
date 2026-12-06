@@ -220,14 +220,35 @@ pub struct Opened {
 pub struct JobStore {
     path: PathBuf,
     jobs: Vec<JobRecord>,
+    /// Open without sharing for the store's lifetime: one owner at a time, so no other
+    /// Convertit process reads stale records, interrupts live jobs or overwrites changes.
+    _lock: File,
 }
 
 impl JobStore {
     /// Opens the store in `dir`, marking every job that was queued or running as
     /// interrupted. A store that cannot be read, or that an older or newer version wrote,
     /// is renamed aside and replaced by an empty one.
+    ///
+    /// Fails with [`io::ErrorKind::ResourceBusy`] while another owner has the store open.
     pub fn open(dir: &Path) -> io::Result<(Self, Opened)> {
+        use std::os::windows::fs::OpenOptionsExt;
         fs::create_dir_all(dir)?;
+        let lock = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .share_mode(0)
+            .open(dir.join(".lock"))
+            .map_err(|error| match error.raw_os_error() {
+                // ERROR_SHARING_VIOLATION: another owner holds the lock.
+                Some(32) => io::Error::new(
+                    io::ErrorKind::ResourceBusy,
+                    "the job history is open in another Convertit window",
+                ),
+                _ => error,
+            })?;
         let path = dir.join(STORE_FILE);
         let mut opened = Opened::default();
         let jobs = match fs::read(&path) {
@@ -250,7 +271,11 @@ impl JobStore {
             Err(error) if error.kind() == io::ErrorKind::NotFound => Vec::new(),
             Err(error) => return Err(error),
         };
-        let mut store = Self { path, jobs };
+        let mut store = Self {
+            path,
+            jobs,
+            _lock: lock,
+        };
         let now = now_ms();
         let mut jobs = store.jobs.clone();
         for job in &mut jobs {
@@ -558,8 +583,9 @@ mod tests {
                 }
             }
             // What is in memory is what is on disk.
-            let (reopened, _) = dir.store();
             let state = store.get(&id).unwrap().state;
+            drop(store);
+            let (reopened, _) = dir.store();
             let expected = if matches!(state, JobState::Queued | JobState::Running) {
                 JobState::Interrupted
             } else {
@@ -860,6 +886,31 @@ mod tests {
     }
 
     #[test]
+    fn one_owner_at_a_time() {
+        let dir = Dir::new();
+        let (mut first, _) = dir.store();
+        let id = first
+            .queue(dir.source("a.mp4", "a"), Preset::Mp3, None)
+            .unwrap();
+        first
+            .transition(&id, JobState::Running, Details::default())
+            .unwrap();
+        let on_disk = fs::read(dir.0.join("store").join(STORE_FILE)).unwrap();
+        // A second Convertit process neither interrupts the running job nor writes.
+        let Err(error) = JobStore::open(&dir.0.join("store")) else {
+            panic!("a second owner opened the store");
+        };
+        assert_eq!(error.kind(), io::ErrorKind::ResourceBusy);
+        assert_eq!(
+            fs::read(dir.0.join("store").join(STORE_FILE)).unwrap(),
+            on_disk
+        );
+        drop(first);
+        let (second, _) = dir.store();
+        assert_eq!(second.get(&id).unwrap().state, JobState::Interrupted);
+    }
+
+    #[test]
     fn a_corrupt_or_foreign_store_is_set_aside() {
         for body in [&b"{not json"[..], br#"{"version": 99, "jobs": []}"#] {
             let dir = Dir::new();
@@ -873,7 +924,7 @@ mod tests {
             let kept: Vec<_> = fs::read_dir(&store_dir)
                 .unwrap()
                 .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
-                .filter(|name| name != STORE_FILE)
+                .filter(|name| name != STORE_FILE && name != ".lock")
                 .collect();
             assert_eq!(kept.len(), 1, "{kept:?}");
             assert_eq!(fs::read(store_dir.join(&kept[0])).unwrap(), body);
@@ -881,6 +932,7 @@ mod tests {
             store
                 .queue(dir.source("a.mp4", "a"), Preset::Mp3, None)
                 .unwrap();
+            drop(store);
             assert_eq!(dir.store().0.jobs().len(), 1);
         }
     }
