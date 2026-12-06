@@ -22,7 +22,7 @@ use image::{DynamicImage, ImageBuffer, ImageDecoder, ImageEncoder, ImageReader, 
 use serde::{Deserialize, Serialize};
 
 use crate::convert_job::JobEnd;
-use crate::output_file::{PublishError, ReservedOutput};
+use crate::output_file::{PublishError, ReservedOutput, drive_problem};
 use crate::output_path::OutputPlanner;
 
 /// The most pixels an image may have: about a 12,000 by 8,000 photo.
@@ -1432,7 +1432,10 @@ pub fn run_image_job(
         return discard(reservation, cancel, not_created(error));
     }
     let written = write_all(reservation.temp_path(), &encoded)
-        .map_err(|_| "The result could not be written.".to_string())
+        .map_err(|error| match drive_problem(error.kind()) {
+            Some(reason) => format!("The result could not be written. {reason}"),
+            None => "The result could not be written.".to_string(),
+        })
         .and_then(|()| {
             fs::read(reservation.temp_path())
                 .map_err(|_| "The result could not be read back.".to_string())

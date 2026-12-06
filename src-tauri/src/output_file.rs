@@ -145,12 +145,34 @@ impl fmt::Display for PublishError {
             Self::Unsupported => {
                 f.write_str("Saving outputs safely is not supported for this location.")
             }
-            Self::Io(kind) => write!(f, "The output could not be saved ({kind})."),
+            Self::Io(kind) => match drive_problem(*kind) {
+                Some(reason) => f.write_str(reason),
+                None => write!(f, "The output could not be saved ({kind})."),
+            },
         }
     }
 }
 
 impl std::error::Error for PublishError {}
+
+/// What a failed write means for the person saving, when it is about the drive or folder
+/// rather than the file: a full or read-only drive, a folder Convertit may not write to,
+/// or one that is gone, as when a removable drive is taken out (#33).
+pub fn drive_problem(kind: io::ErrorKind) -> Option<&'static str> {
+    Some(match kind {
+        io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded => {
+            "The drive is full. Free up some space and try again."
+        }
+        io::ErrorKind::ReadOnlyFilesystem => {
+            "The drive is read-only, so nothing can be saved on it."
+        }
+        io::ErrorKind::PermissionDenied => "Convertit is not allowed to save in this folder.",
+        io::ErrorKind::NotFound => {
+            "The folder could not be found. If it is on a removable drive, check that it is still connected."
+        }
+        _ => return None,
+    })
+}
 
 /// A temporary output file owned by one job. Dropping it unpublished deletes it, if it
 /// is provably still the file the job created.
@@ -968,6 +990,36 @@ mod tests {
         DELETE, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
     };
 
+    #[test]
+    fn a_full_or_read_only_drive_is_said_plainly() {
+        // Windows' "disk full" errors are the ones Rust reports as a full drive.
+        for code in [112, 39] {
+            let kind = io::Error::from_raw_os_error(code).kind();
+            assert_eq!(kind, io::ErrorKind::StorageFull, "{code}");
+        }
+        assert_eq!(
+            PublishError::Io(io::ErrorKind::StorageFull).to_string(),
+            "The drive is full. Free up some space and try again."
+        );
+        assert_eq!(
+            PublishError::Io(io::ErrorKind::ReadOnlyFilesystem).to_string(),
+            "The drive is read-only, so nothing can be saved on it."
+        );
+        assert_eq!(
+            PublishError::Io(io::ErrorKind::PermissionDenied).to_string(),
+            "Convertit is not allowed to save in this folder."
+        );
+        assert_eq!(
+            PublishError::Io(io::ErrorKind::Interrupted).to_string(),
+            "The output could not be saved (operation interrupted)."
+        );
+        assert_eq!(
+            drive_problem(io::ErrorKind::QuotaExceeded),
+            drive_problem(io::ErrorKind::StorageFull)
+        );
+        assert_eq!(drive_problem(io::ErrorKind::InvalidData), None);
+    }
+
     /// A fresh folder under the system temp directory, removed on drop.
     struct TempDir(PathBuf);
 
@@ -1378,6 +1430,10 @@ mod tests {
         let dir = TempDir::new("missing");
         let missing = ReservedOutput::create(&dir.file("nope")).unwrap_err();
         assert_eq!(missing, PublishError::Io(io::ErrorKind::NotFound));
+        assert_eq!(
+            missing.to_string(),
+            "The folder could not be found. If it is on a removable drive, check that it is still connected."
+        );
         fs::write(dir.file("file"), b"").unwrap();
         let file = ReservedOutput::create(&dir.file("file")).unwrap_err();
         assert_eq!(file, PublishError::Io(io::ErrorKind::NotADirectory));

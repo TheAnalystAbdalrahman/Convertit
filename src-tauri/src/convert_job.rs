@@ -906,6 +906,11 @@ fn looks_like_path(text: &str) -> bool {
 /// the part after the last `": "` is kept when the line mentions a file.
 fn engine_failure(stderr: &[u8]) -> String {
     let text = String::from_utf8_lossy(stderr);
+    // FFmpeg names a full drive by its C library message, on any line before it gives up.
+    if text.contains("No space left on device") {
+        let full = crate::output_file::drive_problem(io::ErrorKind::StorageFull);
+        return format!("The conversion stopped. {}", full.unwrap_or_default());
+    }
     let Some(line) = text.lines().map(str::trim).rfind(|line| !line.is_empty()) else {
         return "The conversion failed.".into();
     };
@@ -1006,10 +1011,15 @@ mod tests {
         assert_eq!(engine_failure(long.as_bytes()).chars().count(), 23 + 300);
         // Paths never reach the page; only FFmpeg's cause does.
         assert_eq!(
+            engine_failure(br"[out] file:\\?\C:\Users\me\.convertit-1-2.part: Invalid argument"),
+            "The conversion failed: Invalid argument"
+        );
+        // A full drive is said plainly, wherever FFmpeg reports it.
+        assert_eq!(
             engine_failure(
-                br"[out] file:\\?\C:\Users\me\.convertit-1-2.part: No space left on device"
+                b"[out#0/mp4] Error writing trailer: No space left on device\nConversion failed!\n"
             ),
-            "The conversion failed: No space left on device"
+            "The conversion stopped. The drive is full. Free up some space and try again."
         );
         assert_eq!(
             engine_failure(br"Error opening C:\x\a.mp4"),
