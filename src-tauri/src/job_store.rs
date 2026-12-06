@@ -5,7 +5,7 @@
 //! fails, for example on a full disk, leaves both the file and the records in memory as they
 //! were.
 
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -13,6 +13,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 
 use crate::media_convert::Preset;
+use crate::output_file::file_identity;
 use crate::rename_apply::replace_durably;
 
 const STORE_VERSION: u32 = 1;
@@ -87,6 +88,58 @@ impl Fingerprint {
     }
 }
 
+/// A reserved, unfinished output: its path and the identity of the file Convertit created
+/// there, so cleanup never removes a file that took its place.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Partial {
+    pub path: PathBuf,
+    pub volume: u64,
+    pub file: [u8; 16],
+}
+
+impl Partial {
+    /// Records the file now at `path`.
+    pub fn of(path: &Path) -> io::Result<Self> {
+        let (volume, file) = identity_at(path)?;
+        Ok(Self {
+            path: path.to_path_buf(),
+            volume,
+            file,
+        })
+    }
+
+    /// Whether the file at `path` is still the one Convertit reserved.
+    pub fn is_on_disk(&self) -> bool {
+        identity_at(&self.path).is_ok_and(|found| found == (self.volume, self.file))
+    }
+}
+
+/// The identity of the entry at `path` itself, never of a link's target.
+fn identity_at(path: &Path) -> io::Result<(u64, [u8; 16])> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
+        FILE_SHARE_WRITE,
+    };
+    let file = OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)?;
+    file_identity(&file)
+}
+
+/// What a transition records besides the new state. The state, ID, source and settings
+/// stay under the store's control.
+#[derive(Debug, Default)]
+pub struct Details {
+    /// The published output of a job that succeeded.
+    pub output: Option<PathBuf>,
+    /// Why the job failed or was cancelled.
+    pub message: Option<String>,
+}
+
 /// One conversion and what happened to it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -98,9 +151,9 @@ pub struct JobRecord {
     pub state: JobState,
     pub created_ms: u64,
     pub updated_ms: u64,
-    /// The reserved, unfinished output while it exists. Never a published output. The
-    /// caller clears it once the output is published or removed.
-    pub partial: Option<PathBuf>,
+    /// The reserved, unfinished output while it may exist. Never a published output. The
+    /// caller forgets it once the output is published or removed.
+    pub partial: Option<Partial>,
     /// The published output of a job that succeeded.
     pub output: Option<PathBuf>,
     /// Why the job failed, was cancelled or was interrupted.
@@ -123,6 +176,8 @@ pub enum JobError {
     },
     /// The source cannot be used for a retry.
     SourceChanged(String),
+    /// The last attempt's unfinished output has not been removed yet.
+    CleanupPending,
     /// The record could not be written; nothing changed.
     Write(io::ErrorKind),
 }
@@ -133,6 +188,9 @@ impl std::fmt::Display for JobError {
             JobError::UnknownJob => f.write_str("This job is no longer in the history."),
             JobError::InvalidTransition { .. } => f.write_str("This job cannot do that now."),
             JobError::SourceChanged(message) => f.write_str(message),
+            JobError::CleanupPending => {
+                f.write_str("The unfinished output of the last attempt has not been removed yet.")
+            }
             JobError::Write(kind) => write!(f, "The job history could not be saved ({kind})."),
         }
     }
@@ -143,9 +201,9 @@ impl std::fmt::Display for JobError {
 pub struct Opened {
     /// Set when the old store could not be used; it was kept beside the new one.
     pub notice: Option<String>,
-    /// Reserved outputs of jobs that were running, for the caller to remove. Each job's
-    /// `partial` stays recorded until [`JobStore::forget_partial`] confirms the removal.
-    pub partials: Vec<(String, PathBuf)>,
+    /// Reserved outputs still recorded, for the caller to remove. Each stays recorded, and
+    /// is handed back at every launch, until [`JobStore::forget_partial`] confirms it is gone.
+    pub partials: Vec<(String, Partial)>,
 }
 
 pub struct JobStore {
@@ -189,9 +247,9 @@ impl JobStore {
                 job.state = JobState::Interrupted;
                 job.updated_ms = now;
                 job.message = Some("Convertit closed before this job finished.".into());
-                if let Some(partial) = &job.partial {
-                    opened.partials.push((job.id.clone(), partial.clone()));
-                }
+            }
+            if let Some(partial) = &job.partial {
+                opened.partials.push((job.id.clone(), partial.clone()));
             }
         }
         if jobs != store.jobs {
@@ -238,8 +296,24 @@ impl JobStore {
         Ok(id)
     }
 
-    /// Moves job `id` to `next` and lets `change` fill in the details, all in one write.
+    /// Moves job `id` to `next` and records `details`, in one write.
     pub fn transition(
+        &mut self,
+        id: &str,
+        next: JobState,
+        details: Details,
+    ) -> Result<(), JobError> {
+        self.change_state(id, next, |job| {
+            if let Some(output) = details.output {
+                job.output = Some(output);
+            }
+            if let Some(message) = details.message {
+                job.message = Some(message);
+            }
+        })
+    }
+
+    fn change_state(
         &mut self,
         id: &str,
         next: JobState,
@@ -266,27 +340,55 @@ impl JobStore {
     /// Queues a failed, cancelled or interrupted job again if its source is unchanged.
     pub fn retry(&mut self, id: &str) -> Result<(), JobError> {
         let job = self.get(id).ok_or(JobError::UnknownJob)?;
+        if !job.state.can_become(JobState::Queued) {
+            return Err(JobError::InvalidTransition {
+                from: job.state,
+                to: JobState::Queued,
+            });
+        }
+        if job.partial.is_some() {
+            return Err(JobError::CleanupPending);
+        }
         job.source.check().map_err(JobError::SourceChanged)?;
-        self.transition(id, JobState::Queued, |job| {
+        self.change_state(id, JobState::Queued, |job| {
             job.message = None;
             job.output = None;
         })
     }
 
-    /// Records that the job's reserved output was removed.
+    /// Records the output a running job reserved, before anything is written to it.
+    pub fn record_partial(&mut self, id: &str, partial: Partial) -> Result<(), JobError> {
+        self.update(id, |job| {
+            if job.state != JobState::Running {
+                return Err(JobError::InvalidTransition {
+                    from: job.state,
+                    to: job.state,
+                });
+            }
+            job.partial = Some(partial);
+            Ok(())
+        })
+    }
+
+    /// Records that the job's reserved output was published or removed.
     pub fn forget_partial(&mut self, id: &str) -> Result<(), JobError> {
+        self.update(id, |job| {
+            job.partial = None;
+            Ok(())
+        })
+    }
+
+    fn update(
+        &mut self,
+        id: &str,
+        change: impl FnOnce(&mut JobRecord) -> Result<(), JobError>,
+    ) -> Result<(), JobError> {
         let mut jobs = self.jobs.clone();
         let job = jobs
             .iter_mut()
             .find(|job| job.id == id)
             .ok_or(JobError::UnknownJob)?;
-        if job.state == JobState::Running {
-            return Err(JobError::InvalidTransition {
-                from: job.state,
-                to: job.state,
-            });
-        }
-        job.partial = None;
+        change(job)?;
         self.commit(jobs)
             .map_err(|error| JobError::Write(error.kind()))
     }
@@ -423,7 +525,7 @@ mod tests {
             for step in steps {
                 let next = ALL[step];
                 let before = store.get(&id).unwrap().clone();
-                match store.transition(&id, next, |_| {}) {
+                match store.transition(&id, next, Details::default()) {
                     Ok(()) => prop_assert!(before.state.can_become(next)),
                     Err(JobError::InvalidTransition { from, to }) => {
                         prop_assert_eq!((from, to), (before.state, next));
@@ -451,28 +553,38 @@ mod tests {
         let running = store
             .queue(dir.source("a.mp4", "a"), Preset::Mp3, None)
             .unwrap();
-        let partial = dir.0.join(".convertit-1-1.part");
         store
-            .transition(&running, JobState::Running, |job| {
-                job.partial = Some(partial.clone())
-            })
+            .transition(&running, JobState::Running, Details::default())
             .unwrap();
+        let reserved = dir.0.join(".convertit-1-1.part");
+        fs::write(&reserved, "half").unwrap();
+        let partial = Partial::of(&reserved).unwrap();
+        store.record_partial(&running, partial.clone()).unwrap();
         let queued = store
             .queue(dir.source("b.mp4", "b"), Preset::Mp3, None)
             .unwrap();
         let done = store
             .queue(dir.source("c.mp4", "c"), Preset::M4aCopy, Some(2))
             .unwrap();
-        store.transition(&done, JobState::Running, |_| {}).unwrap();
+        store
+            .transition(&done, JobState::Running, Details::default())
+            .unwrap();
         let output = dir.0.join("c.m4a");
         store
-            .transition(&done, JobState::Succeeded, |job| {
-                job.output = Some(output.clone())
-            })
+            .transition(
+                &done,
+                JobState::Succeeded,
+                Details {
+                    output: Some(output.clone()),
+                    ..Details::default()
+                },
+            )
             .unwrap();
+        // Only a running job can reserve an output.
+        assert!(store.record_partial(&done, partial.clone()).is_err());
         drop(store);
 
-        let (mut store, opened) = dir.store();
+        let (store, opened) = dir.store();
         assert_eq!(opened.notice, None);
         // Only the running job's reserved output is handed back; a finished output never is.
         assert_eq!(opened.partials, [(running.clone(), partial.clone())]);
@@ -484,11 +596,20 @@ mod tests {
         let finished = store.get(&done).unwrap();
         assert_eq!(finished.state, JobState::Succeeded);
         assert_eq!(finished.output.as_ref(), Some(&output));
-        // The partial stays recorded until its removal is confirmed.
+        // The partial stays recorded, and is handed back at every launch, until its removal
+        // is confirmed: a crash during cleanup does not lose it.
         assert_eq!(
             store.get(&running).unwrap().partial.as_ref(),
             Some(&partial)
         );
+        drop(store);
+        let (mut store, opened) = dir.store();
+        assert_eq!(opened.partials, [(running.clone(), partial.clone())]);
+        assert!(partial.is_on_disk());
+        assert!(matches!(
+            store.retry(&running),
+            Err(JobError::CleanupPending)
+        ));
         store.forget_partial(&running).unwrap();
         drop(store);
         let (store, opened) = dir.store();
@@ -506,11 +627,18 @@ mod tests {
             store.retry(&id),
             Err(JobError::InvalidTransition { .. })
         ));
-        store.transition(&id, JobState::Running, |_| {}).unwrap();
         store
-            .transition(&id, JobState::Failed, |job| {
-                job.message = Some("The folder is read-only.".into())
-            })
+            .transition(&id, JobState::Running, Details::default())
+            .unwrap();
+        store
+            .transition(
+                &id,
+                JobState::Failed,
+                Details {
+                    message: Some("The folder is read-only.".into()),
+                    ..Details::default()
+                },
+            )
             .unwrap();
 
         fs::write(&source.path, "edited, and longer").unwrap();
@@ -533,7 +661,7 @@ mod tests {
         }
         let other = store.queue(rewritten, Preset::Mp3, None).unwrap();
         store
-            .transition(&other, JobState::Cancelled, |_| {})
+            .transition(&other, JobState::Cancelled, Details::default())
             .unwrap();
         store.retry(&other).unwrap();
         let job = store.get(&other).unwrap();
@@ -549,19 +677,26 @@ mod tests {
         let output = dir.0.join("a.mp3");
         fs::write(&output, "converted").unwrap();
         let done = store.queue(source.clone(), Preset::Mp3, None).unwrap();
-        store.transition(&done, JobState::Running, |_| {}).unwrap();
         store
-            .transition(&done, JobState::Succeeded, |job| {
-                job.output = Some(output.clone())
-            })
+            .transition(&done, JobState::Running, Details::default())
+            .unwrap();
+        store
+            .transition(
+                &done,
+                JobState::Succeeded,
+                Details {
+                    output: Some(output.clone()),
+                    ..Details::default()
+                },
+            )
             .unwrap();
         let cancelled = store.queue(source.clone(), Preset::Mp3, None).unwrap();
         store
-            .transition(&cancelled, JobState::Cancelled, |_| {})
+            .transition(&cancelled, JobState::Cancelled, Details::default())
             .unwrap();
         let active = store.queue(source.clone(), Preset::Mp3, None).unwrap();
         store
-            .transition(&active, JobState::Running, |_| {})
+            .transition(&active, JobState::Running, Details::default())
             .unwrap();
 
         assert_eq!(store.clear_finished().unwrap(), 2);
@@ -571,6 +706,69 @@ mod tests {
         assert!(source.path.exists());
         drop(store);
         assert_eq!(dir.store().0.jobs().len(), 1);
+    }
+
+    #[test]
+    fn a_partial_replaced_by_another_file_is_not_its_own() {
+        let dir = Dir::new();
+        let reserved = dir.0.join(".convertit-1-2.part");
+        fs::write(&reserved, "half").unwrap();
+        let partial = Partial::of(&reserved).unwrap();
+        assert!(partial.is_on_disk());
+        // After a crash another file takes the path: it is not the reservation.
+        fs::remove_file(&reserved).unwrap();
+        fs::write(&reserved, "someone else's").unwrap();
+        assert!(!partial.is_on_disk());
+        fs::remove_file(&reserved).unwrap();
+        assert!(!partial.is_on_disk());
+    }
+
+    #[test]
+    fn a_transition_changes_only_the_state_and_its_details() {
+        let dir = Dir::new();
+        let (mut store, _) = dir.store();
+        let id = store
+            .queue(dir.source("a.mp4", "a"), Preset::Mp3, Some(1))
+            .unwrap();
+        let before = store.get(&id).unwrap().clone();
+        let skip = Details {
+            output: Some(dir.0.join("a.mp3")),
+            ..Details::default()
+        };
+        assert!(matches!(
+            store.transition(&id, JobState::Succeeded, skip),
+            Err(JobError::InvalidTransition { .. })
+        ));
+        assert_eq!(store.get(&id).unwrap(), &before);
+        store
+            .transition(
+                &id,
+                JobState::Cancelled,
+                Details {
+                    message: Some("Cancelled.".into()),
+                    ..Details::default()
+                },
+            )
+            .unwrap();
+        let after = store.get(&id).unwrap();
+        assert_eq!(after.state, JobState::Cancelled);
+        assert_eq!(after.message.as_deref(), Some("Cancelled."));
+        assert_eq!(
+            (
+                &after.id,
+                &after.source,
+                after.preset,
+                after.track,
+                after.created_ms
+            ),
+            (
+                &before.id,
+                &before.source,
+                before.preset,
+                before.track,
+                before.created_ms
+            )
+        );
     }
 
     #[test]
@@ -612,7 +810,7 @@ mod tests {
         let staging = dir.0.join("store").join("jobs.json.tmp");
         fs::create_dir(&staging).unwrap();
         let error = store
-            .transition(&id, JobState::Running, |_| {})
+            .transition(&id, JobState::Running, Details::default())
             .unwrap_err();
         assert!(matches!(error, JobError::Write(_)), "{error:?}");
         assert!(error.to_string().contains("could not be saved"));
@@ -627,6 +825,8 @@ mod tests {
             on_disk
         );
         fs::remove_dir(&staging).unwrap();
-        store.transition(&id, JobState::Running, |_| {}).unwrap();
+        store
+            .transition(&id, JobState::Running, Details::default())
+            .unwrap();
     }
 }
