@@ -15,7 +15,7 @@ Convert · Compress · Merge · Split · Rename
 
 ## Why
 
-Converting, shrinking and renaming files shouldn't need a subscription, an account or an upload to someone else's server. Convertit is a free desktop app being built to do this everyday file work on your own computer. Today it opens, lets you switch between its five sections and choose files; the file operations themselves are still being built. It is the first in a series of free, open-source apps built to replace software people are used to paying for every month.
+Converting, shrinking and renaming files shouldn't need a subscription, an account or an upload to someone else's server. Convertit is a free desktop app being built to do this everyday file work on your own computer. Today you can choose or drop media files in Convert and preview a bulk rename; converting and the other file operations are still being built. It is the first in a series of free, open-source apps built to replace software people are used to paying for every month.
 
 ## Principles
 
@@ -26,17 +26,17 @@ Converting, shrinking and renaming files shouldn't need a subscription, an accou
 
 ## Status
 
-**Version 0.1.0 · in development.** The desktop app opens, you can switch between its Convert, Compress, Merge, Split and Rename sections, and you can choose files in Convert. None of the sections performs its operation yet, and the app does not change or save any files.
+**Version 0.1.0 · in development.** The desktop app opens with its Convert, Compress, Merge, Split and Rename sections. In Convert you can choose or drop media files. In Rename you can build rename rules and preview every new name, with clashes and invalid names flagged. No section changes or saves files yet.
 
 | Feature | Status |
 |---|---|
 | Desktop app with navigation between Convert, Compress, Merge, Split and Rename sections | ✅ Available |
 | Choose MP4, M4A and WAV files in Convert (up to 1,000 at once) | ✅ Available |
-| Drag and drop files into Convert | 🚧 In progress |
+| Drag and drop files into Convert | ✅ Available |
 | See details of each media file (length, audio and video tracks) | 🚧 In progress |
 | Turn the audio in an MP4 into MP3 or M4A | 🚧 In progress |
 | New files never replace existing ones | 🚧 In progress |
-| Preview a bulk rename and spot name clashes before anything changes | 🚧 In progress |
+| Preview a bulk rename and spot name clashes before anything changes | ✅ Available |
 | Apply and undo bulk renames | 📋 Planned |
 | Progress and cancel for running jobs | 📋 Planned |
 | Large batches with per-file results, resumed after a crash | 📋 Planned |
@@ -51,16 +51,17 @@ Converting, shrinking and renaming files shouldn't need a subscription, an accou
 
 ## What's next
 
-1. **Drop files in and see what they are.** Drag media into Convert and see each file's length and tracks.
-2. **Your first real conversion.** Turn the audio in an MP4 into an MP3 or M4A, with your original left untouched and no existing file replaced.
-3. **Rename with a preview.** Set up a bulk rename and see every new name, and any clash, before a single file changes.
+1. **See what your files are.** Each chosen file shows its length and its audio and video tracks.
+2. **Your first real conversion.** Turn the audio in an MP4 into an MP3 or M4A, with progress, a Cancel button, your original left untouched and no existing file replaced.
+3. **Rename for real, with undo.** Apply a previewed bulk rename and undo it if you change your mind.
 
 ## Changelog
 
 ### 0.1.0 (in development, not released)
 
 - The desktop app opens with navigation between five sections: Convert, Compress, Merge, Split and Rename. The sections do not perform their operations yet.
-- Convert lets you choose MP4, M4A and WAV files with the Windows file dialog.
+- Convert lets you choose MP4, M4A and WAV files with the Windows file dialog, or drop them onto the window.
+- Rename previews bulk renames: find and replace, prefix, suffix, numbering and case rules, with every new name shown and clashes, invalid names and swaps flagged before anything changes.
 - Every change to `main` is built and checked on Windows automatically.
 
 ## Download
@@ -84,13 +85,13 @@ npm ci
 npm run tauri -- dev
 ```
 
-Select **Check connection** in the desktop window. The status should report the app name and version returned by Rust. In **Convert**, select **Choose files** to pick MP4, M4A or WAV files; their names are listed, and nothing is changed.
+Select **Check connection** in the desktop window. The status should report the app name and version returned by Rust. In **Convert**, select **Choose files** or drop MP4, M4A or WAV files onto the window; their names are listed, and nothing is changed. In **Rename**, choose any files and add rules to preview their new names; nothing is renamed yet.
 
-To type-check and bundle the frontend, run `npm run build`. To compile the desktop executable with embedded frontend assets, run `npm run tauri -- build --no-bundle`. The executable is `src-tauri/target/release/convertit.exe`.
+To type-check and bundle the frontend, run `npm run build`. To run the frontend unit and component tests, run `npm test`. To compile the desktop executable with embedded frontend assets, run `npm run tauri -- build --no-bundle`. The executable is `src-tauri/target/release/convertit.exe`.
 
 ## Continuous integration
 
-`.github/workflows/windows.yml` runs on pull requests targeting `main` and on pushes to `main`. It uses a `windows-2025` runner, Node.js from `.node-version`, and the Rust toolchain pinned in `rust-toolchain.toml`. It checks formatting and the Cargo lockfile, compiles the release executable without bundling, and runs Clippy. It does not produce installers or upload artifacts.
+`.github/workflows/windows.yml` runs on pull requests targeting `main` and on pushes to `main`. It uses a `windows-2025` runner, Node.js from `.node-version`, and the Rust toolchain pinned in `rust-toolchain.toml`. It checks formatting and the Cargo lockfile, runs the frontend tests, compiles the release executable without bundling, runs Clippy and runs the Rust tests. It does not produce installers or upload artifacts.
 
 To reproduce the checks locally, run these from the repository root in the same order:
 
@@ -98,8 +99,10 @@ To reproduce the checks locally, run these from the repository root in the same 
 cargo fmt --manifest-path src-tauri/Cargo.toml --all --check
 cargo fetch --manifest-path src-tauri/Cargo.toml --locked --target x86_64-pc-windows-msvc
 npm ci
+npm test
 npm run tauri -- build --no-bundle -- --locked
 cargo clippy --manifest-path src-tauri/Cargo.toml --locked --all-targets -- -D warnings
+cargo test --manifest-path src-tauri/Cargo.toml --locked
 ```
 
 The release build runs `npm run build` itself, so you don't need a separate frontend build. If the formatting check fails, run `cargo fmt --manifest-path src-tauri/Cargo.toml --all` and commit the result.
