@@ -63,7 +63,15 @@ This is the same script as for FFmpeg, and it works the same way. It checks the 
 
 Exit code 0 means all 5 files were verified.
 
-## 3. Optional check
+## 3. Use it
+
+Set `CONVERTIT_PDF_ENGINE_DIR` to the prepared folder before starting the app or running the Rust tests that need qpdf. Convertit verifies every pinned file's size and hash before first use, and refuses a folder holding any other `.exe` or `.dll`. Without the variable, it looks only in a `pdf-engine` folder next to `convertit.exe`.
+
+```powershell
+$env:CONVERTIT_PDF_ENGINE_DIR = $pdfEngine
+```
+
+## 4. Optional check
 
 ```powershell
 & (Join-Path $pdfEngine "qpdf.exe") --version | Select-Object -First 1

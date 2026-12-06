@@ -25,6 +25,7 @@ mod media_probe;
 mod media_split;
 mod output_file;
 mod output_path;
+mod pdf_engine;
 mod rename_apply;
 mod rename_preview;
 mod rename_session;
