@@ -129,7 +129,7 @@ pub fn join_estimate(files: impl IntoIterator<Item = (Option<u64>, bool)>) -> Op
 }
 
 /// A size as Windows Explorer shows it: "512 KB", "12.5 MB", "1.2 GB".
-fn size(bytes: u64) -> String {
+pub fn size(bytes: u64) -> String {
     const UNITS: [&str; 4] = ["KB", "MB", "GB", "TB"];
     let mut value = bytes as f64 / 1024.0;
     let mut unit = 0;

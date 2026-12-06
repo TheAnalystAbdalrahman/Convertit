@@ -52,6 +52,7 @@ export function mergeAdvance(state: MergeState, event: ConvertEvent): MergeState
     case 'started':
     case 'cutting':
     case 'cutAt':
+    case 'optimizing':
       // A merge never reports these.
       return state;
     case 'merging':
@@ -77,6 +78,8 @@ export function mergeAdvance(state: MergeState, event: ConvertEvent): MergeState
           : 'Merge cancelled, but a temporary file could not be removed.',
       };
     case 'failed':
+    // A merge never ends this way; read as a failure if it did.
+    case 'skipped':
       return {
         stage: 'ended',
         ok: false,

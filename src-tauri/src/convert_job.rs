@@ -53,6 +53,8 @@ pub enum JobUpdate {
     Merging,
     /// FFmpeg is about to cut the part.
     Cutting,
+    /// qpdf is about to rewrite a PDF to make it smaller.
+    Optimizing,
     /// A fast cut was checked. It starts at `start_ms`, the keyframe at or before the
     /// requested start, and ends at `end_ms`, which video with B-frames can put a few frames
     /// after the requested end.
@@ -84,6 +86,13 @@ pub enum JobEnd {
         cleaned: bool,
     },
     Failed {
+        message: String,
+        cleaned: bool,
+    },
+    /// The file was left as it is, for the reason `message` gives, such as a PDF that
+    /// optimizing would not make smaller. Nothing was made. `cleaned` is false if a
+    /// temporary output could not be removed.
+    Skipped {
         message: String,
         cleaned: bool,
     },

@@ -2,7 +2,7 @@
 
 mod inputs;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -28,6 +28,7 @@ mod output_path;
 mod pdf_engine;
 mod pdf_info;
 mod pdf_merge;
+mod pdf_optimize;
 mod pdf_pages;
 mod pdf_split;
 mod rename_apply;
@@ -451,6 +452,13 @@ async fn inspect_inputs(
     .map_err(str::to_string)
 }
 
+/// A file's size in bytes before and after a job.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+struct Sizes {
+    before: u64,
+    after: u64,
+}
+
 /// How a conversion ended, as the page sees it: the output's file name, never its path.
 #[derive(Clone, Debug, PartialEq, serde::Serialize)]
 #[serde(
@@ -459,10 +467,18 @@ async fn inspect_inputs(
     rename_all_fields = "camelCase"
 )]
 enum ConvertEnd {
-    /// `larger`: the converted file takes more space than the original.
+    /// `larger`: the converted file takes more space than the original. `sizes`: the
+    /// original's and the output's sizes in bytes, when a batch could read both.
     Finished {
         name: String,
         larger: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        sizes: Option<Sizes>,
+    },
+    /// The file was left as it is, and nothing was made; `message` says why.
+    Skipped {
+        message: String,
+        cleaned: bool,
     },
     Cancelled {
         cleaned: bool,
@@ -478,6 +494,7 @@ impl From<&convert_job::JobEnd> for ConvertEnd {
         match end {
             convert_job::JobEnd::Finished { output, larger } => Self::Finished {
                 larger: *larger,
+                sizes: None,
                 name: output
                     .file_name()
                     .map(|name| name.to_string_lossy().into_owned())
@@ -485,6 +502,10 @@ impl From<&convert_job::JobEnd> for ConvertEnd {
             },
             convert_job::JobEnd::Cancelled { cleaned } => Self::Cancelled { cleaned: *cleaned },
             convert_job::JobEnd::Failed { message, cleaned } => Self::Failed {
+                message: message.clone(),
+                cleaned: *cleaned,
+            },
+            convert_job::JobEnd::Skipped { message, cleaned } => Self::Skipped {
                 message: message.clone(),
                 cleaned: *cleaned,
             },
@@ -776,6 +797,15 @@ fn run_preset(
                 cleaned: true,
             },
         },
+        job_store::JobPreset::Optimize(job_store::OptimizePreset::PdfOptimize) => {
+            match pdf_engine() {
+                Ok(qpdf) => pdf_optimize::run(&qpdf, source, cancel, reserved, report),
+                Err(message) => convert_job::JobEnd::Failed {
+                    message,
+                    cleaned: true,
+                },
+            }
+        }
         job_store::JobPreset::PdfPages(preset) => match pdf_engine() {
             Ok(qpdf) => pdf_split::run(&qpdf, source, preset.pdf_pages, cancel, reserved, report),
             Err(message) => convert_job::JobEnd::Failed {
@@ -836,7 +866,13 @@ enum BatchEvent {
         succeeded: usize,
         failed: usize,
         cancelled: usize,
+        skipped: usize,
     },
+}
+
+/// The size of the file at `path` in bytes, if it can be read.
+fn size_of(path: &Path) -> Option<u64> {
+    std::fs::metadata(path).ok().map(|metadata| metadata.len())
 }
 
 /// The files the latest batch converted, by item. Its "Show in folder" opens only these.
@@ -902,14 +938,14 @@ fn run_batch(
         .name("convertit-batch".into())
         .spawn(move || {
             let app = window.app_handle().clone();
-            let tally = [(); 3].map(|_| std::sync::atomic::AtomicUsize::new(0));
+            let tally = [(); 4].map(|_| std::sync::atomic::AtomicUsize::new(0));
             batch::run_all(plans.len(), limit, |item| {
                 let send = |event| {
                     let _ = channel.send(BatchEvent::Item { item, event });
                 };
                 let (source, preset, track) = plans[item].clone();
                 let plan = Plan::New {
-                    source,
+                    source: source.clone(),
                     also: Vec::new(),
                     pages: Vec::new(),
                     preset,
@@ -929,16 +965,28 @@ fn run_batch(
                     }
                     convert_job::JobEnd::Failed { .. } => 1,
                     convert_job::JobEnd::Cancelled { .. } => 2,
+                    convert_job::JobEnd::Skipped { .. } => 3,
                 };
                 tally[counted].fetch_add(1, Ordering::SeqCst);
-                send(ConvertEvent::End((&end).into()));
+                let mut ending = ConvertEnd::from(&end);
+                if let (
+                    ConvertEnd::Finished { sizes, .. },
+                    convert_job::JobEnd::Finished { output, .. },
+                ) = (&mut ending, &end)
+                {
+                    *sizes = size_of(&source)
+                        .zip(size_of(output))
+                        .map(|(before, after)| Sizes { before, after });
+                }
+                send(ConvertEvent::End(ending));
             });
-            let [succeeded, failed, cancelled] = tally.map(|count| count.into_inner());
+            let [succeeded, failed, cancelled, skipped] = tally.map(|count| count.into_inner());
             let close = slot.release();
             let _ = channel.send(BatchEvent::Done {
                 succeeded,
                 failed,
                 cancelled,
+                skipped,
             });
             if close {
                 let _ = window.close();
@@ -1078,14 +1126,23 @@ fn batch_sources(
     if !items.iter().all(|item| seen.insert(item.index)) {
         return Err("A file appears twice in this batch.".into());
     }
-    items
+    let sources = items
         .iter()
         .map(|item| {
             selection
                 .source(item.index, generation)
                 .map_err(String::from)
         })
-        .collect()
+        .collect::<Result<Vec<_>, _>>()?;
+    let optimize = matches!(preset, job_store::JobPreset::Optimize(_));
+    if optimize
+        && !sources
+            .iter()
+            .all(|source| inputs::has_pdf_extension(source))
+    {
+        return Err("Only PDFs can be optimized.".into());
+    }
+    Ok(sources)
 }
 
 /// Asks item `item` of batch `job` to stop; `false` if it has already ended.
@@ -1914,6 +1971,32 @@ mod tests {
     }
 
     #[test]
+    fn only_pdfs_are_optimized_as_a_batch() {
+        let selection = in_convert();
+        let token = selection.begin().expect("begin").expect("in Convert");
+        settle(
+            &selection,
+            token,
+            offer(&["a.pdf", "b.mp4", "c.PDF"]),
+            "chosen",
+        );
+        let (_, generation) = selection.snapshot().expect("snapshot");
+        let items = |indices: &[usize]| -> Vec<BatchItem> {
+            indices
+                .iter()
+                .map(|&index| BatchItem { index, track: None })
+                .collect()
+        };
+        let optimize = job_store::JobPreset::Optimize(job_store::OptimizePreset::PdfOptimize);
+        let sources = batch_sources(&selection, generation, &items(&[2, 0]), optimize).unwrap();
+        assert!(sources[0].ends_with("c.PDF") && sources[1].ends_with("a.pdf"));
+        assert_eq!(
+            batch_sources(&selection, generation, &items(&[0, 1]), optimize),
+            Err("Only PDFs can be optimized.".to_string())
+        );
+    }
+
+    #[test]
     fn a_pdf_split_plans_one_copy_of_the_chosen_pdf_for_each_range() {
         let selection = in_convert();
         let token = selection.begin().expect("begin").expect("in Convert");
@@ -2115,10 +2198,31 @@ mod tests {
             succeeded: 2,
             failed: 1,
             cancelled: 0,
+            skipped: 3,
         };
         assert_eq!(
             serde_json::to_value(done).unwrap(),
-            serde_json::json!({"kind": "done", "succeeded": 2, "failed": 1, "cancelled": 0})
+            serde_json::json!({"kind": "done", "succeeded": 2, "failed": 1, "cancelled": 0, "skipped": 3})
+        );
+        let sized = ConvertEnd::Finished {
+            name: "a.pdf".into(),
+            larger: false,
+            sizes: Some(Sizes {
+                before: 2_000,
+                after: 1_500,
+            }),
+        };
+        assert_eq!(
+            serde_json::to_value(sized).unwrap(),
+            serde_json::json!({"kind": "finished", "name": "a.pdf", "larger": false, "sizes": {"before": 2000, "after": 1500}})
+        );
+        let skipped = convert_job::JobEnd::Skipped {
+            message: "No saving.".into(),
+            cleaned: true,
+        };
+        assert_eq!(
+            serde_json::to_value(ConvertEnd::from(&skipped)).unwrap(),
+            serde_json::json!({"kind": "skipped", "message": "No saving.", "cleaned": true})
         );
     }
 

@@ -60,6 +60,24 @@ test('cancelled and failed endings say whether cleanup worked', () => {
   );
 });
 
+test('an optimized PDF runs like a conversion, and one left as it is ends without a file', () => {
+  const starting: JobState = { stage: 'starting', name: 'a.pdf', fraction: null };
+  const running = advance(starting, { kind: 'optimizing' });
+  assert.deepEqual(running, { stage: 'converting', name: 'a.pdf', fraction: null });
+  const noSaving = 'Optimizing would not make this PDF smaller (1 KB before, 2 KB after), so it was left as it is.';
+  assert.deepEqual(advance(running, { kind: 'skipped', message: noSaving, cleaned: true }), {
+    stage: 'ended',
+    name: 'a.pdf',
+    ok: true,
+    saved: null,
+    message: noSaving,
+  });
+  const leftover = advance(running, { kind: 'skipped', message: 'No saving.', cleaned: false });
+  assert.strictEqual(leftover.stage === 'ended' && leftover.message, 'No saving. A temporary file could not be removed.');
+  const smaller = advance(running, { kind: 'finished', name: 'a optimized.pdf', sizes: { before: 2048, after: 1024 } });
+  assert.strictEqual(smaller.stage === 'ended' && smaller.saved, 'a optimized.pdf');
+});
+
 test('the smaller presets take any audio, and a larger result says so', () => {
   const opus = file([{ index: 1, codec: 'opus' }]);
   assert.strictEqual(blocker(opus, 'mp3Small', 1), null);
@@ -91,6 +109,7 @@ test('images take image formats, and media files take audio formats', () => {
   assert.strictEqual(presetLabel('m4aSmall'), 'M4A, 128 kbit/s');
   assert.strictEqual(presetLabel(webp), 'WebP, small size');
   assert.strictEqual(presetLabel('merge'), 'Merge');
+  assert.strictEqual(presetLabel('pdfOptimize'), 'Optimize PDF');
   const part = { startMs: 2_500, endMs: 4_500 };
   assert.strictEqual(presetLabel({ part, cut: 'fast' }), 'Split 0:02.5 to 0:04.5, fast');
   assert.strictEqual(
