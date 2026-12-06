@@ -18,7 +18,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use image::codecs::jpeg::JpegEncoder;
 use image::codecs::png::{CompressionType, FilterType, PngEncoder};
 use image::codecs::webp::WebPDecoder;
-use image::{DynamicImage, ImageDecoder, ImageEncoder, ImageReader, Limits};
+use image::{DynamicImage, ImageBuffer, ImageDecoder, ImageEncoder, ImageReader, Limits};
 use serde::{Deserialize, Serialize};
 
 use crate::convert_job::JobEnd;
@@ -206,6 +206,11 @@ pub fn decode(bytes: &[u8]) -> Result<Decoded, ImageError> {
     if format == Format::Jpeg && !jpeg_is_complete(bytes) {
         return Err(ImageError::Unreadable);
     }
+    // The WebP decoder sizes metadata buffers from chunk headers, so a damaged header
+    // could ask for gigabytes; every chunk must fit in the file first.
+    if format == Format::Webp && !webp_chunks_fit(bytes) {
+        return Err(ImageError::Unreadable);
+    }
     if format == Format::Webp {
         let decoder = WebPDecoder::new(Cursor::new(bytes)).map_err(|_| ImageError::Unreadable)?;
         if decoder.has_animation() {
@@ -225,7 +230,146 @@ pub fn decode(bytes: &[u8]) -> Result<Decoded, ImageError> {
     let icc = decoder.icc_profile().map_err(|_| ImageError::Unreadable)?;
     let mut image = DynamicImage::from_decoder(decoder).map_err(|_| ImageError::Unreadable)?;
     image.apply_orientation(orientation);
+    // A profile only describes pixels in its own colour space. The decoder turns CMYK into
+    // RGB without it, so such a profile no longer fits and is left out.
+    let icc = icc.filter(|profile| match profile_space(profile) {
+        Some(ProfileSpace::Rgb) => !is_grey(&image),
+        Some(ProfileSpace::Grey) => is_grey(&image),
+        None => false,
+    });
+    if format == Format::Png
+        && icc.is_none()
+        && let Some(gamma) = png_gamma(bytes)
+    {
+        to_srgb(&mut image, gamma);
+    }
     Ok(Decoded { image, icc })
+}
+
+/// Whether every RIFF chunk of a WebP file lies within it.
+fn webp_chunks_fit(bytes: &[u8]) -> bool {
+    let Some(&[a, b, c, d]) = bytes.get(4..8) else {
+        return false;
+    };
+    let riff_end = 8 + u64::from(u32::from_le_bytes([a, b, c, d]));
+    if riff_end > bytes.len() as u64 {
+        return false;
+    }
+    let mut at = 12_u64;
+    while at + 8 <= riff_end {
+        let start = at as usize + 4;
+        let Some(&[a, b, c, d]) = bytes.get(start..start + 4) else {
+            return false;
+        };
+        let size = u64::from(u32::from_le_bytes([a, b, c, d]));
+        let end = at + 8 + size;
+        if end > riff_end {
+            return false;
+        }
+        at = end + (size & 1);
+    }
+    true
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProfileSpace {
+    Rgb,
+    Grey,
+}
+
+/// The colour space an ICC profile's header names; `None` for CMYK, others and damage.
+fn profile_space(profile: &[u8]) -> Option<ProfileSpace> {
+    match profile.get(16..20)? {
+        b"RGB " => Some(ProfileSpace::Rgb),
+        b"GRAY" => Some(ProfileSpace::Grey),
+        _ => None,
+    }
+}
+
+fn is_grey(image: &DynamicImage) -> bool {
+    matches!(
+        image.color(),
+        image::ColorType::L8
+            | image::ColorType::La8
+            | image::ColorType::L16
+            | image::ColorType::La16
+    )
+}
+
+/// The gamma a PNG declares in its gAMA chunk, when it differs from sRGB's (about 1/2.2)
+/// and no sRGB or colour profile chunk overrides it.
+fn png_gamma(bytes: &[u8]) -> Option<f64> {
+    let mut at = 8;
+    let mut gamma = None;
+    while let Some(&[a, b, c, d, t0, t1, t2, t3]) = bytes.get(at..at + 8) {
+        let size = u32::from_be_bytes([a, b, c, d]) as usize;
+        match &[t0, t1, t2, t3] {
+            b"IDAT" | b"IEND" => break,
+            b"sRGB" | b"iCCP" => return None,
+            b"gAMA" => {
+                let value = bytes.get(at + 8..at + 12)?;
+                gamma = Some(f64::from(u32::from_be_bytes(value.try_into().ok()?)) / 100_000.0);
+            }
+            _ => {}
+        }
+        at = at.checked_add(12 + size)?;
+    }
+    gamma.filter(|gamma| *gamma > 0.0 && (gamma - 1.0 / 2.2).abs() > 0.01)
+}
+
+/// Re-encodes the colour samples of an image stored with `gamma` (sample = light ^ gamma)
+/// as sRGB, so it looks the same once the gamma tag is gone. Alpha is left alone.
+fn to_srgb(image: &mut DynamicImage, gamma: f64) {
+    fn table(max: u32, gamma: f64) -> Vec<u16> {
+        (0..=max)
+            .map(|value| {
+                let light = (f64::from(value) / f64::from(max)).powf(1.0 / gamma);
+                let encoded = if light <= 0.003_130_8 {
+                    12.92 * light
+                } else {
+                    1.055 * light.powf(1.0 / 2.4) - 0.055
+                };
+                (encoded.clamp(0.0, 1.0) * f64::from(max)).round() as u16
+            })
+            .collect()
+    }
+    fn apply<P: image::Pixel>(
+        buffer: &mut ImageBuffer<P, Vec<P::Subpixel>>,
+        colours: usize,
+        map: impl Fn(P::Subpixel) -> P::Subpixel,
+    ) {
+        for pixel in buffer.pixels_mut() {
+            for channel in pixel.channels_mut().iter_mut().take(colours) {
+                *channel = map(*channel);
+            }
+        }
+    }
+    let narrow = table(u32::from(u8::MAX), gamma);
+    let wide = || table(u32::from(u16::MAX), gamma);
+    let byte = |value: u8| narrow[usize::from(value)] as u8;
+    match image {
+        DynamicImage::ImageLuma8(buffer) => apply(buffer, 1, byte),
+        DynamicImage::ImageLumaA8(buffer) => apply(buffer, 1, byte),
+        DynamicImage::ImageRgb8(buffer) => apply(buffer, 3, byte),
+        DynamicImage::ImageRgba8(buffer) => apply(buffer, 3, byte),
+        DynamicImage::ImageLuma16(buffer) => {
+            let wide = wide();
+            apply(buffer, 1, |value| wide[usize::from(value)]);
+        }
+        DynamicImage::ImageLumaA16(buffer) => {
+            let wide = wide();
+            apply(buffer, 1, |value| wide[usize::from(value)]);
+        }
+        DynamicImage::ImageRgb16(buffer) => {
+            let wide = wide();
+            apply(buffer, 3, |value| wide[usize::from(value)]);
+        }
+        DynamicImage::ImageRgba16(buffer) => {
+            let wide = wide();
+            apply(buffer, 3, |value| wide[usize::from(value)]);
+        }
+        _ => {}
+    }
 }
 
 /// Whether a JPEG's segments and scans run all the way to its end-of-image marker. Data
@@ -278,7 +422,7 @@ pub fn encode(decoded: &Decoded, preset: ImagePreset) -> Result<Vec<u8>, ImageEr
         Format::Jpeg => {
             let rgb = flatten_on_white(image);
             let mut encoder = JpegEncoder::new_with_quality(&mut out, preset.quality.lossy());
-            if let Some(icc) = &decoded.icc {
+            if let Some(icc) = rgb_profile(decoded) {
                 encoder
                     .set_icc_profile(icc.clone())
                     .map_err(|_| ImageError::Encode)?;
@@ -315,12 +459,22 @@ pub fn encode(decoded: &Decoded, preset: ImagePreset) -> Result<Vec<u8>, ImageEr
                 webp::Encoder::from_rgb(rgb.as_raw(), width, height).encode(quality)
             };
             out = match &decoded.icc {
+                Some(_) if rgb_profile(decoded).is_none() => encoded.to_vec(),
                 Some(icc) => with_icc(&encoded, icc, width, height).ok_or(ImageError::Encode)?,
                 None => encoded.to_vec(),
             };
         }
     }
     Ok(out)
+}
+
+/// The profile, when it describes RGB: JPEG and WebP output is always RGB, so a grey
+/// profile does not fit it. PNG keeps grey images grey, and with them a grey profile.
+fn rgb_profile(decoded: &Decoded) -> Option<&Vec<u8>> {
+    decoded
+        .icc
+        .as_ref()
+        .filter(|profile| profile_space(profile) == Some(ProfileSpace::Rgb))
 }
 
 /// The image as 8-bit RGB, with any transparency laid on white.
@@ -393,14 +547,19 @@ fn with_icc(webp: &[u8], icc: &[u8], width: u32, height: u32) -> Option<Vec<u8>>
     Some(out)
 }
 
-/// Whether any pixel of `image` is not fully opaque.
+/// Whether any pixel of `image` is not fully opaque at 8 bits. A 16-bit alpha that rounds
+/// to fully opaque, as JPEG and WebP store it, does not count.
 pub fn has_transparency(image: &DynamicImage) -> bool {
+    // The rounding `image` uses from 16 to 8 bits.
+    let opaque16 = |alpha: u16| (u32::from(alpha) + 128) / 257 == 255;
     match image {
         DynamicImage::ImageLumaA8(buffer) => buffer.pixels().any(|pixel| pixel.0[1] != u8::MAX),
         DynamicImage::ImageRgba8(buffer) => buffer.pixels().any(|pixel| pixel.0[3] != u8::MAX),
-        DynamicImage::ImageLumaA16(buffer) => buffer.pixels().any(|pixel| pixel.0[1] != u16::MAX),
-        DynamicImage::ImageRgba16(buffer) => buffer.pixels().any(|pixel| pixel.0[3] != u16::MAX),
-        DynamicImage::ImageRgba32F(buffer) => buffer.pixels().any(|pixel| pixel.0[3] < 1.0),
+        DynamicImage::ImageLumaA16(buffer) => buffer.pixels().any(|pixel| !opaque16(pixel.0[1])),
+        DynamicImage::ImageRgba16(buffer) => buffer.pixels().any(|pixel| !opaque16(pixel.0[3])),
+        DynamicImage::ImageRgba32F(buffer) => buffer
+            .pixels()
+            .any(|pixel| (pixel.0[3] * 255.0).round() < 255.0),
         _ => false,
     }
 }
@@ -838,7 +997,11 @@ mod tests {
 
     #[test]
     fn a_cmyk_jpeg_is_read_as_its_colours() {
-        let decoded = decode(&fixture("cmyk.jpg")).unwrap();
+        let bytes = fixture("cmyk.jpg");
+        assert!(bytes.windows(11).any(|window| window == b"ICC_PROFILE"));
+        let decoded = decode(&bytes).unwrap();
+        // The CMYK profile does not describe the RGB pixels the decoder made.
+        assert_eq!(decoded.icc, None);
         assert_eq!((decoded.image.width(), decoded.image.height()), (32, 16));
         let rgb = decoded.image.to_rgb8();
         assert!(
@@ -904,8 +1067,8 @@ mod tests {
 
     #[test]
     fn colour_profiles_carry_over() {
-        // Decoders hand the profile back as stored; its contents do not matter here.
-        let icc: Vec<u8> = (0..=255).cycle().take(3_001).collect();
+        // Decoders hand the profile back as stored; only its header's colour space matters.
+        let icc = profile(b"RGB ", 3_001);
         let sources = [
             DynamicImage::ImageRgb8(photo(48, 32)),
             DynamicImage::ImageRgba8(with_holes(48, 32)),
@@ -990,6 +1153,148 @@ mod tests {
         assert!(cleaned);
         assert_eq!(message, ImageError::Unsupported(Some("GIF")).to_string());
         assert_eq!(tmp.names(), vec!["notes.gif".to_string()]);
+    }
+
+    /// A stand-in ICC profile of `len` bytes for colour space `space`.
+    fn profile(space: &[u8; 4], len: usize) -> Vec<u8> {
+        let mut profile: Vec<u8> = (0..=255).cycle().take(len).collect();
+        profile[16..20].copy_from_slice(space);
+        profile
+    }
+
+    fn png_with_profile(image: &DynamicImage, icc: Vec<u8>) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut encoder = PngEncoder::new(&mut out);
+        encoder.set_icc_profile(icc).unwrap();
+        image.write_with_encoder(encoder).unwrap();
+        out
+    }
+
+    #[test]
+    fn a_profile_is_kept_only_for_pixels_in_its_colour_space() {
+        let rgb = DynamicImage::ImageRgb8(photo(32, 32));
+        let grey = DynamicImage::ImageLuma8(rgb.to_luma8());
+        let cmyk = decode(&png_with_profile(&rgb, profile(b"CMYK", 400))).unwrap();
+        assert_eq!(cmyk.icc, None);
+        let mismatched = decode(&png_with_profile(&grey, profile(b"RGB ", 400))).unwrap();
+        assert_eq!(mismatched.icc, None);
+        let grey_profile = profile(b"GRAY", 400);
+        let decoded = decode(&png_with_profile(&grey, grey_profile.clone())).unwrap();
+        assert_eq!(decoded.icc.as_ref(), Some(&grey_profile));
+        for format in FORMATS {
+            let preset = ImagePreset {
+                format,
+                quality: Quality::High,
+            };
+            let out = encode(&decoded, preset).unwrap();
+            check(&out, &decoded.image, format).unwrap();
+            // Only PNG keeps a grey image grey; JPEG and WebP write RGB.
+            let expected = (format == Format::Png).then_some(&grey_profile);
+            assert_eq!(decode(&out).unwrap().icc.as_ref(), expected, "{format:?}");
+        }
+    }
+
+    #[test]
+    fn webp_chunks_that_overrun_the_file_are_refused() {
+        let decoded = Decoded {
+            image: DynamicImage::ImageRgb8(photo(16, 16)),
+            icc: Some(profile(b"RGB ", 300)),
+        };
+        let preset = ImagePreset {
+            format: Format::Webp,
+            quality: Quality::High,
+        };
+        let good = encode(&decoded, preset).unwrap();
+        assert!(webp_chunks_fit(&good));
+        let iccp = good
+            .windows(4)
+            .position(|window| window == b"ICCP")
+            .unwrap();
+        let mut huge = good.clone();
+        huge[iccp + 4..iccp + 8].copy_from_slice(&0xF000_0000_u32.to_le_bytes());
+        assert!(!webp_chunks_fit(&huge));
+        assert_eq!(decode(&huge).unwrap_err(), ImageError::Unreadable);
+        let mut long_riff = good.clone();
+        long_riff[4..8].copy_from_slice(&(good.len() as u32).to_le_bytes());
+        assert_eq!(decode(&long_riff).unwrap_err(), ImageError::Unreadable);
+        // Trailing bytes after the RIFF data are allowed.
+        let mut trailed = good.clone();
+        trailed.extend_from_slice(b"pad");
+        assert!(webp_chunks_fit(&trailed));
+    }
+
+    #[test]
+    fn nearly_opaque_sixteen_bit_alpha_converts_to_eight_bits() {
+        let image = DynamicImage::ImageRgba16(ImageBuffer::from_fn(24, 24, |x, y| {
+            Rgba([x as u16 * 2_000, y as u16 * 2_000, 30_000, 65_534])
+        }));
+        assert!(!has_transparency(&image));
+        let decoded = decode(&encoded(&image, Format::Png)).unwrap();
+        for format in FORMATS {
+            let preset = ImagePreset {
+                format,
+                quality: Quality::Balanced,
+            };
+            let out = encode(&decoded, preset).unwrap();
+            check(&out, &decoded.image, format).unwrap();
+        }
+        let half =
+            DynamicImage::ImageRgba16(ImageBuffer::from_fn(4, 4, |_, _| Rgba([0, 0, 0, 65_406])));
+        assert!(has_transparency(&half), "65,406 rounds to 254");
+    }
+
+    /// `png` with a chunk of `tag` and `data` added right after IHDR.
+    fn with_chunk(png: &[u8], tag: &[u8; 4], data: &[u8]) -> Vec<u8> {
+        let mut chunk = (data.len() as u32).to_be_bytes().to_vec();
+        chunk.extend_from_slice(tag);
+        chunk.extend_from_slice(data);
+        let crc = crc32(&chunk[4..]);
+        chunk.extend_from_slice(&crc.to_be_bytes());
+        let after_ihdr = 8 + 25;
+        [&png[..after_ihdr], &chunk, &png[after_ihdr..]].concat()
+    }
+
+    #[test]
+    fn a_png_gamma_tag_is_applied_to_the_pixels() {
+        let grey = DynamicImage::ImageRgb8(RgbImage::from_pixel(8, 8, Rgb([128, 128, 128])));
+        let plain = encoded(&grey, Format::Png);
+        let value = |png: &[u8]| decode(png).unwrap().image.to_rgb8().get_pixel(0, 0).0;
+        // Gamma 1.0: linear light. Mid grey 128 shows as about 188 in sRGB.
+        let linear = with_chunk(&plain, b"gAMA", &100_000_u32.to_be_bytes());
+        assert_eq!(value(&linear), [188, 188, 188]);
+        // sRGB's own gamma, and an sRGB chunk, leave the pixels alone.
+        let usual = with_chunk(&plain, b"gAMA", &45_455_u32.to_be_bytes());
+        assert_eq!(value(&usual), [128, 128, 128]);
+        let marked = with_chunk(&linear, b"sRGB", &[0]);
+        assert_eq!(value(&marked), [128, 128, 128]);
+        // Sixteen bits are mapped too, and alpha is not.
+        let wide = DynamicImage::ImageRgba16(ImageBuffer::from_pixel(
+            4,
+            4,
+            Rgba([32_896, 0, 65_535, 32_896]),
+        ));
+        let tagged = with_chunk(
+            &encoded(&wide, Format::Png),
+            b"gAMA",
+            &100_000_u32.to_be_bytes(),
+        );
+        let DynamicImage::ImageRgba16(buffer) = decode(&tagged).unwrap().image else {
+            panic!("not 16-bit RGBA");
+        };
+        let [r, g, b, a] = buffer.get_pixel(0, 0).0;
+        assert_eq!((g, b, a), (0, 65_535, 32_896));
+        assert!(r.abs_diff(188 * 257) < 257, "{r}");
+        // The converted PNG has no gamma tag and looks the same.
+        let out = encode(
+            &decode(&linear).unwrap(),
+            ImagePreset {
+                format: Format::Png,
+                quality: Quality::High,
+            },
+        )
+        .unwrap();
+        assert!(!out.windows(4).any(|window| window == b"gAMA"));
+        assert_eq!(value(&out), [188, 188, 188]);
     }
 
     /// The CRC-32 PNG chunks carry.

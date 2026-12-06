@@ -29,8 +29,15 @@ gps[1] = "N"
 gps[2] = (41.0, 0.0, 0.0)
 quadrants(32, 16).save("orientation-6.jpg", quality=95, exif=exif)
 
-# A CMYK JPEG, as print workflows produce.
-quadrants(32, 16).convert("CMYK").save("cmyk.jpg", quality=95)
+# A CMYK JPEG, as print workflows produce, carrying a CMYK colour profile. Only the
+# profile's header matters to the tests: it names the CMYK colour space.
+header = bytearray(132)
+header[0:4] = len(header).to_bytes(4, "big")
+header[12:16] = b"prtr"
+header[16:20] = b"CMYK"
+header[20:24] = b"Lab "
+header[36:40] = b"acsp"
+quadrants(32, 16).convert("CMYK").save("cmyk.jpg", quality=95, icc_profile=bytes(header))
 
 # A two-frame animated WebP.
 frames = [quadrants(16, 16), quadrants(16, 16).rotate(90)]

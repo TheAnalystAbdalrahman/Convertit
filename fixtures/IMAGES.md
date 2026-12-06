@@ -8,7 +8,8 @@ Convertit converts JPEG, PNG and WebP images into any of the three, locally, wit
 **Inputs:** JPEG (including CMYK), PNG (including 16-bit and transparent) and still WebP
 files of at most 256 MB and 100 megapixels. The file's contents decide its type, not its
 name. Other images are refused with a reason that names them when they are recognized: GIF,
-BMP, TIFF, AVIF, HEIC and animated WebP. A JPEG that ends early is refused as damaged.
+BMP, TIFF, AVIF, HEIC and animated WebP. A JPEG that ends early, and a WebP whose parts claim
+to be longer than the file, are refused as damaged.
 
 **Outputs and presets:**
 
@@ -27,11 +28,20 @@ saved upright. The result has the size and orientation the source is displayed w
 
 **Transparency:** PNG and WebP keep it. JPEG cannot hold it, so transparent and half
 transparent pixels are laid on white. An alpha channel with nothing transparent in it may
-be dropped from WebP output.
+be dropped from WebP output. Transparency is judged at 8 bits: a 16-bit alpha that rounds
+to fully opaque counts as opaque.
 
 **Metadata:** only the pixels and the colour profile (ICC) are kept. All EXIF data,
 including location, camera details and orientation (already applied), and XMP and
 comments, is left out. 16-bit PNGs stay 16-bit as PNG and become 8-bit in JPEG and WebP.
+
+**Colour:** an RGB profile is kept with RGB pixels, and a grey profile with grey pixels,
+which only PNG output keeps grey. Any other profile is left out, because it no longer
+describes the pixels: CMYK JPEGs are turned into RGB by the decoder without their profile,
+and JPEG and WebP output is always RGB. Without colour management, such colours can shift
+slightly. A PNG with a gamma (gAMA) tag other than sRGB's, and no sRGB or profile chunk,
+has its pixels re-encoded as sRGB, so it looks the same without the tag. Other PNG colour
+chunks (cHRM) are ignored.
 
 **Checks on every result:** before a result is published under a free name next to the
 source, it is decoded again. It must be the chosen format, have the source's displayed
@@ -49,7 +59,7 @@ into JPEG. The job then reports it as larger, and the file is still kept.
 
 - `orientation-6.jpg`: 32 by 16 pixels, shown turned clockwise, with a camera name and a
   location in its EXIF data.
-- `cmyk.jpg`: a CMYK JPEG.
+- `cmyk.jpg`: a CMYK JPEG with a stand-in CMYK colour profile.
 - `animated.webp`: a two-frame animation.
 
 Each has coloured quadrants, so the tests can check where each colour ends up. Every other
@@ -63,7 +73,8 @@ cargo test --manifest-path src-tauri/Cargo.toml --locked image_convert
 
 The tests convert generated opaque and transparent images, and the fixtures, with every
 format and quality. They check the decoded size, transparency, orientation, colours and
-colour profile, that EXIF and location data are gone, that damaged, unsupported, animated
-and oversized inputs fail with their reasons and leave no files behind, that an existing
+colour profile (kept only when it fits), PNG gamma handling, near-opaque 16-bit alpha,
+that EXIF and location data are gone, that damaged, unsupported, animated, oversized and
+overrunning inputs fail with their reasons and leave no files behind, that an existing
 file is not overwritten, that cancelling leaves nothing, that larger results say so, and
 that sources are unchanged.
