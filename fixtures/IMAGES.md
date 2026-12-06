@@ -10,7 +10,8 @@ files of at most 256 MB and 100 megapixels. The file's contents decide its type,
 name. Other images are refused with a reason that names them when they are recognized: GIF,
 BMP, TIFF, AVIF, HEIC and animated WebP. A JPEG that ends early, and a WebP whose parts claim
 to be longer than the file, are refused as damaged. Anything after a WebP's RIFF data is
-ignored.
+ignored, and a WebP with animation chunks is refused as animated even when its header
+does not say it is animated.
 
 **Outputs and presets:**
 
@@ -47,9 +48,11 @@ chunks (cHRM) are ignored.
 **Checks on every result:** before a result is published under a free name next to the
 source, it is decoded again. It must be the chosen format, have the source's displayed
 width and height, keep transparency exactly when the source has it and the format can hold
-it, and look like the source: on a grid of up to 8 by 8 cells, each at least 4 pixels a
-side so that colour subsampling in lossy formats averages out, laid on white, no cell's
-average colour may differ by more than 40 out of 255. Otherwise the job fails and the temporary file is
+it, and look like the source, both laid on white. On a grid of up to 8 by 8 cells, each
+at least 4 pixels a side, no cell's average brightness may differ by more than 40 out of
+255, and the whole image's average red, green and blue may each differ by at most 64.
+Colour is only compared as a whole because lossy formats store it at half resolution and
+clip what they rebuild, which can move the colour of tiny, saturated details a lot. Otherwise the job fails and the temporary file is
 removed. An existing file is never overwritten.
 
 **Larger results:** a result can be larger than its source, for example a flat PNG turned

@@ -210,7 +210,7 @@ pub fn decode(bytes: &[u8]) -> Result<Decoded, ImageError> {
     // the RIFF data, so a damaged header could ask for gigabytes. It only sees the RIFF
     // data, once every chunk in it is known to fit.
     let bytes = match format {
-        Format::Webp => webp_riff(bytes).ok_or(ImageError::Unreadable)?,
+        Format::Webp => webp_riff(bytes)?,
         Format::Jpeg | Format::Png => bytes,
     };
     if format == Format::Webp {
@@ -248,30 +248,35 @@ pub fn decode(bytes: &[u8]) -> Result<Decoded, ImageError> {
     Ok(Decoded { image, icc })
 }
 
-/// A WebP file's RIFF data, without anything after it, when every chunk in it lies
-/// within it and the file holds all of it.
-fn webp_riff(bytes: &[u8]) -> Option<&[u8]> {
-    let &[a, b, c, d] = bytes.get(4..8)? else {
-        return None;
+/// A WebP file's RIFF data, without anything after it, when the file holds all of it and
+/// every chunk in it lies within it. Animation chunks are refused here, before any decoder
+/// runs: the decoder looks inside animation frames, whose nested chunks are not checked.
+fn webp_riff(bytes: &[u8]) -> Result<&[u8], ImageError> {
+    let word = |at: u64| -> Option<u64> {
+        let at = usize::try_from(at).ok()?;
+        let &[a, b, c, d] = bytes.get(at..at.checked_add(4)?)? else {
+            return None;
+        };
+        Some(u64::from(u32::from_le_bytes([a, b, c, d])))
     };
-    let riff_end = 8 + u64::from(u32::from_le_bytes([a, b, c, d]));
+    let riff_end = 8 + word(4).ok_or(ImageError::Unreadable)?;
     if riff_end > bytes.len() as u64 {
-        return None;
+        return Err(ImageError::Unreadable);
     }
     let mut at = 12_u64;
     while at + 8 <= riff_end {
-        let start = at as usize + 4;
-        let &[a, b, c, d] = bytes.get(start..start + 4)? else {
-            return None;
-        };
-        let size = u64::from(u32::from_le_bytes([a, b, c, d]));
+        let tag = &bytes[at as usize..at as usize + 4];
+        if tag == b"ANIM" || tag == b"ANMF" {
+            return Err(ImageError::Animated);
+        }
+        let size = word(at + 4).ok_or(ImageError::Unreadable)?;
         let end = at + 8 + size;
         if end > riff_end {
-            return None;
+            return Err(ImageError::Unreadable);
         }
         at = end + (size & 1);
     }
-    bytes.get(..riff_end as usize)
+    Ok(&bytes[..riff_end as usize])
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -572,31 +577,52 @@ const GRID: u32 = 8;
 /// The fewest pixels a cell of [`look`] has a side, so that lossy formats' colour
 /// subsampling, which spreads colour over 2 by 2 pixels, averages out within a cell.
 const MIN_CELL: u32 = 4;
-/// The most a cell's average colour may differ, out of 255, before a result is refused.
+/// The most a cell's average brightness may differ, out of 255, before a result is refused.
 const MAX_CELL_DIFFERENCE: f32 = 40.0;
+/// The most the whole image's average red, green or blue may differ, out of 255. Looser,
+/// because lossy formats store colour at half resolution and clip what they rebuild, which
+/// moves the colour of tiny, saturated details; it still catches swapped or lost colours.
+const MAX_MEAN_DIFFERENCE: f32 = 64.0;
 
-/// How `image` looks laid on white, as the average colour of each cell of a grid of up to
-/// [`GRID`] by [`GRID`] cells. Images of the same size get the same grid.
-fn look(image: &DynamicImage) -> Vec<[f32; 3]> {
+/// How an image looks laid on white: the average brightness (luma) of each cell of a grid,
+/// and the average colour of the whole image.
+#[derive(Debug)]
+struct Look {
+    cells: Vec<f32>,
+    mean: [f32; 3],
+}
+
+/// The [`Look`] of `image`, on a grid of up to [`GRID`] by [`GRID`] cells. Images of the
+/// same size get the same grid. Brightness is compared cell by cell because lossy formats
+/// keep it at full resolution, unlike colour.
+fn look(image: &DynamicImage) -> Look {
     use image::GenericImageView;
     let (width, height) = image.dimensions();
     let across = (width / MIN_CELL).clamp(1, GRID) as usize;
     let down = (height / MIN_CELL).clamp(1, GRID) as usize;
-    let mut sums = vec![([0.0_f32; 3], 0_u32); across * down];
+    let mut cells = vec![(0.0_f32, 0_u32); across * down];
+    let mut total = [0.0_f32; 3];
     for (x, y, pixel) in image.pixels() {
         let cell =
             (y as usize * down / height as usize) * across + x as usize * across / width as usize;
         let [r, g, b, a] = pixel.0.map(f32::from);
         let alpha = a / 255.0;
-        let (sum, count) = &mut sums[cell];
-        for (total, channel) in sum.iter_mut().zip([r, g, b]) {
-            *total += channel * alpha + 255.0 * (1.0 - alpha);
-        }
+        let [r, g, b] = [r, g, b].map(|channel| channel * alpha + 255.0 * (1.0 - alpha));
+        let (sum, count) = &mut cells[cell];
+        *sum += 0.299 * r + 0.587 * g + 0.114 * b;
         *count += 1;
+        for (total, channel) in total.iter_mut().zip([r, g, b]) {
+            *total += channel;
+        }
     }
-    sums.into_iter()
-        .map(|(sum, count)| sum.map(|total| total / count.max(1) as f32))
-        .collect()
+    let pixels = (u64::from(width) * u64::from(height)).max(1) as f32;
+    Look {
+        cells: cells
+            .into_iter()
+            .map(|(sum, count)| sum / count.max(1) as f32)
+            .collect(),
+        mean: total.map(|sum| sum / pixels),
+    }
 }
 
 /// Checks that `written` is an image of `format` that decodes to the size of `source`,
@@ -612,11 +638,17 @@ pub fn check(written: &[u8], source: &DynamicImage, format: Format) -> Result<()
     {
         return Err(ImageError::CheckFailed);
     }
-    let alike = look(source).iter().zip(look(&result.image)).all(|(a, b)| {
-        a.iter()
-            .zip(b)
-            .all(|(a, b)| (a - b).abs() <= MAX_CELL_DIFFERENCE)
-    });
+    let (before, after) = (look(source), look(&result.image));
+    let alike = before
+        .cells
+        .iter()
+        .zip(&after.cells)
+        .all(|(a, b)| (a - b).abs() <= MAX_CELL_DIFFERENCE)
+        && before
+            .mean
+            .iter()
+            .zip(after.mean)
+            .all(|(a, b)| (a - b).abs() <= MAX_MEAN_DIFFERENCE);
     if !alike {
         return Err(ImageError::CheckFailed);
     }
@@ -1214,14 +1246,14 @@ mod tests {
             quality: Quality::High,
         };
         let good = encode(&decoded, preset).unwrap();
-        assert_eq!(webp_riff(&good), Some(&good[..]));
+        assert_eq!(webp_riff(&good), Ok(&good[..]));
         let iccp = good
             .windows(4)
             .position(|window| window == b"ICCP")
             .unwrap();
         let mut huge = good.clone();
         huge[iccp + 4..iccp + 8].copy_from_slice(&0xF000_0000_u32.to_le_bytes());
-        assert_eq!(webp_riff(&huge), None);
+        assert_eq!(webp_riff(&huge), Err(ImageError::Unreadable));
         assert_eq!(decode(&huge).unwrap_err(), ImageError::Unreadable);
         let mut long_riff = good.clone();
         long_riff[4..8].copy_from_slice(&(good.len() as u32).to_le_bytes());
@@ -1230,7 +1262,7 @@ mod tests {
         // not even a chunk header claiming gigabytes.
         let mut trailed = good.clone();
         trailed.extend_from_slice(b"pad");
-        assert_eq!(webp_riff(&trailed), Some(&good[..]));
+        assert_eq!(webp_riff(&trailed), Ok(&good[..]));
         let mut trap = good.clone();
         trap.extend_from_slice(b"ICCP");
         trap.extend_from_slice(&0xF000_0000_u32.to_le_bytes());
@@ -1238,6 +1270,18 @@ mod tests {
         let again = decode(&trap).unwrap();
         assert_eq!(again.icc, decoded.icc);
         assert_eq!(again.image.width(), 16);
+        // An animation frame hiding a huge chunk in a file not marked animated: the
+        // decoder would look inside the frame, so the file is refused first.
+        let mut nested = good.clone();
+        nested.extend_from_slice(b"ANMF");
+        nested.extend_from_slice(&24_u32.to_le_bytes());
+        nested.extend_from_slice(&[0; 16]);
+        nested.extend_from_slice(b"EXIF");
+        nested.extend_from_slice(&0xF000_0000_u32.to_le_bytes());
+        let riff = (nested.len() - 8) as u32;
+        nested[4..8].copy_from_slice(&riff.to_le_bytes());
+        assert_eq!(webp_riff(&nested), Err(ImageError::Animated));
+        assert_eq!(decode(&nested).unwrap_err(), ImageError::Animated);
     }
 
     #[test]
@@ -1330,7 +1374,18 @@ mod tests {
                 Rgb([255, 0, 255])
             }
         }));
+        let pair = |a: [u8; 3], b: [u8; 3], across: bool| {
+            let (width, height) = if across { (2, 1) } else { (1, 2) };
+            DynamicImage::ImageRgb8(RgbImage::from_fn(width, height, |x, y| {
+                Rgb(if x + y == 0 { a } else { b })
+            }))
+        };
         let images = [
+            pair([255, 255, 0], [255, 0, 0], false),
+            pair([255, 255, 0], [255, 0, 0], true),
+            pair([0, 0, 255], [255, 0, 0], false),
+            pair([0, 255, 255], [255, 0, 255], true),
+            pair([0, 0, 255], [255, 255, 0], false),
             checker(8, 8),
             checker(3, 3),
             checker(1, 1),
@@ -1409,6 +1464,19 @@ mod tests {
 
     #[test]
     fn a_result_that_does_not_look_like_the_source_is_refused() {
+        // Swapped red and blue keep the brightness pattern but not the colour.
+        let warm = DynamicImage::ImageRgb8(RgbImage::from_fn(32, 32, |x, _| {
+            Rgb([230, 120 + x as u8, 20])
+        }));
+        let mut swapped = warm.to_rgb8();
+        for pixel in swapped.pixels_mut() {
+            pixel.0.swap(0, 2);
+        }
+        let swapped = encoded(&DynamicImage::ImageRgb8(swapped), Format::Png);
+        assert_eq!(
+            check(&swapped, &warm, Format::Png),
+            Err(ImageError::CheckFailed)
+        );
         let source = DynamicImage::ImageRgb8(photo(64, 64));
         let mut flipped = source.clone();
         flipped.apply_orientation(image::metadata::Orientation::Rotate180);
