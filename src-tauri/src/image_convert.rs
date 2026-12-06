@@ -251,6 +251,9 @@ pub fn decode(bytes: &[u8]) -> Result<Decoded, ImageError> {
 /// A WebP file's RIFF data, without anything after it, when the file holds all of it and
 /// every chunk in it lies within it. Animation chunks are refused here, before any decoder
 /// runs: the decoder looks inside animation frames, whose nested chunks are not checked.
+/// The one image chunk (VP8 or VP8L) must also be as large as the VP8X canvas says, if
+/// there is one: the decoder sizes its buffers from the frame, but the pixel limit is
+/// checked against the canvas.
 fn webp_riff(bytes: &[u8]) -> Result<&[u8], ImageError> {
     let word = |at: u64| -> Option<u64> {
         let at = usize::try_from(at).ok()?;
@@ -264,6 +267,8 @@ fn webp_riff(bytes: &[u8]) -> Result<&[u8], ImageError> {
         return Err(ImageError::Unreadable);
     }
     let mut at = 12_u64;
+    let mut canvas = None;
+    let mut frames = Vec::new();
     while at + 8 <= riff_end {
         let tag = &bytes[at as usize..at as usize + 4];
         if tag == b"ANIM" || tag == b"ANMF" {
@@ -274,9 +279,44 @@ fn webp_riff(bytes: &[u8]) -> Result<&[u8], ImageError> {
         if end > riff_end {
             return Err(ImageError::Unreadable);
         }
+        let data = &bytes[at as usize + 8..end as usize];
+        match tag {
+            b"VP8X" => canvas = Some(webp_size(tag, data).ok_or(ImageError::Unreadable)?),
+            b"VP8 " | b"VP8L" => frames.push(webp_size(tag, data).ok_or(ImageError::Unreadable)?),
+            _ => {}
+        }
         at = end + (size & 1);
     }
+    match (canvas, frames.as_slice()) {
+        (None, [_]) => {}
+        (Some(canvas), [frame]) if canvas == *frame => {}
+        _ => return Err(ImageError::Unreadable),
+    }
     Ok(&bytes[..riff_end as usize])
+}
+
+/// The width and height a VP8X canvas, VP8 frame or VP8L frame chunk declares.
+fn webp_size(tag: &[u8], data: &[u8]) -> Option<(u32, u32)> {
+    let le = |at: usize, len: usize| -> Option<u32> {
+        let mut value = 0_u32;
+        for (shift, byte) in data.get(at..at + len)?.iter().enumerate() {
+            value |= u32::from(*byte) << (8 * shift);
+        }
+        Some(value)
+    };
+    match tag {
+        // Flags and reserved bytes, then the canvas width and height less one, 24 bits each.
+        b"VP8X" => Some((le(4, 3)? + 1, le(7, 3)? + 1)),
+        // A frame tag and start code, then 14 bits of width and of height (and 2 of scale).
+        b"VP8 " => (data.get(3..6)? == [0x9D, 0x01, 0x2A])
+            .then(|| Some((le(6, 2)? & 0x3FFF, le(8, 2)? & 0x3FFF)))?,
+        // A signature byte, then 14 bits each of width and height less one.
+        b"VP8L" => {
+            let bits = (data.first()? == &0x2F).then(|| le(1, 4))??;
+            Some(((bits & 0x3FFF) + 1, ((bits >> 14) & 0x3FFF) + 1))
+        }
+        _ => None,
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -578,18 +618,18 @@ const GRID: u32 = 8;
 /// subsampling, which spreads colour over 2 by 2 pixels, averages out within a cell.
 const MIN_CELL: u32 = 4;
 /// The most a cell's average brightness may differ, out of 255, before a result is refused.
-const MAX_CELL_DIFFERENCE: f32 = 40.0;
+const MAX_CELL_DIFFERENCE: f64 = 40.0;
 /// The most the whole image's average red, green or blue may differ, out of 255. Looser,
 /// because lossy formats store colour at half resolution and clip what they rebuild, which
 /// moves the colour of tiny, saturated details; it still catches swapped or lost colours.
-const MAX_MEAN_DIFFERENCE: f32 = 64.0;
+const MAX_MEAN_DIFFERENCE: f64 = 64.0;
 
 /// How an image looks laid on white: the average brightness (luma) of each cell of a grid,
 /// and the average colour of the whole image.
 #[derive(Debug)]
 struct Look {
-    cells: Vec<f32>,
-    mean: [f32; 3],
+    cells: Vec<f64>,
+    mean: [f64; 3],
 }
 
 /// The [`Look`] of `image`, on a grid of up to [`GRID`] by [`GRID`] cells. Images of the
@@ -600,12 +640,13 @@ fn look(image: &DynamicImage) -> Look {
     let (width, height) = image.dimensions();
     let across = (width / MIN_CELL).clamp(1, GRID) as usize;
     let down = (height / MIN_CELL).clamp(1, GRID) as usize;
-    let mut cells = vec![(0.0_f32, 0_u32); across * down];
-    let mut total = [0.0_f32; 3];
+    // Sums of up to 100 million values need f64: f32 stops adding once a sum is large.
+    let mut cells = vec![(0.0_f64, 0_u64); across * down];
+    let mut total = [0.0_f64; 3];
     for (x, y, pixel) in image.pixels() {
         let cell =
             (y as usize * down / height as usize) * across + x as usize * across / width as usize;
-        let [r, g, b, a] = pixel.0.map(f32::from);
+        let [r, g, b, a] = pixel.0.map(f64::from);
         let alpha = a / 255.0;
         let [r, g, b] = [r, g, b].map(|channel| channel * alpha + 255.0 * (1.0 - alpha));
         let (sum, count) = &mut cells[cell];
@@ -615,11 +656,11 @@ fn look(image: &DynamicImage) -> Look {
             *total += channel;
         }
     }
-    let pixels = (u64::from(width) * u64::from(height)).max(1) as f32;
+    let pixels = (u64::from(width) * u64::from(height)).max(1) as f64;
     Look {
         cells: cells
             .into_iter()
-            .map(|(sum, count)| sum / count.max(1) as f32)
+            .map(|(sum, count)| sum / count.max(1) as f64)
             .collect(),
         mean: total.map(|sum| sum / pixels),
     }
@@ -1282,6 +1323,48 @@ mod tests {
         nested[4..8].copy_from_slice(&riff.to_le_bytes());
         assert_eq!(webp_riff(&nested), Err(ImageError::Animated));
         assert_eq!(decode(&nested).unwrap_err(), ImageError::Animated);
+        // A frame larger than its canvas, or smaller, is refused before decoding.
+        let vp8 = good
+            .windows(4)
+            .position(|window| window == b"VP8 ")
+            .unwrap();
+        let mut big_frame = good.clone();
+        big_frame[vp8 + 14..vp8 + 16].copy_from_slice(&16_383_u16.to_le_bytes());
+        big_frame[vp8 + 16..vp8 + 18].copy_from_slice(&16_383_u16.to_le_bytes());
+        assert_eq!(webp_riff(&big_frame), Err(ImageError::Unreadable));
+        assert_eq!(decode(&big_frame).unwrap_err(), ImageError::Unreadable);
+        let vp8x = good
+            .windows(4)
+            .position(|window| window == b"VP8X")
+            .unwrap();
+        let mut small_canvas = good.clone();
+        small_canvas[vp8x + 12..vp8x + 18].copy_from_slice(&[0; 6]);
+        assert_eq!(webp_riff(&small_canvas), Err(ImageError::Unreadable));
+        // Without VP8X, the frame's own size meets the pixel limit before decoding.
+        let simple = encode(
+            &Decoded {
+                image: DynamicImage::ImageRgb8(photo(16, 16)),
+                icc: None,
+            },
+            preset,
+        )
+        .unwrap();
+        assert_eq!(&simple[12..16], b"VP8 ");
+        let mut huge_simple = simple.clone();
+        huge_simple[26..28].copy_from_slice(&16_383_u16.to_le_bytes());
+        huge_simple[28..30].copy_from_slice(&16_383_u16.to_le_bytes());
+        assert_eq!(
+            decode(&huge_simple).unwrap_err(),
+            ImageError::TooLarge {
+                width: 16_383,
+                height: 16_383
+            }
+        );
+        // No image chunk at all.
+        let mut empty = b"RIFF".to_vec();
+        empty.extend_from_slice(&4_u32.to_le_bytes());
+        empty.extend_from_slice(b"WEBP");
+        assert_eq!(webp_riff(&empty), Err(ImageError::Unreadable));
     }
 
     #[test]
@@ -1404,6 +1487,19 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn large_images_are_measured_without_losing_precision() {
+        // 36 million pixels: an f32 sum of the red channel would stop growing at 2^31.
+        let flat = DynamicImage::ImageRgb8(RgbImage::from_pixel(6_000, 6_000, Rgb([128, 0, 0])));
+        let seen = look(&flat);
+        assert!((seen.mean[0] - 128.0).abs() < 0.01, "{:?}", seen.mean);
+        assert!(
+            seen.cells
+                .iter()
+                .all(|cell| (cell - 0.299 * 128.0).abs() < 0.01)
+        );
     }
 
     /// The CRC-32 PNG chunks carry.

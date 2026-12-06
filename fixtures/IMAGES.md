@@ -11,7 +11,8 @@ name. Other images are refused with a reason that names them when they are recog
 BMP, TIFF, AVIF, HEIC and animated WebP. A JPEG that ends early, and a WebP whose parts claim
 to be longer than the file, are refused as damaged. Anything after a WebP's RIFF data is
 ignored, and a WebP with animation chunks is refused as animated even when its header
-does not say it is animated.
+does not say it is animated. A WebP whose image is not the size its canvas declares, or
+that has no image or more than one, is refused as damaged.
 
 **Outputs and presets:**
 
