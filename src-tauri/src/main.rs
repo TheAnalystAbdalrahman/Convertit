@@ -106,21 +106,29 @@ impl InputSelection {
             .is_ok_and(|shared| shared.convert_active && shared.epoch == token)
     }
 
-    /// Replaces the selection only if `token` is still current. `Ok(false)` means stale.
-    fn commit(&self, token: u64, paths: Vec<PathBuf>) -> Result<bool, &'static str> {
+    /// Replaces the selection only if `token` is still current, and returns the new
+    /// selection's generation. `Ok(None)` means stale.
+    fn commit(&self, token: u64, paths: Vec<PathBuf>) -> Result<Option<u64>, &'static str> {
         let mut shared = self.shared.lock().map_err(|_| SELECTION_FAILED)?;
         if !shared.convert_active || shared.epoch != token {
-            return Ok(false);
+            return Ok(None);
         }
         shared.paths = paths;
         shared.generation = shared.generation.wrapping_add(1);
-        Ok(true)
+        Ok(Some(shared.generation))
     }
 
     /// The chosen paths and their generation.
+    #[cfg(test)]
     fn snapshot(&self) -> Result<(Vec<PathBuf>, u64), &'static str> {
         let shared = self.shared.lock().map_err(|_| SELECTION_FAILED)?;
         Ok((shared.paths.clone(), shared.generation))
+    }
+
+    /// The paths of selection `generation`, or `None` once another selection replaced it.
+    fn paths_of(&self, generation: u64) -> Result<Option<Vec<PathBuf>>, &'static str> {
+        let shared = self.shared.lock().map_err(|_| SELECTION_FAILED)?;
+        Ok((shared.generation == generation).then(|| shared.paths.clone()))
     }
 
     fn generation(&self) -> Option<u64> {
@@ -163,6 +171,8 @@ enum DropUpdate {
     Accepted {
         names: Vec<String>,
         skipped: Option<String>,
+        /// The committed selection; inspection is asked for this one only.
+        generation: u64,
     },
     Rejected {
         message: String,
@@ -176,6 +186,8 @@ enum PickOutcome {
     Chosen {
         names: Vec<String>,
         skipped: Option<String>,
+        /// The committed selection; inspection is asked for this one only.
+        generation: u64,
     },
     Cancelled,
     /// The workspace changed while the dialog was open, so its result was discarded.
@@ -187,6 +199,7 @@ enum Settled {
     Committed {
         names: Vec<String>,
         skipped: Option<String>,
+        generation: u64,
     },
     Rejected(String),
     Stale,
@@ -216,8 +229,12 @@ fn settle(
     }
     let names = inputs::display_names(&accepted.paths);
     match selection.commit(token, accepted.paths) {
-        Ok(true) => Settled::Committed { names, skipped },
-        Ok(false) => Settled::Stale,
+        Ok(Some(generation)) => Settled::Committed {
+            names,
+            skipped,
+            generation,
+        },
+        Ok(None) => Settled::Stale,
         Err(message) => Settled::Rejected(message.to_string()),
     }
 }
@@ -284,7 +301,15 @@ async fn choose_input_files(
         });
     };
     match settle(&selection, token, classified, "chosen") {
-        Settled::Committed { names, skipped } => Ok(PickOutcome::Chosen { names, skipped }),
+        Settled::Committed {
+            names,
+            skipped,
+            generation,
+        } => Ok(PickOutcome::Chosen {
+            names,
+            skipped,
+            generation,
+        }),
         Settled::Stale => Ok(PickOutcome::Stale),
         Settled::Rejected(message) => Err(message),
     }
@@ -314,11 +339,13 @@ enum InspectUpdate {
     Superseded,
 }
 
-/// Inspects the current selection with FFprobe, one file at a time, off the event loop.
-/// Results go to `channel` as they arrive; a newer selection stops the run.
+/// Inspects selection `generation` with FFprobe, one file at a time, off the event loop.
+/// Results go to `channel` as they arrive. A newer selection stops the run, or prevents it
+/// when it was committed before the run began.
 #[tauri::command]
 async fn inspect_inputs(
     window: tauri::WebviewWindow,
+    generation: u64,
     channel: Channel<InspectUpdate>,
 ) -> Result<(), String> {
     if window.label() != MAIN_WINDOW {
@@ -327,7 +354,10 @@ async fn inspect_inputs(
     let app = window.app_handle().clone();
     tauri::async_runtime::spawn_blocking(move || {
         let selection = app.state::<InputSelection>();
-        let (paths, generation) = selection.snapshot()?;
+        let Some(paths) = selection.paths_of(generation)? else {
+            let _ = channel.send(InspectUpdate::Superseded);
+            return Ok(());
+        };
         let engine = match app.state::<media_inspect::EngineCache>().get() {
             Ok(engine) => engine,
             Err(message) => {
@@ -661,7 +691,15 @@ fn drop_result(
     classified: Result<inputs::Accepted, &'static str>,
 ) -> DropUpdate {
     match settle(selection, token, classified, "dropped") {
-        Settled::Committed { names, skipped } => DropUpdate::Accepted { names, skipped },
+        Settled::Committed {
+            names,
+            skipped,
+            generation,
+        } => DropUpdate::Accepted {
+            names,
+            skipped,
+            generation,
+        },
         Settled::Rejected(message) => DropUpdate::Rejected { message },
         Settled::Stale => DropUpdate::Rejected {
             message: LEFT_CONVERT.to_string(),
@@ -849,6 +887,29 @@ mod tests {
         let (paths, after) = selection.snapshot().expect("snapshot");
         assert_eq!(paths, [PathBuf::from("a.mp4")]);
         assert_ne!(after, start);
+    }
+
+    #[test]
+    fn inspection_reads_only_the_selection_it_was_asked_for() {
+        let selection = in_convert();
+        let token = selection.begin().expect("begin").expect("in Convert");
+        let Settled::Committed { generation: a, .. } =
+            settle(&selection, token, offer(&["a.mp4"]), "chosen")
+        else {
+            panic!("not committed");
+        };
+        // B is committed before A's inspection takes its snapshot.
+        let token = selection.begin().expect("begin").expect("in Convert");
+        let Settled::Committed { generation: b, .. } =
+            settle(&selection, token, offer(&["b.mp4"]), "chosen")
+        else {
+            panic!("not committed");
+        };
+        assert_eq!(selection.paths_of(a), Ok(None));
+        assert_eq!(
+            selection.paths_of(b),
+            Ok(Some(vec![PathBuf::from("b.mp4")]))
+        );
     }
 
     #[test]

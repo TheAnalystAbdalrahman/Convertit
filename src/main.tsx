@@ -30,12 +30,12 @@ type Tool = (typeof TOOLS)[number];
 type DropUpdate =
   | { kind: 'enter' | 'leave' | 'ignored' }
   | { kind: 'checking'; count: number }
-  | { kind: 'accepted'; names: string[]; skipped: string | null }
+  | { kind: 'accepted'; names: string[]; skipped: string | null; generation: number }
   | { kind: 'rejected'; message: string };
 
 /** The file dialog's result. `stale` means the workspace changed while it was open. */
 type PickOutcome =
-  | { kind: 'chosen'; names: string[]; skipped: string | null }
+  | { kind: 'chosen'; names: string[]; skipped: string | null; generation: number }
   | { kind: 'cancelled' | 'stale' };
 
 const IGNORED_DROP =
@@ -85,8 +85,9 @@ function InputPicker({
   const [generation, setGeneration] = useState<number | null>(null);
   const inspectRun = useRef(0);
 
-  /** Reads the newly chosen files with FFprobe. Updates from an older run are ignored. */
-  function inspect(count: number) {
+  /** Reads selection `selected` with FFprobe. Updates from an older run are ignored, and
+   * Rust refuses the run if another selection was committed first. */
+  function inspect(count: number, selected: number) {
     const run = ++inspectRun.current;
     setSelection(run);
     setGeneration(null);
@@ -130,7 +131,7 @@ function InputPicker({
           break;
       }
     });
-    invoke('inspect_inputs', { channel }).catch((error) => {
+    invoke('inspect_inputs', { generation: selected, channel }).catch((error) => {
       if (run === inspectRun.current) {
         const message = typeof error === 'string' ? error : 'Files could not be read.';
         setInspectStatus(message);
@@ -154,7 +155,7 @@ function InputPicker({
           break;
         case 'accepted':
           setNames(update.names);
-          inspect(update.names.length);
+          inspect(update.names.length, update.generation);
           setStatus(
             `${countLabel(update.names.length)} chosen from the drop.${skippedSuffix(update.skipped)}`,
           );
@@ -193,7 +194,7 @@ function InputPicker({
           break;
         case 'chosen':
           setNames(outcome.names);
-          inspect(outcome.names.length);
+          inspect(outcome.names.length, outcome.generation);
           setStatus(`${countLabel(outcome.names.length)} chosen.${skippedSuffix(outcome.skipped)}`);
           break;
       }
@@ -207,9 +208,9 @@ function InputPicker({
   }
 
   return (
-    <section className="picker" aria-labelledby="picker-title" aria-busy={picking}>
+    <section className="picker" aria-labelledby="picker-title">
       <h3 id="picker-title">Input files</h3>
-      <div className="dropzone" data-dragging={dragging || undefined}>
+      <div className="dropzone" data-dragging={dragging || undefined} aria-busy={picking}>
         <p>{dragging ? 'Release to add the dropped files.' : 'Drop MP4, M4A or WAV files here, or'}</p>
         <button
           type="button"
