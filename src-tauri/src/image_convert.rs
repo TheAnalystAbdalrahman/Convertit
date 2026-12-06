@@ -1418,6 +1418,9 @@ pub fn run_image_job(
     let Some(dir) = source.parent() else {
         return stop("The source file has no folder.".into());
     };
+    if let Err(message) = crate::free_space::check(dir, Some(encoded.len() as u64)) {
+        return stop(message);
+    }
     let not_created = |error: PublishError| {
         format!("The output could not be created next to the source. {error}")
     };

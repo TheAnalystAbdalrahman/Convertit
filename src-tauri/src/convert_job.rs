@@ -20,6 +20,7 @@ use serde::Serialize;
 
 use crate::engine_locator::Engine;
 use crate::engine_process::{self, Limits, Watch};
+use crate::free_space;
 use crate::media_convert::{self, Preset, Progress, ProgressParser};
 use crate::media_inspect;
 use crate::media_join;
@@ -296,6 +297,10 @@ pub fn run_job(
     let Some(dir) = source.parent() else {
         return stop("The source file has no folder.".into());
     };
+    let needed = free_space::audio_estimate(preset, expected, source_len);
+    if let Err(message) = free_space::check(dir, needed) {
+        return stop(message);
+    }
     let not_created = |error: PublishError| {
         format!("The output could not be created next to the source. {error}")
     };
@@ -468,6 +473,14 @@ pub fn run_join(
     let Some(dir) = first.parent() else {
         return stop("The first file has no folder.".into());
     };
+    // Joined without re-encoding, the result is about as large as the files together.
+    let needed = sources
+        .iter()
+        .map(|source| fs::metadata(source).map(|metadata| metadata.len()).ok())
+        .sum::<Option<u64>>();
+    if let Err(message) = free_space::check(dir, needed) {
+        return stop(message);
+    }
     let not_created = |error: PublishError| {
         format!("The merged file could not be created next to the first file. {error}")
     };
@@ -673,6 +686,14 @@ pub fn run_cut(
     let Some(dir) = source.parent() else {
         return stop("The file has no folder.".into());
     };
+    let source_len = fs::metadata(source).map(|metadata| metadata.len()).ok();
+    let needed = match mode {
+        CutMode::Fast => free_space::copy_estimate(expected, info.duration_seconds, source_len),
+        CutMode::Accurate(preset) => free_space::audio_estimate(preset, Some(expected), source_len),
+    };
+    if let Err(message) = free_space::check(dir, needed) {
+        return stop(message);
+    }
     let not_created =
         |error: PublishError| format!("The part could not be created next to the file. {error}");
     let mut reservation = match ReservedOutput::create(dir) {

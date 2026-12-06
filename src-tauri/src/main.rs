@@ -14,6 +14,7 @@ mod batch;
 mod convert_job;
 mod engine_locator;
 mod engine_process;
+mod free_space;
 mod image_convert;
 mod job_history;
 mod job_store;
