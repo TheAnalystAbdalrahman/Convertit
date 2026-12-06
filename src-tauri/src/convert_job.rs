@@ -20,6 +20,7 @@ use serde::Serialize;
 
 use crate::engine_locator::Engine;
 use crate::engine_process::{self, Limits, Watch};
+use crate::free_space;
 use crate::media_convert::{self, Preset, Progress, ProgressParser};
 use crate::media_inspect;
 use crate::media_join;
@@ -296,6 +297,16 @@ pub fn run_job(
     let Some(dir) = source.parent() else {
         return stop("The source file has no folder.".into());
     };
+    let needed = free_space::audio_estimate(
+        preset,
+        expected,
+        chosen.channels,
+        chosen.details.sample_rate,
+        source_len,
+    );
+    if let Err(message) = free_space::check(dir, needed) {
+        return stop(message);
+    }
     let not_created = |error: PublishError| {
         format!("The output could not be created next to the source. {error}")
     };
@@ -447,6 +458,20 @@ pub fn run_join(
         return stop(error.to_string());
     }
     let expected = media_join::expected_duration(&infos.iter().collect::<Vec<_>>());
+    let Some(dir) = first.parent() else {
+        return stop("The first file has no folder.".into());
+    };
+    // Joined without re-encoding, the result is about as large as the files together, when
+    // the join keeps all of them. Checked before the list file is written, which may be on
+    // the same drive.
+    let needed = free_space::join_estimate(sources.iter().zip(&infos).map(|(source, info)| {
+        let len = fs::metadata(source).map(|metadata| metadata.len()).ok();
+        let whole = media_join::joined_streams(info).len() == info.streams.len();
+        (len, whole)
+    }));
+    if let Err(message) = free_space::check(dir, needed) {
+        return stop(message);
+    }
     let paths: Vec<&Path> = sources.iter().map(PathBuf::as_path).collect();
     let list = match media_join::concat_list(&paths) {
         Ok(list) => list,
@@ -465,9 +490,6 @@ pub fn run_join(
     if cancelled() {
         return JobEnd::Cancelled { cleaned: true };
     }
-    let Some(dir) = first.parent() else {
-        return stop("The first file has no folder.".into());
-    };
     let not_created = |error: PublishError| {
         format!("The merged file could not be created next to the first file. {error}")
     };
@@ -673,6 +695,15 @@ pub fn run_cut(
     let Some(dir) = source.parent() else {
         return stop("The file has no folder.".into());
     };
+    // A fast cut's size depends on how the bit rate varies along the file, which is not
+    // known without reading it, so only accurate cuts are checked. Their audio is never
+    // copied, so channels and sample rate are not needed.
+    if let CutMode::Accurate(preset) = mode {
+        let needed = free_space::audio_estimate(preset, Some(expected), None, None, None);
+        if let Err(message) = free_space::check(dir, needed) {
+            return stop(message);
+        }
+    }
     let not_created =
         |error: PublishError| format!("The part could not be created next to the file. {error}");
     let mut reservation = match ReservedOutput::create(dir) {
