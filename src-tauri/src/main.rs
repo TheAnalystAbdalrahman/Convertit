@@ -13,7 +13,8 @@ use tauri_plugin_dialog::DialogExt;
 mod convert_job;
 mod engine_locator;
 mod engine_process;
-// Conversions record their jobs here, and recover them at startup, in the next PR (#18).
+mod job_history;
+// The history list, Retry and Clear use the rest in the next PR (#18).
 #[cfg_attr(not(test), allow(dead_code))]
 mod job_store;
 mod media_convert;
@@ -467,13 +468,19 @@ fn start_conversion(
         .spawn(move || {
             let app = window.app_handle().clone();
             let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                match app.state::<media_inspect::EngineCache>().get() {
+                let history = app.state::<job_history::JobHistory>();
+                let record = record_start(&history, &source, preset, track)?;
+                let end = match app.state::<media_inspect::EngineCache>().get() {
                     Ok(engine) => convert_job::run_job(
                         &engine,
                         &source,
                         preset,
                         track,
                         &slot.cancel,
+                        &mut |reserved| {
+                            let partial = job_store::Partial::reserved(reserved);
+                            history.with(|store| store.record_partial(&record, partial))
+                        },
                         &mut |update| {
                             let _ = channel.send(ConvertEvent::Update(update));
                         },
@@ -482,12 +489,24 @@ fn start_conversion(
                         message,
                         cleaned: true,
                     },
-                }
+                };
+                // If this cannot be saved, the next launch marks the job interrupted and
+                // removes any output it left.
+                let (state, details) = job_history::ending(&end);
+                let _ = history.with(|store| store.transition(&record, state, details));
+                Ok(end)
             }));
-            let end = run.unwrap_or_else(|_| convert_job::JobEnd::Failed {
-                message: "The conversion stopped unexpectedly.".into(),
-                cleaned: false,
-            });
+            let end = match run {
+                Ok(Ok(end)) => end,
+                Ok(Err(message)) => convert_job::JobEnd::Failed {
+                    message,
+                    cleaned: true,
+                },
+                Err(_) => convert_job::JobEnd::Failed {
+                    message: "The conversion stopped unexpectedly.".into(),
+                    cleaned: false,
+                },
+            };
             if let convert_job::JobEnd::Finished { output } = &end
                 && let Ok(mut last) = app.state::<LastOutput>().0.lock()
             {
@@ -502,6 +521,22 @@ fn start_conversion(
         })
         .map(|_| id)
         .map_err(|_| "The conversion could not be started.".to_string())
+}
+
+/// Records a new job for `source` and marks it running. Nothing runs unless this worked.
+fn record_start(
+    history: &job_history::JobHistory,
+    source: &std::path::Path,
+    preset: media_convert::Preset,
+    track: Option<u32>,
+) -> Result<String, String> {
+    let fingerprint = job_store::Fingerprint::of(source)
+        .map_err(|_| "The file could not be read. Check it and convert again.".to_string())?;
+    history.with(|store| {
+        let id = store.queue(fingerprint, preset, track)?;
+        store.transition(&id, job_store::JobState::Running, Default::default())?;
+        Ok(id)
+    })
 }
 
 /// The last converted file, the only path "Show in folder" may open.
@@ -732,6 +767,18 @@ fn main() -> Result<(), tauri::Error> {
             // Settles any rename a crash interrupted before the page can start another.
             let journal = app.path().app_local_data_dir()?.join("rename-journal");
             app.manage(rename_session::RenameJournal::open(journal));
+            let dir = app
+                .path()
+                .app_local_data_dir()
+                .ok()
+                .map(|dir| dir.join("jobs"));
+            app.manage(job_history::JobHistory::new(dir));
+            // Recovering the last session may remove files, so it runs off the event loop.
+            // A conversion started meanwhile waits for it.
+            let handle = app.handle().clone();
+            std::thread::spawn(move || {
+                let _ = handle.state::<job_history::JobHistory>().with(|_| Ok(()));
+            });
             Ok(())
         })
         .on_window_event(on_window_event)

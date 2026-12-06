@@ -418,6 +418,28 @@ mod imp {
     }
 }
 
+/// Removes a temporary output that an earlier run reserved and never settled, if the file
+/// at `path` is still that one: a regular file named like a reservation whose volume and
+/// file ID are `identity`. Returns `true` once no such file is at `path`, including when
+/// another file took its place, which is left alone. A path not named like a reservation
+/// never held one, so it is never touched and gives `true`.
+#[cfg(windows)]
+pub fn remove_unsettled(path: &Path, identity: (u64, [u8; 16])) -> io::Result<bool> {
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("");
+    if !(name.starts_with(STAGING_PREFIX) && name.ends_with(".part")) {
+        return Ok(true);
+    }
+    imp::remove_if_same(path, identity)
+}
+
+#[cfg(not(windows))]
+pub fn remove_unsettled(_path: &Path, _identity: (u64, [u8; 16])) -> io::Result<bool> {
+    Err(io::ErrorKind::Unsupported.into())
+}
+
 /// Handle-level helpers the rename journal (#13) shares: a folder handle, a file's
 /// identity, and a rename inside a folder that never replaces an existing name.
 #[cfg(windows)]
@@ -712,6 +734,34 @@ mod imp {
         query(&open_attributes(path, flags)?, FileIdInfo)
     }
 
+    /// Deletes the entry at `path` itself if it is the regular file `identity`. Not sharing
+    /// DELETE stops anyone from renaming the entry between the check and the deletion.
+    /// Returns whether `path` is now free of that file.
+    pub(super) fn remove_if_same(path: &Path, identity: (u64, [u8; 16])) -> io::Result<bool> {
+        let file = match OpenOptions::new()
+            .access_mode(DELETE | FILE_READ_ATTRIBUTES)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+            .custom_flags(NO_FOLLOW)
+            .open(path)
+        {
+            Ok(file) => file,
+            // A missing folder gives NotFound too.
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(true),
+            Err(error) => return Err(error),
+        };
+        let id: FileId = query(&file, FileIdInfo)?;
+        let standard: StandardInfo = query(&file, FileStandardInfo)?;
+        let tag: AttributeTagInfo = query(&file, FileAttributeTagInfo)?;
+        if (id.volume, id.file) != identity
+            || standard.directory != 0
+            || tag.attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
+        {
+            return Ok(true);
+        }
+        delete_by_handle(&file)?;
+        Ok(true)
+    }
+
     /// The volume serial number and 128-bit file ID of the object behind `file`.
     pub(crate) fn file_identity(file: &File) -> io::Result<(u64, [u8; 16])> {
         let id: FileId = query(file, FileIdInfo)?;
@@ -894,6 +944,39 @@ mod tests {
         let mut out = OsString::from(r"\\?\");
         out.push(path.as_os_str());
         PathBuf::from(out)
+    }
+
+    #[test]
+    fn an_unsettled_reservation_is_removed_only_while_it_is_the_same_file() {
+        let dir = TempDir::new("unsettled");
+        // A crash leaves the reservation behind without settling it.
+        let reserved = ReservedOutput::create(&dir.0).unwrap();
+        let (path, identity) = (reserved.temp_path().to_path_buf(), reserved.identity());
+        std::mem::forget(reserved);
+        fs::write(&path, b"partial").unwrap();
+
+        // Another file in its place is left alone, and the reservation counts as gone.
+        let moved = dir.file("moved.part");
+        fs::rename(&path, &moved).unwrap();
+        fs::write(&path, b"someone else's").unwrap();
+        assert!(remove_unsettled(&path, identity).unwrap());
+        assert_eq!(fs::read(&path).unwrap(), b"someone else's");
+
+        fs::remove_file(&path).unwrap();
+        fs::rename(&moved, &path).unwrap();
+        assert!(remove_unsettled(&path, identity).unwrap());
+        assert!(!path.exists());
+        // Already removed, or its folder is gone.
+        assert!(remove_unsettled(&path, identity).unwrap());
+        let in_missing = dir.file("gone").join(path.file_name().unwrap());
+        assert!(remove_unsettled(&in_missing, identity).unwrap());
+
+        // Only reservation names are ever touched.
+        let other = dir.file("song.mp3");
+        fs::write(&other, b"music").unwrap();
+        let id = file_identity(&fs::File::open(&other).unwrap()).unwrap();
+        assert!(remove_unsettled(&other, id).unwrap());
+        assert_eq!(fs::read(&other).unwrap(), b"music");
     }
 
     #[test]

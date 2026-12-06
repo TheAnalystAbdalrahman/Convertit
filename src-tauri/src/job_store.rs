@@ -13,7 +13,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 
 use crate::media_convert::Preset;
-use crate::output_file::{ReservedOutput, file_identity};
+use crate::output_file::ReservedOutput;
 use crate::rename_apply::replace_durably;
 
 const STORE_VERSION: u32 = 1;
@@ -121,13 +121,16 @@ impl Partial {
     }
 
     /// Whether the file at `path` is still the one Convertit reserved.
-    pub fn is_on_disk(&self) -> bool {
+    #[cfg(test)]
+    fn is_on_disk(&self) -> bool {
         identity_at(&self.path).is_ok_and(|found| found == (self.volume, self.file))
     }
 }
 
 /// The identity of the entry at `path` itself, never of a link's target.
+#[cfg(test)]
 fn identity_at(path: &Path) -> io::Result<(u64, [u8; 16])> {
+    use crate::output_file::file_identity;
     use std::os::windows::fs::OpenOptionsExt;
     use windows_sys::Win32::Storage::FileSystem::{
         FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
@@ -149,6 +152,9 @@ pub struct Details {
     pub output: Option<PathBuf>,
     /// Why the job failed or was cancelled.
     pub message: Option<String>,
+    /// The reserved output was published or removed, so the record forgets it in the same
+    /// write. Left `false` when it may still be on disk, for cleanup at the next launch.
+    pub partial_gone: bool,
 }
 
 /// One conversion and what happened to it.
@@ -350,6 +356,9 @@ impl JobStore {
             }
             if let Some(message) = details.message {
                 job.message = Some(message);
+            }
+            if details.partial_gone {
+                job.partial = None;
             }
         })
     }
@@ -968,5 +977,36 @@ mod tests {
         store
             .transition(&id, JobState::Running, Details::default())
             .unwrap();
+    }
+
+    #[test]
+    fn an_ending_forgets_the_reservation_only_when_it_is_gone() {
+        let dir = Dir::new();
+        let (mut store, _) = dir.store();
+        let path = dir.0.join(".convertit-1-1.part");
+        fs::write(&path, "partial").unwrap();
+        let partial = Partial::of(&path).unwrap();
+        let mut ended = Vec::new();
+        for gone in [false, true] {
+            let id = store
+                .queue(dir.source("a.mp4", "a"), Preset::Mp3, None)
+                .unwrap();
+            store
+                .transition(&id, JobState::Running, Details::default())
+                .unwrap();
+            store.record_partial(&id, partial.clone()).unwrap();
+            let details = Details {
+                message: Some("FFmpeg failed.".into()),
+                partial_gone: gone,
+                ..Details::default()
+            };
+            store.transition(&id, JobState::Failed, details).unwrap();
+            ended.push(id);
+        }
+        drop(store);
+        let (store, opened) = dir.store();
+        assert_eq!(opened.partials, [(ended[0].clone(), partial.clone())]);
+        assert_eq!(store.get(&ended[1]).unwrap().partial, None);
+        assert_eq!(store.get(&ended[1]).unwrap().state, JobState::Failed);
     }
 }
