@@ -556,13 +556,24 @@ pub(crate) fn publish_joined(reserved: ReservedOutput, first: &Path, extension: 
             "The first file has no folder.".into(),
         );
     };
-    let temp = reserved.temp_path().to_path_buf();
     let stem = first.file_stem().unwrap_or_default().to_string_lossy();
     // Planned from a name in another folder, so the planner does not skip the name as the
     // source's own.
     let named = Path::new("merged").join(format!("{stem} joined.{extension}"));
+    publish_planned(reserved, dir, &named, extension)
+}
+
+/// Publishes a checked output in `dir` under `named`'s file name, or the first free name the
+/// output planner finds after it.
+pub(crate) fn publish_planned(
+    reserved: ReservedOutput,
+    dir: &Path,
+    named: &Path,
+    extension: &str,
+) -> JobEnd {
+    let temp = reserved.temp_path().to_path_buf();
     let mut planner = OutputPlanner::new(dir, existing_names(dir));
-    let candidates = std::iter::from_fn(|| planner.plan(&named, extension).ok());
+    let candidates = std::iter::from_fn(|| planner.plan(named, extension).ok());
     match reserved.publish_first_free(candidates) {
         Ok(output) => JobEnd::Finished {
             output,

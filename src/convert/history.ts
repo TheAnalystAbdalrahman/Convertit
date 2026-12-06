@@ -1,5 +1,5 @@
 /** Job history model: the recorded conversions the Convert page lists. */
-import { isCutPreset, presetLabel, type JobPreset } from './job';
+import { isCutPreset, isPdfPagesPreset, presetLabel, type JobPreset } from './job';
 
 export type RecordState = 'queued' | 'running' | 'succeeded' | 'failed' | 'cancelled' | 'interrupted';
 
@@ -41,7 +41,7 @@ export function describeJob(job: HistoryJob): string {
   const preset = merge
     ? `Merge with ${job.also} more file${job.also === 1 ? '' : 's'}`
     : presetLabel(job.preset);
-  const done = merge ? 'Merged' : isCutPreset(job.preset) ? 'Saved' : null;
+  const done = merge ? 'Merged' : isCutPreset(job.preset) || isPdfPagesPreset(job.preset) ? 'Saved' : null;
   const state = done && job.state === 'succeeded' ? done : STATE_TEXT[job.state];
   const outcome = job.output ? `${state} to ${job.output}` : state;
   return job.message ? `${preset} · ${outcome}. ${job.message}` : `${preset} · ${outcome}`;

@@ -170,11 +170,17 @@ const PLANNER_ROOM: usize = 8;
 /// name, with anything the output planner adds, stays within what Windows accepts, and the
 /// range is always kept whole.
 pub fn part_name(stem: &str, part: Part, extension: &str) -> String {
-    let range = format!(
-        " {}-{}.{extension}",
-        label(part.start_ms),
-        label(part.end_ms)
-    );
+    named_part(
+        stem,
+        &format!("{}-{}", label(part.start_ms), label(part.end_ms)),
+        extension,
+    )
+}
+
+/// `<stem> <label>.<extension>`, with a long stem shortened so the name, with anything the
+/// output planner adds, stays within what Windows accepts. `label` is always kept whole.
+pub fn named_part(stem: &str, label: &str, extension: &str) -> String {
+    let range = format!(" {label}.{extension}");
     let budget = MAX_NAME_UTF16
         .saturating_sub(PLANNER_ROOM)
         .saturating_sub(range.encode_utf16().count());
