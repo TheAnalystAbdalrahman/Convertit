@@ -111,17 +111,22 @@ impl std::error::Error for LocateError {}
 
 /// The embedded pin list and engine version.
 pub fn pins() -> Result<(String, Vec<Pin>), LocateError> {
-    parse_pins(LOCK_JSON)
+    parse_pins(LOCK_JSON, &[FFMPEG, FFPROBE])
 }
 
-fn parse_pins(json: &str) -> Result<(String, Vec<Pin>), LocateError> {
+/// Reads a lock file's version and pins, and checks that each of `executables` is pinned.
+/// The PDF engine's lock is read the same way.
+pub(crate) fn parse_pins(
+    json: &str,
+    executables: &[&str],
+) -> Result<(String, Vec<Pin>), LocateError> {
     let bad = |detail: String| Err(LocateError::BadPins(detail));
     let lock: Lock =
         serde_json::from_str(json).map_err(|error| LocateError::BadPins(error.to_string()))?;
     if lock.version.trim().is_empty() {
         return bad("the engine version is empty".into());
     }
-    if [FFMPEG, FFPROBE]
+    if executables
         .iter()
         .any(|name| !lock.files.iter().any(|pin| pin.name == *name))
     {
@@ -354,6 +359,8 @@ mod tests {
         }
     }
 
+    const MEDIA: &[&str] = &[FFMPEG, FFPROBE];
+
     fn pin_for(name: &str, contents: &[u8]) -> Pin {
         let mut hasher = Sha256::new();
         hasher.update(contents);
@@ -402,7 +409,7 @@ mod tests {
             let files: Vec<_> = names.iter().map(|name| entry(name)).collect();
             format!(r#"{{"version":"{version}","files":[{}]}}"#, files.join(","))
         };
-        assert!(parse_pins(&lock("v1", &[FFMPEG, FFPROBE])).is_ok());
+        assert!(parse_pins(&lock("v1", &[FFMPEG, FFPROBE]), MEDIA).is_ok());
         for bad in [
             lock(" ", &[FFMPEG, FFPROBE]),
             lock("v1", &[FFMPEG]),
@@ -413,13 +420,13 @@ mod tests {
             "not json".to_string(),
         ] {
             assert!(
-                matches!(parse_pins(&bad), Err(LocateError::BadPins(_))),
+                matches!(parse_pins(&bad, MEDIA), Err(LocateError::BadPins(_))),
                 "{bad}"
             );
         }
         let short_hash = r#"{"version":"v1","files":[{"name":"ffmpeg.exe","bytes":1,"sha256":"ab"},{"name":"ffprobe.exe","bytes":1,"sha256":"ab"}]}"#;
         assert!(matches!(
-            parse_pins(short_hash),
+            parse_pins(short_hash, MEDIA),
             Err(LocateError::BadPins(_))
         ));
     }
