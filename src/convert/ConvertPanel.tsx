@@ -24,6 +24,7 @@ export function ConvertPanel({
   names,
   details,
   unreadable = null,
+  onEnded,
 }: {
   desktop: boolean;
   /** Changes with every accepted pick or drop, even of files with the same names. */
@@ -35,6 +36,8 @@ export function ConvertPanel({
   details: (FileDetail | undefined)[];
   /** Why no chosen file can be read, when that is known. */
   unreadable?: string | null;
+  /** Called when a job ends, once Rust has recorded how. */
+  onEnded?: () => void;
 }) {
   const id = useId();
   const [fileIndex, setFileIndex] = useState(0);
@@ -77,6 +80,7 @@ export function ConvertPanel({
     setCancelling(false);
     setJob({ stage: 'starting', name, fraction: null });
     const channel = new Channel<ConvertEvent>((event) => {
+      if (event.kind === 'finished' || event.kind === 'cancelled' || event.kind === 'failed') onEnded?.();
       if (current === run.current) setJob((state) => advance(state, event));
     });
     const mine = { run: current, cancel: false };

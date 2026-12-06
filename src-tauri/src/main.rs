@@ -14,8 +14,6 @@ mod convert_job;
 mod engine_locator;
 mod engine_process;
 mod job_history;
-// The history list, Retry and Clear use the rest in the next PR (#18).
-#[cfg_attr(not(test), allow(dead_code))]
 mod job_store;
 mod media_convert;
 mod media_inspect;
@@ -462,6 +460,52 @@ fn start_conversion(
     }
     let source = selection.source(index, generation)?;
     let slot = jobs.begin()?;
+    spawn_job(
+        window,
+        slot,
+        Plan::New {
+            source,
+            preset,
+            track,
+        },
+        channel,
+    )
+}
+
+/// Converts recorded job `record` again, if it failed, was cancelled or was interrupted and
+/// its source is unchanged. Returns the job's ID, which Cancel names, like
+/// [`start_conversion`].
+#[tauri::command]
+fn retry_conversion(
+    window: tauri::WebviewWindow,
+    record: String,
+    channel: Channel<ConvertEvent>,
+    jobs: tauri::State<'_, convert_job::ActiveJob>,
+) -> Result<u64, String> {
+    if window.label() != MAIN_WINDOW {
+        return Err("Conversion is only available in the main window.".into());
+    }
+    let slot = jobs.begin()?;
+    spawn_job(window, slot, Plan::Retry(record), channel)
+}
+
+/// What a conversion runs: a new job for a chosen file, or a recorded one again.
+enum Plan {
+    New {
+        source: PathBuf,
+        preset: media_convert::Preset,
+        track: Option<u32>,
+    },
+    Retry(String),
+}
+
+/// Runs `plan` on its own thread in the claimed `slot`, reporting over `channel`.
+fn spawn_job(
+    window: tauri::WebviewWindow,
+    slot: convert_job::JobSlot,
+    plan: Plan,
+    channel: Channel<ConvertEvent>,
+) -> Result<u64, String> {
     let id = slot.id;
     std::thread::Builder::new()
         .name("convertit-convert".into())
@@ -469,7 +513,7 @@ fn start_conversion(
             let app = window.app_handle().clone();
             let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let history = app.state::<job_history::JobHistory>();
-                let record = record_start(&history, &source, preset, track)?;
+                let (record, source, preset, track) = record_start(&history, plan)?;
                 let end = match app.state::<media_inspect::EngineCache>().get() {
                     Ok(engine) => convert_job::run_job(
                         &engine,
@@ -523,20 +567,60 @@ fn start_conversion(
         .map_err(|_| "The conversion could not be started.".to_string())
 }
 
-/// Records a new job for `source` and marks it running. Nothing runs unless this worked.
+/// Records `plan` as a running job: a new one, or a recorded one queued again after its
+/// source was checked. Returns the job's ID and what to convert. Nothing runs unless this
+/// worked.
 fn record_start(
     history: &job_history::JobHistory,
-    source: &std::path::Path,
-    preset: media_convert::Preset,
-    track: Option<u32>,
-) -> Result<String, String> {
-    let fingerprint = job_store::Fingerprint::of(source)
-        .map_err(|_| "The file could not be read. Check it and convert again.".to_string())?;
-    history.with(|store| {
-        let id = store.queue(fingerprint, preset, track)?;
-        store.transition(&id, job_store::JobState::Running, Default::default())?;
-        Ok(id)
-    })
+    plan: Plan,
+) -> Result<(String, PathBuf, media_convert::Preset, Option<u32>), String> {
+    use job_store::JobState::Running;
+    match plan {
+        Plan::New {
+            source,
+            preset,
+            track,
+        } => {
+            let fingerprint = job_store::Fingerprint::of(&source).map_err(|_| {
+                "The file could not be read. Check it and convert again.".to_string()
+            })?;
+            history.with(|store| {
+                let id = store.queue(fingerprint, preset, track)?;
+                store.transition(&id, Running, Default::default())?;
+                Ok((id, source, preset, track))
+            })
+        }
+        Plan::Retry(id) => history.with(|store| {
+            store.retry(&id)?;
+            store.transition(&id, Running, Default::default())?;
+            let job = store.get(&id).ok_or(job_store::JobError::UnknownJob)?;
+            Ok((id.clone(), job.source.path.clone(), job.preset, job.track))
+        }),
+    }
+}
+
+/// The job history, most recently changed first.
+#[tauri::command]
+async fn list_jobs(window: tauri::WebviewWindow) -> Result<job_history::HistoryView, String> {
+    if window.label() != MAIN_WINDOW {
+        return Err("Conversion is only available in the main window.".into());
+    }
+    let app = window.app_handle().clone();
+    tauri::async_runtime::spawn_blocking(move || app.state::<job_history::JobHistory>().view())
+        .await
+        .map_err(|_| "The job history could not be read.".to_string())?
+}
+
+/// Removes finished jobs from the history. Converted files and sources stay as they are.
+#[tauri::command]
+async fn clear_finished_jobs(window: tauri::WebviewWindow) -> Result<usize, String> {
+    if window.label() != MAIN_WINDOW {
+        return Err("Conversion is only available in the main window.".into());
+    }
+    let app = window.app_handle().clone();
+    tauri::async_runtime::spawn_blocking(move || app.state::<job_history::JobHistory>().clear())
+        .await
+        .map_err(|_| "The job history could not be cleared.".to_string())?
 }
 
 /// The last converted file, the only path "Show in folder" may open.
@@ -794,8 +878,11 @@ fn main() -> Result<(), tauri::Error> {
             rename_session::undo_renames,
             inspect_inputs,
             start_conversion,
+            retry_conversion,
             cancel_conversion,
-            show_conversion_output
+            show_conversion_output,
+            list_jobs,
+            clear_finished_jobs
         ])
         .run(tauri::generate_context!())
 }

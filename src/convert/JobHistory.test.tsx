@@ -1,0 +1,139 @@
+// @vitest-environment jsdom
+import { act } from 'react';
+import { createRoot, type Root } from 'react-dom/client';
+import { afterEach, assert, beforeEach, test, vi } from 'vitest';
+import type { HistoryJob, HistoryView } from './history';
+import type { ConvertEvent } from './job';
+
+const invoke = vi.fn();
+let sent: ((event: ConvertEvent) => void) | null = null;
+vi.mock('@tauri-apps/api/core', () => ({
+  invoke: (...args: unknown[]) => invoke(...args),
+  Channel: class {
+    constructor(handler: (event: ConvertEvent) => void) {
+      sent = handler;
+    }
+  },
+}));
+
+const { JobHistory } = await import('./JobHistory');
+
+(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+
+let container: HTMLDivElement;
+let root: Root;
+
+beforeEach(() => {
+  container = document.createElement('div');
+  document.body.append(container);
+  root = createRoot(container);
+  invoke.mockReset();
+  sent = null;
+});
+
+afterEach(() => {
+  act(() => root.unmount());
+  container.remove();
+});
+
+const job = (fields: Partial<HistoryJob>): HistoryJob => ({
+  id: 'a',
+  name: 'clip.mp4',
+  preset: 'mp3',
+  state: 'succeeded',
+  updatedMs: 1,
+  message: null,
+  output: null,
+  canRetry: false,
+  ...fields,
+});
+
+const button = (label: string) =>
+  [...container.querySelectorAll('button')].find((item) => item.textContent === label);
+const status = () => container.querySelector('.job-status')?.textContent;
+const rows = () => [...container.querySelectorAll('li')].map((item) => item.textContent);
+
+/** Answers list_jobs with `view` and every other command with `other`. */
+function answer(view: HistoryView, other: (command: string) => unknown = () => undefined) {
+  invoke.mockImplementation(async (command: string) => (command === 'list_jobs' ? view : other(command)));
+}
+
+async function render(desktop = true, refresh = 0) {
+  await act(async () => root.render(<JobHistory desktop={desktop} refresh={refresh} />));
+}
+
+test('the list shows each job with its outcome and the notice', async () => {
+  answer({
+    notice: 'An earlier job history could not be read, so it was set aside.',
+    jobs: [
+      job({ id: 'b', name: 'talk.mp4', state: 'failed', message: 'FFmpeg stopped.', canRetry: true }),
+      job({ output: 'clip.mp3' }),
+    ],
+  });
+  await render();
+  assert.deepEqual(rows(), ['talk.mp4MP3 · Failed. FFmpeg stopped.Retry', 'clip.mp4MP3 · Converted to clip.mp3']);
+  assert.include(container.textContent, 'set aside');
+  assert.notOk(button('Clear finished')?.disabled);
+});
+
+test('an empty history says so and has nothing to clear', async () => {
+  answer({ notice: null, jobs: [] });
+  await render();
+  assert.include(container.textContent, 'No conversions yet.');
+  assert.ok(button('Clear finished')?.disabled);
+});
+
+test('the browser preview shows no history', async () => {
+  await render(false);
+  assert.strictEqual(container.textContent, '');
+  assert.strictEqual(invoke.mock.calls.length, 0);
+});
+
+test('a retry runs with progress and Cancel, then reloads the list', async () => {
+  answer(
+    { notice: null, jobs: [job({ state: 'interrupted', canRetry: true })] },
+    (command) => (command === 'retry_conversion' ? 4 : true),
+  );
+  await render();
+  await act(async () => button('Retry')!.click());
+  const call = invoke.mock.calls.find(([command]) => command === 'retry_conversion')!;
+  assert.deepEqual(call[1], { record: 'a', channel: call[1].channel });
+  assert.ok(button('Retry')?.disabled);
+  assert.ok(button('Clear finished')?.disabled);
+  act(() => sent!({ kind: 'progress', outSeconds: 2, fraction: 0.25, done: false }));
+  assert.strictEqual(status(), 'Converting clip.mp4: 25%');
+
+  await act(async () => button('Cancel')!.click());
+  assert.deepEqual(invoke.mock.calls.at(-1), ['cancel_conversion', { job: 4 }]);
+  const loads = invoke.mock.calls.filter(([command]) => command === 'list_jobs').length;
+  await act(async () => sent!({ kind: 'cancelled', cleaned: true }));
+  assert.strictEqual(status(), 'Conversion cancelled. No output was kept.');
+  assert.strictEqual(invoke.mock.calls.filter(([command]) => command === 'list_jobs').length, loads + 1);
+  assert.notOk(button('Retry')?.disabled);
+});
+
+test('a retry Rust refuses shows its message', async () => {
+  invoke.mockImplementation(async (command: string) => {
+    if (command === 'list_jobs') return { notice: null, jobs: [job({ state: 'failed', canRetry: true })] };
+    throw 'The original file has changed since this job was recorded.';
+  });
+  await render();
+  await act(async () => button('Retry')!.click());
+  assert.strictEqual(status(), 'The original file has changed since this job was recorded.');
+});
+
+test('Clear finished clears and reloads, and a new ending reloads too', async () => {
+  answer({ notice: null, jobs: [job({})] }, () => 1);
+  await render();
+  await act(async () => button('Clear finished')!.click());
+  assert.ok(invoke.mock.calls.some(([command]) => command === 'clear_finished_jobs'));
+  const loads = invoke.mock.calls.filter(([command]) => command === 'list_jobs').length;
+  await render(true, 1);
+  assert.strictEqual(invoke.mock.calls.filter(([command]) => command === 'list_jobs').length, loads + 1);
+});
+
+test('a history that cannot be read reports it', async () => {
+  invoke.mockRejectedValue('Another Convertit window is converting files. Close it to convert here.');
+  await render();
+  assert.include(container.querySelector('[role="alert"]')?.textContent, 'Another Convertit window');
+});
