@@ -34,7 +34,8 @@ const SYSTEM_COLOURS = new Set(
     ' ',
   ),
 );
-const KEYWORDS = new Set('none solid dashed dotted double transparent inherit currentcolor initial unset'.split(' '));
+// currentColor is left out: what it stands for depends on the element, so it is refused below.
+const KEYWORDS = new Set('none solid dashed dotted double transparent inherit initial unset'.split(' '));
 
 /** Every value each custom property is given anywhere, such as `--accent` once per tool. */
 function propertiesOf(rules: Rule[]): Map<string, string[]> {
@@ -49,7 +50,8 @@ function propertiesOf(rules: Rule[]): Map<string, string[]> {
 
 /**
  * The colours in a `color`, `background` or `outline` value, as `#rrggbb`, with `null` for a
- * system colour. A colour written any other way, such as `rgb()` or a name, cannot be checked
+ * system colour. A colour written any other way, such as `rgb()`, a name or `currentColor`, even
+ * through a custom property, cannot be checked
  * here, so it is refused.
  */
 function coloursIn(value: string, properties: Map<string, string[]>): (string | null)[] {
@@ -121,11 +123,11 @@ function contrastProblems(text: string, classLists: string[][] = []): string[] {
       if (value === undefined) continue;
       const given = colourOf(rule, name);
       given.forEach((each) => outlines.push([each, where]));
-      // currentColor, or a style with no colour, draws the outline in the text colour.
+      // A style with no colour draws the outline in the text colour.
       const styled =
         name === 'outline' && /\b(solid|dashed|dotted|double|groove|ridge|inset|outset|auto)\b/.test(value);
       const system = coloursIn(value, properties).includes(null);
-      if (value.includes('currentcolor') || (styled && given.length === 0 && !system)) {
+      if (styled && given.length === 0 && !system) {
         currentOutlines.push([foreground, where]);
       }
     }
@@ -227,13 +229,11 @@ test('classes rendered together are checked with the colours that win the cascad
 });
 
 test('an outline in the text colour is checked in that colour', () => {
-  for (const outline of ['3px solid currentColor', '3px solid']) {
-    assert.deepEqual(contrastProblems(`${ROOT} .pill { color: #4da2ff; background: #000; outline: ${outline}; }`), [
-      '.pill: outline #4da2ff on #dceeff is 2.23:1, below 3:1',
-    ]);
-  }
+  assert.deepEqual(contrastProblems(`${ROOT} .pill { color: #4da2ff; background: #000; outline: 3px solid; }`), [
+    '.pill: outline #4da2ff on #dceeff is 2.23:1, below 3:1',
+  ]);
   // Without its own colour, it is checked in each inherited text colour.
-  assert.deepEqual(contrastProblems(`${ROOT} .zone:focus { outline: 3px solid currentColor; }`), []);
+  assert.deepEqual(contrastProblems(`${ROOT} .zone:focus { outline: 3px solid; }`), []);
   assert.deepEqual(contrastProblems(`${ROOT} .zone:focus { outline: none; }`), []);
 });
 
@@ -250,9 +250,18 @@ test('an outline is checked whatever order its parts are written in', () => {
 });
 
 test('a colour that cannot be checked is refused, not skipped', () => {
-  for (const value of ['3px solid rgb(77 162 255)', '3px solid blue', 'hsl(0 0% 50%)']) {
+  for (const value of ['3px solid rgb(77 162 255)', '3px solid blue', 'hsl(0 0% 50%)', '3px solid currentColor']) {
     assert.throws(() => contrastProblems(`${ROOT} .zone { outline: ${value}; }`), /cannot be checked/);
   }
+  // currentColor is refused wherever it is used, even through a custom property.
+  assert.throws(() => contrastProblems(`${ROOT} .zone { background: currentColor; }`), /cannot be checked/);
+  assert.throws(
+    () =>
+      contrastProblems(
+        `${ROOT} .zone { --ring: currentColor; color: #4da2ff; background: #000; outline: 3px solid #000; outline-color: var(--ring); }`,
+      ),
+    /cannot be checked/,
+  );
 });
 
 test('text is checked against the backgrounds it may be shown on', () => {
