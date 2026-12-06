@@ -283,6 +283,166 @@ mod tests {
         assert!(!temp.exists());
     }
 
+    const CRASH_HELPER: &str = "CONVERTIT_CRASH_HELPER";
+
+    /// The verified development engine, when `CONVERTIT_ENGINE_DIR` is set.
+    fn engine() -> Option<crate::engine_locator::Engine> {
+        use crate::engine_locator;
+        let Some(dir) = std::env::var_os(engine_locator::ENGINE_DIR_VAR) else {
+            eprintln!("skipped: CONVERTIT_ENGINE_DIR is not set");
+            return None;
+        };
+        let candidates = engine_locator::candidate_dirs(|| None, Some(dir)).unwrap();
+        let (version, pins) = engine_locator::pins().unwrap();
+        Some(engine_locator::locate_in(&candidates, &version, &pins).unwrap())
+    }
+
+    /// Runs inside the process `a_conversion_killed_midway_is_recovered_at_the_next_launch`
+    /// starts and kills: it records and converts `long.mp4` exactly as the app does, and
+    /// says when FFmpeg is writing. Does nothing in an ordinary test run.
+    #[test]
+    fn crash_helper() {
+        use crate::convert_job::{self, JobUpdate};
+        use std::io::Write;
+        use std::sync::atomic::AtomicBool;
+        let Some(dir) = std::env::var_os(CRASH_HELPER).map(PathBuf::from) else {
+            return;
+        };
+        let engine = engine().unwrap();
+        let history = JobHistory::new(Some(dir.join("jobs")));
+        let source = dir.join("long.mp4");
+        let id = history
+            .with(|store| {
+                let id = store.queue(Fingerprint::of(&source).unwrap(), Preset::Mp3, None)?;
+                store.transition(&id, JobState::Running, Details::default())?;
+                Ok(id)
+            })
+            .unwrap();
+        let mut announced = false;
+        convert_job::run_job(
+            &engine,
+            &source,
+            Preset::Mp3,
+            None,
+            &AtomicBool::new(false),
+            &mut |reserved| {
+                history.with(|store| store.record_partial(&id, Partial::reserved(reserved)))
+            },
+            &mut |update| {
+                if !announced && matches!(update, JobUpdate::Progress(_)) {
+                    announced = true;
+                    let mut out = std::io::stdout().lock();
+                    let _ = writeln!(out, "CONVERTING");
+                    let _ = out.flush();
+                }
+            },
+        );
+    }
+
+    /// #18: killing the app during a real conversion leaves an interrupted record and, after
+    /// the next launch, no partial output; the source is unchanged.
+    #[test]
+    fn a_conversion_killed_midway_is_recovered_at_the_next_launch() {
+        use std::io::{BufRead, BufReader};
+        use std::time::{Duration, Instant};
+        let Some(engine) = engine() else {
+            return;
+        };
+        let dir = Dir::new();
+        let source = dir.0.join("long.mp4");
+        // An hour of low-rate tone: quick to make, and far longer than the test waits.
+        let made = std::process::Command::new(engine.ffmpeg())
+            .args([
+                "-hide_banner",
+                "-v",
+                "error",
+                "-nostdin",
+                "-f",
+                "lavfi",
+                "-i",
+            ])
+            .arg("sine=frequency=440:sample_rate=8000:duration=3600")
+            .args(["-ac", "1", "-c:a", "aac", "-f", "mp4"])
+            .arg(&source)
+            .status()
+            .unwrap();
+        assert!(made.success());
+        let before = fs::read(&source).unwrap();
+
+        /// Kills the helper on every way out of the test, so no process outlives it.
+        struct Helper(std::process::Child);
+        impl Drop for Helper {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+        let mut helper = Helper(
+            std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "job_history::tests::crash_helper",
+                    "--nocapture",
+                    "--test-threads=1",
+                ])
+                .env(CRASH_HELPER, &dir.0)
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .unwrap(),
+        );
+        let stdout = helper.0.stdout.take().unwrap();
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                // libtest may print the test's name on the same line first.
+                if line.contains("CONVERTING") {
+                    let _ = sender.send(());
+                }
+            }
+        });
+        receiver
+            .recv_timeout(Duration::from_secs(120))
+            .expect("the helper never started converting");
+        let parts = || -> Vec<PathBuf> {
+            fs::read_dir(&dir.0)
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .filter(|path| path.extension().is_some_and(|ext| ext == "part"))
+                .collect()
+        };
+        let [part] = parts().try_into().expect("one unfinished output");
+        // As a crash would: TerminateProcess, so nothing in the helper cleans up.
+        helper.0.kill().unwrap();
+        helper.0.wait().unwrap();
+
+        // FFmpeg ends with the app (see engine_process), though Windows may need a moment
+        // after the app is gone. A real next launch comes later than that: wait until no
+        // process holds the file any more, without changing it.
+        let killed = Instant::now();
+        loop {
+            use std::os::windows::fs::OpenOptionsExt;
+            let alone = fs::OpenOptions::new().read(true).share_mode(0).open(&part);
+            if alone.is_ok() {
+                break;
+            }
+            assert!(
+                killed.elapsed() < Duration::from_secs(10),
+                "something still holds the unfinished output"
+            );
+            std::thread::sleep(Duration::from_millis(100));
+        }
+
+        // The next launch, once.
+        let history = dir.history();
+        let job = history.with(|store| Ok(store.jobs()[0].clone())).unwrap();
+        assert_eq!(job.state, JobState::Interrupted);
+        assert_eq!(job.partial, None);
+        assert_eq!(parts(), Vec::<PathBuf>::new());
+        assert_eq!(fs::read(&source).unwrap(), before);
+        assert!(!dir.0.join("long.mp3").exists());
+    }
+
     #[test]
     fn a_second_window_is_told_the_history_is_in_use() {
         let dir = Dir::new();
