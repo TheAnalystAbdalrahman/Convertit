@@ -32,7 +32,7 @@ Converting, shrinking and renaming files shouldn't need a subscription, an accou
 - **Recent conversions.** Convert keeps a list of past conversions, even after a crash, with Retry for one that failed, was cancelled or was interrupted, if its original is unchanged.
 - **Rename.** Preview every new name, then rename the files and undo the last rename if you change your mind. Undo leaves alone any file edited or moved since.
 
-The Compress, Merge and Split sections don't do anything yet. The smaller audio formats live in Convert.
+The Compress, Merge and Split sections don't do anything yet. To save space on audio, use the smaller MP3 or the 128 kbit/s M4A in Convert.
 
 | Feature | Status |
 |---|---|
@@ -43,7 +43,7 @@ The Compress, Merge and Split sections don't do anything yet. The smaller audio 
 | Turn the audio in MP4, M4A and WAV files into MP3, or copy AAC audio into M4A | ✅ Available |
 | Convert many files at once, a few at a time, with a result for each | ✅ Available |
 | Progress, Cancel and Show in folder for each file, and Cancel all | ✅ Available |
-| Smaller MP3 and 128 kbit/s M4A, with a note when a result is larger than its original | ✅ Available |
+| A smaller MP3 and a fixed 128 kbit/s M4A, with a note when a result is larger than its original | ✅ Available |
 | List of recent conversions with Retry, kept after a crash | ✅ Available |
 | Unfinished files from a crash are cleaned up at the next start | ✅ Available |
 | Converted files never replace existing ones | ✅ Available |
@@ -74,8 +74,8 @@ The Compress, Merge and Split sections don't do anything yet. The smaller audio 
 - Convert turns the audio in an MP4 into MP3, or copies AAC audio into M4A without re-encoding. It shows progress, can cancel, checks the result, and offers Show in folder. The original is never changed, and the new file never replaces an existing one.
 - Rename applies a previewed batch and can undo the last one. If any file changed since the preview, nothing is renamed. Undo skips files that were edited or moved since the rename and says why. If Convertit closes in the middle of a rename or undo, it puts back every file it can the next time it starts, and says if any could not be.
 - Convert runs many files as one batch, a few at a time (you can choose how many), with progress, a result, Cancel and Show in folder for each file, Cancel all, and a summary. A file that fails does not stop the others, and files that cannot be converted are listed with the reason before anything runs.
-- Convert adds two smaller audio formats: a smaller MP3 and M4A at 128 kbit/s. A result that ends up larger than its original says so.
-- Convert records each conversion. Recent conversions lists them with Retry, which first checks that the original is unchanged, and Clear finished. If Convertit closes in the middle of a conversion, the next start marks it as interrupted and removes the unfinished file. FFmpeg stops when Convertit does.
+- Convert adds two formats for saving space: a smaller MP3, and M4A at a fixed 128 kbit/s. Neither is always smaller than the original, so a result that ends up larger says so.
+- Convert records each conversion. Recent conversions lists them with Retry, which first checks that the original is unchanged, and Clear finished. If Convertit closes before a conversion finishes, the next start marks it as interrupted, along with any that were still waiting. It also removes the unfinished file a conversion left, if that is still the file Convertit made; one it cannot remove yet is tried again at the next start. FFmpeg stops when Convertit does.
 - Every change to `main` is built and checked on Windows automatically.
 
 ## Download
