@@ -13,7 +13,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 
 use crate::media_convert::Preset;
-use crate::output_file::file_identity;
+use crate::output_file::{ReservedOutput, file_identity};
 use crate::rename_apply::replace_durably;
 
 const STORE_VERSION: u32 = 1;
@@ -99,8 +99,19 @@ pub struct Partial {
 }
 
 impl Partial {
-    /// Records the file now at `path`.
-    pub fn of(path: &Path) -> io::Result<Self> {
+    /// The reservation's path and the identity of the file it created.
+    pub fn reserved(output: &ReservedOutput) -> Self {
+        let (volume, file) = output.identity();
+        Self {
+            path: output.temp_path().to_path_buf(),
+            volume,
+            file,
+        }
+    }
+
+    /// Records whatever file is now at `path`.
+    #[cfg(test)]
+    fn of(path: &Path) -> io::Result<Self> {
         let (volume, file) = identity_at(path)?;
         Ok(Self {
             path: path.to_path_buf(),
@@ -296,13 +307,18 @@ impl JobStore {
         Ok(id)
     }
 
-    /// Moves job `id` to `next` and records `details`, in one write.
+    /// Moves job `id` to `next` and records `details`, in one write. A job is queued again
+    /// only through [`JobStore::retry`], which checks it first.
     pub fn transition(
         &mut self,
         id: &str,
         next: JobState,
         details: Details,
     ) -> Result<(), JobError> {
+        if next == JobState::Queued {
+            let from = self.get(id).ok_or(JobError::UnknownJob)?.state;
+            return Err(JobError::InvalidTransition { from, to: next });
+        }
         self.change_state(id, next, |job| {
             if let Some(output) = details.output {
                 job.output = Some(output);
@@ -356,7 +372,8 @@ impl JobStore {
         })
     }
 
-    /// Records the output a running job reserved, before anything is written to it.
+    /// Records the output a running job reserved, before anything is written to it. A job
+    /// has at most one; another is refused until the first is forgotten.
     pub fn record_partial(&mut self, id: &str, partial: Partial) -> Result<(), JobError> {
         self.update(id, |job| {
             if job.state != JobState::Running {
@@ -365,8 +382,14 @@ impl JobStore {
                     to: job.state,
                 });
             }
-            job.partial = Some(partial);
-            Ok(())
+            match &job.partial {
+                // One reservation at a time: another would leave the first untracked.
+                Some(recorded) if *recorded != partial => Err(JobError::CleanupPending),
+                _ => {
+                    job.partial = Some(partial);
+                    Ok(())
+                }
+            }
         })
     }
 
@@ -706,6 +729,71 @@ mod tests {
         assert!(source.path.exists());
         drop(store);
         assert_eq!(dir.store().0.jobs().len(), 1);
+    }
+
+    #[test]
+    fn a_reservation_is_identified_by_its_own_handle() {
+        let dir = Dir::new();
+        let reserved = ReservedOutput::create(&dir.0).unwrap();
+        let temp = reserved.temp_path().to_path_buf();
+        assert!(Partial::reserved(&reserved).is_on_disk());
+        // Another file takes the path before the identity is recorded.
+        fs::rename(&temp, dir.0.join("moved.part")).unwrap();
+        fs::write(&temp, "someone else's").unwrap();
+        let partial = Partial::reserved(&reserved);
+        assert_eq!(partial.path, temp);
+        assert!(
+            !partial.is_on_disk(),
+            "the replacement is not the reservation"
+        );
+        fs::remove_file(&temp).unwrap();
+    }
+
+    #[test]
+    fn queueing_again_and_second_reservations_go_through_the_checks() {
+        let dir = Dir::new();
+        let (mut store, _) = dir.store();
+        let source = dir.source("a.mp4", "a");
+        let id = store.queue(source.clone(), Preset::Mp3, None).unwrap();
+        store
+            .transition(&id, JobState::Running, Details::default())
+            .unwrap();
+        let first = dir.0.join(".convertit-1-1.part");
+        let second = dir.0.join(".convertit-1-2.part");
+        fs::write(&first, "1").unwrap();
+        fs::write(&second, "2").unwrap();
+        let first = Partial::of(&first).unwrap();
+        store.record_partial(&id, first.clone()).unwrap();
+        // Recording the same one again is harmless; another is refused.
+        store.record_partial(&id, first.clone()).unwrap();
+        let on_disk = fs::read(dir.0.join("store").join(STORE_FILE)).unwrap();
+        assert_eq!(
+            store.record_partial(&id, Partial::of(&second).unwrap()),
+            Err(JobError::CleanupPending)
+        );
+        assert_eq!(store.get(&id).unwrap().partial.as_ref(), Some(&first));
+        assert_eq!(
+            fs::read(dir.0.join("store").join(STORE_FILE)).unwrap(),
+            on_disk
+        );
+
+        store
+            .transition(&id, JobState::Failed, Details::default())
+            .unwrap();
+        // Only retry queues a job again: never past a pending cleanup or a changed source.
+        assert!(matches!(
+            store.transition(&id, JobState::Queued, Details::default()),
+            Err(JobError::InvalidTransition { .. })
+        ));
+        assert_eq!(store.retry(&id), Err(JobError::CleanupPending));
+        store.forget_partial(&id).unwrap();
+        fs::write(&source.path, "edited, and longer").unwrap();
+        assert!(matches!(
+            store.transition(&id, JobState::Queued, Details::default()),
+            Err(JobError::InvalidTransition { .. })
+        ));
+        assert!(matches!(store.retry(&id), Err(JobError::SourceChanged(_))));
+        assert_eq!(store.get(&id).unwrap().state, JobState::Failed);
     }
 
     #[test]

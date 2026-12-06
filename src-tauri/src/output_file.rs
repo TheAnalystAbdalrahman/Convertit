@@ -163,6 +163,12 @@ impl ReservedOutput {
         self.0.temp_path()
     }
 
+    /// The volume and file ID of the file this reservation created, read from its own
+    /// handle when it was created, so a file put in its place later never matches.
+    pub fn identity(&self) -> (u64, [u8; 16]) {
+        self.0.identity()
+    }
+
     /// Renames the temporary file to the first candidate that does not exist yet.
     /// Candidates must be in the reserved folder. Existing files are never replaced.
     /// Call this only after the engine has closed the file.
@@ -395,6 +401,10 @@ mod imp {
             match *self {}
         }
 
+        pub fn identity(&self) -> (u64, [u8; 16]) {
+            match *self {}
+        }
+
         pub fn publish_first_free(
             self,
             _candidates: &mut dyn Iterator<Item = PathBuf>,
@@ -576,6 +586,10 @@ mod imp {
 
         pub fn temp_path(&self) -> &Path {
             &self.temp_path
+        }
+
+        pub fn identity(&self) -> (u64, [u8; 16]) {
+            (self.id.volume, self.id.file)
         }
 
         pub fn publish_first_free(
