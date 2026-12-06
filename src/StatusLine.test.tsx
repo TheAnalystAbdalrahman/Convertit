@@ -127,3 +127,19 @@ test('a text already read out is not read again when only its urgency changes', 
   show('Done: 3 converted.', true);
   assert.strictEqual(region().firstElementChild, first);
 });
+
+test('an ending first shown as progress is read out at once when it becomes urgent', () => {
+  show('clip.mp4: the drive is full.', true);
+  const first = region().firstElementChild;
+  // A retry: the file fails before the batch ends, so its message is still progress.
+  show('Reading clip.mp4…');
+  show('clip.mp4: the drive is full.');
+  assert.strictEqual(region().firstElementChild, first);
+  // The batch ends: the same text, now urgent, is read out without waiting.
+  show('clip.mp4: the drive is full.', true);
+  assert.notStrictEqual(region().firstElementChild, first);
+  assert.equal(spoken(), 'clip.mp4: the drive is full.');
+  const second = region().firstElementChild;
+  wait(SPOKEN_INTERVAL_MS * 2);
+  assert.strictEqual(region().firstElementChild, second);
+});

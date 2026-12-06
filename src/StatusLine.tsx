@@ -22,16 +22,22 @@ export function useSpoken(text: string, urgent: boolean, interval = SPOKEN_INTER
   const last = useRef(Number.NEGATIVE_INFINITY);
   const said = useRef('');
   const previous = useRef<string | null>(null);
+  // Whether the text now shown has been read out, or has nothing to say.
+  const heard = useRef(true);
   useEffect(() => {
-    const changed = previous.current !== text;
-    previous.current = text;
-    // Nothing new: only `urgent` changed after this text was read out, or there is still nothing
-    // to say.
-    if (said.current === text && (!changed || text === '')) return;
+    if (previous.current !== text) {
+      previous.current = text;
+      // Each new text is read out, even one read out before another came between.
+      heard.current = text === '' && said.current === '';
+    }
+    // Only `urgent` changed, after this text was read out. A text still waiting, such as an
+    // ending first shown as progress and then made urgent, goes on to be read out now.
+    if (heard.current) return;
     const speak = () => {
       // Emptying the region says nothing, so it does not hold back the next status.
       if (text !== '') last.current = Date.now();
       said.current = text;
+      heard.current = true;
       setSpoken((current) => ({ text, key: current.key + 1 }));
     };
     const wait = urgent ? 0 : last.current + interval - Date.now();
