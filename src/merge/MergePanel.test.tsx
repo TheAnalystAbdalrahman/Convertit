@@ -177,3 +177,44 @@ test('Merge waits until every file in the order has been read', () => {
   click('Leave b.m4a out');
   assert.isFalse(button('Merge')!.disabled);
 });
+
+test('keyboard focus stays in the list when rows move or are left out', () => {
+  render({ names: ['a.m4a', 'b.m4a', 'c.m4a', 'd.m4a'] });
+  const press = (label: string) => {
+    button(label)!.focus();
+    click(label);
+    return document.activeElement?.getAttribute('aria-label') ?? document.activeElement?.textContent;
+  };
+  // Up and Down follow the moved file; at the end of the list, the other direction takes over.
+  assert.equal(press('Move c.m4a up'), 'Move c.m4a up');
+  assert.equal(press('Move c.m4a up'), 'Move c.m4a down');
+  assert.equal(press('Move b.m4a down'), 'Move b.m4a up');
+  // Leave out moves to the next row, or the previous one at the end.
+  assert.equal(press('Leave a.m4a out'), 'Leave d.m4a out');
+  assert.equal(press('Leave b.m4a out'), 'Leave d.m4a out');
+  assert.deepEqual(order(), ['c.m4a', 'd.m4a']);
+  // Using all files again returns focus to the list.
+  assert.equal(press('Use all files again'), 'Merge order, 4 files');
+});
+
+test('leaving every file out moves focus to Use all files again, and other updates leave focus alone', async () => {
+  invoke.mockImplementation(async (command: string) => (command === 'start_merge' ? 6 : undefined));
+  render({ names: ['a.m4a', 'b.m4a'] });
+  button('Leave a.m4a out')!.focus();
+  click('Leave a.m4a out');
+  assert.equal(document.activeElement?.getAttribute('aria-label'), 'Leave b.m4a out');
+  click('Leave b.m4a out');
+  assert.equal(document.activeElement?.textContent, 'Use all files again');
+  click('Use all files again');
+  assert.equal(document.activeElement?.getAttribute('aria-label'), 'Merge order, 2 files');
+
+  // A control outside the panel keeps focus through a merge and a new selection.
+  const outside = document.createElement('button');
+  document.body.append(outside);
+  outside.focus();
+  await act(async () => button('Merge')!.click());
+  send({ kind: 'finished', name: 'a joined.m4a' });
+  render({ selection: 2, names: ['x.mp4', 'y.mp4'] });
+  assert.equal(document.activeElement, outside);
+  outside.remove();
+});
