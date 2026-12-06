@@ -20,6 +20,9 @@ mod output_file;
 mod output_path;
 mod rename_preview;
 mod rename_session;
+// The Rename page applies and undoes batches through this module in the next PR (#13).
+#[cfg_attr(not(test), allow(dead_code))]
+mod rename_apply;
 
 const MAIN_WINDOW: &str = "main";
 const BUSY: &str = "Wait until the file dialog is closed and earlier files have been checked.";

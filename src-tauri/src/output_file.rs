@@ -408,6 +408,11 @@ mod imp {
     }
 }
 
+/// Handle-level helpers the rename journal (#13) shares: a folder handle, a file's
+/// identity, and a rename inside a folder that never replaces an existing name.
+#[cfg(windows)]
+pub(crate) use imp::{file_identity, open_directory, rename_no_replace};
+
 #[cfg(windows)]
 mod imp {
     use super::{
@@ -681,7 +686,7 @@ mod imp {
 
     /// A folder handle usable as `FILE_RENAME_INFO.RootDirectory`. `FILE_TRAVERSE` lets
     /// relative opens go through it. Like attributes, it never takes part in sharing checks.
-    pub(super) fn open_directory(path: &Path) -> io::Result<File> {
+    pub(crate) fn open_directory(path: &Path) -> io::Result<File> {
         OpenOptions::new()
             .access_mode(FILE_TRAVERSE | FILE_READ_ATTRIBUTES)
             .share_mode(SHARE_ALL)
@@ -691,6 +696,12 @@ mod imp {
 
     pub(super) fn path_id(path: &Path, flags: u32) -> io::Result<FileId> {
         query(&open_attributes(path, flags)?, FileIdInfo)
+    }
+
+    /// The volume serial number and 128-bit file ID of the object behind `file`.
+    pub(crate) fn file_identity(file: &File) -> io::Result<(u64, [u8; 16])> {
+        let id: FileId = query(file, FileIdInfo)?;
+        Ok((id.volume, id.file))
     }
 
     /// Reads one fixed-size `FILE_*_INFO` record. `T` must be one of the `repr(C)` mirrors
@@ -731,7 +742,7 @@ mod imp {
     /// never resolved as a path, so the process's current folder plays no part.
     /// `ReplaceIfExists` is FALSE, so an existing target, including a case-only match,
     /// gives `ERROR_ALREADY_EXISTS`. A target on another volume fails instead of copying.
-    pub(super) fn rename_no_replace(file: &File, root: &File, target: &[u16]) -> io::Result<()> {
+    pub(crate) fn rename_no_replace(file: &File, root: &File, target: &[u16]) -> io::Result<()> {
         super::check_component(target).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
         let name_offset = offset_of!(RenameInfo, file_name);
         // The header, the name and a terminating NUL that `FileNameLength` does not count.
