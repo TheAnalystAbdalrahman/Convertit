@@ -90,12 +90,15 @@ export function JobHistory({
 
   async function clear() {
     setError('');
+    let failed = '';
     try {
       await invoke<number>('clear_finished_jobs');
     } catch (failure) {
-      setError(errorText(failure, 'The job history could not be cleared.'));
+      failed = errorText(failure, 'The job history could not be cleared.');
     }
-    void load();
+    // Reloading clears the error, so a failure is shown after it.
+    await load();
+    if (failed) setError(failed);
   }
 
   if (!desktop) return null;
@@ -145,7 +148,7 @@ export function JobHistory({
         <button
           type="button"
           className="btn btn-quiet"
-          disabled={running || !hasFinished(view)}
+          disabled={running || !(hasFinished(view) || view?.notice)}
           onClick={() => void clear()}
         >
           Clear finished

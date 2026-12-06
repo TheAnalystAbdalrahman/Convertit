@@ -132,6 +132,23 @@ test('Clear finished clears and reloads, and a new ending reloads too', async ()
   assert.strictEqual(invoke.mock.calls.filter(([command]) => command === 'list_jobs').length, loads + 1);
 });
 
+test('a Clear that fails keeps its message after the list reloads', async () => {
+  invoke.mockImplementation(async (command: string) => {
+    if (command === 'list_jobs') return { notice: null, jobs: [job({})] };
+    throw 'The job history could not be saved (StorageFull).';
+  });
+  await render();
+  await act(async () => button('Clear finished')!.click());
+  assert.include(container.querySelector('[role="alert"]')?.textContent, 'could not be saved');
+  assert.strictEqual(rows().length, 1);
+});
+
+test('a notice alone can be cleared', async () => {
+  answer({ notice: 'An earlier job history could not be read, so it was set aside.', jobs: [] }, () => 0);
+  await render();
+  assert.notOk(button('Clear finished')?.disabled);
+});
+
 test('a history that cannot be read reports it', async () => {
   invoke.mockRejectedValue('Another Convertit window is converting files. Close it to convert here.');
   await render();
