@@ -19,6 +19,11 @@ import {
 } from './model';
 
 type RenamePick = { kind: 'chosen'; count: number; skipped: string | null } | { kind: 'cancelled' };
+/** `undo`: how many files the batch that can be undone renamed. */
+type RenameStatus = { undo: number | null; recovery: string | null };
+type UndoOutput = { restored: number; skipped: string[] };
+
+const files = (count: number) => `${count} file${count === 1 ? '' : 's'}`;
 
 const ROW_HEIGHT = 32;
 const VIEWPORT_HEIGHT = 320;
@@ -270,8 +275,28 @@ export function RenameWorkspace({ desktop, visible = true }: { desktop: boolean;
     desktop ? 'No files chosen.' : 'Open the desktop app to choose files.',
   );
   const [preview, setPreview] = useState<Preview | null>(null);
+  // The rules the shown preview was built from: Rename files applies only those.
+  const [previewRules, setPreviewRules] = useState<RuleDraft[] | null>(null);
   const [previewError, setPreviewError] = useState('');
   const request = useRef(0);
+  const [busy, setBusy] = useState<'applying' | 'undoing' | null>(null);
+  const [undoCount, setUndoCount] = useState<number | null>(null);
+  const [outcome, setOutcome] = useState('');
+  const [skipped, setSkipped] = useState<string[]>([]);
+
+  async function refreshStatus(first: boolean) {
+    try {
+      const status = await invoke<RenameStatus>('rename_status');
+      setUndoCount(status.undo ?? null);
+      if (first && status.recovery) setOutcome(status.recovery);
+    } catch {
+      setUndoCount(null);
+    }
+  }
+
+  useEffect(() => {
+    if (desktop) void refreshStatus(true);
+  }, [desktop]);
 
   // Rebuild the preview shortly after the rules or the selection change. Older answers that
   // arrive late are ignored, so the table always matches the latest rules.
@@ -283,6 +308,7 @@ export function RenameWorkspace({ desktop, visible = true }: { desktop: boolean;
         .then((result) => {
           if (id !== request.current) return;
           setPreview(result);
+          setPreviewRules(rules);
           setPreviewError('');
         })
         .catch((error) => {
@@ -306,9 +332,10 @@ export function RenameWorkspace({ desktop, visible = true }: { desktop: boolean;
           selectionVersion ? 'Dialog cancelled. Previous files kept.' : 'Dialog cancelled. No files chosen.',
         );
       } else {
-        const files = `${outcome.count} file${outcome.count === 1 ? '' : 's'}`;
-        setStatus(`${files} chosen.${outcome.skipped ? ` ${outcome.skipped}.` : ''}`);
-        // The old rows describe other files: hide them until the new preview arrives.
+        setStatus(`${files(outcome.count)} chosen.${outcome.skipped ? ` ${outcome.skipped}.` : ''}`);
+        // The old rows describe other files: hide them until the new preview arrives, and
+        // ignore any answer still on its way for them.
+        request.current += 1;
         setPreview(null);
         setPreviewError('');
         setSelectionVersion((version) => version + 1);
@@ -318,6 +345,55 @@ export function RenameWorkspace({ desktop, visible = true }: { desktop: boolean;
       setStatus(`${errorText(error, 'Could not choose files.')}${kept}`);
     } finally {
       setPicking(false);
+    }
+  }
+
+  /** Builds the preview again: names on disk changed. */
+  function reloadPreview() {
+    request.current += 1;
+    setPreview(null);
+    setSelectionVersion((version) => version + 1);
+  }
+
+  async function applyRenames() {
+    if (busy || picking || !previewRules || !preview) return;
+    setBusy('applying');
+    setOutcome('Renaming…');
+    setSkipped([]);
+    try {
+      const renamed = await invoke<number>('apply_renames', {
+        rules: previewRules,
+        version: preview.version,
+      });
+      setOutcome(`Renamed ${files(renamed)}. You can undo this.`);
+    } catch (error) {
+      setOutcome(errorText(error, 'The files could not be renamed.'));
+    } finally {
+      setBusy(null);
+      reloadPreview();
+      await refreshStatus(false);
+    }
+  }
+
+  async function undoRenames() {
+    if (busy || picking) return;
+    setBusy('undoing');
+    setOutcome('Putting the old names back…');
+    setSkipped([]);
+    try {
+      const report = await invoke<UndoOutput>('undo_renames');
+      const kept = report.skipped.length;
+      setOutcome(
+        `Gave ${files(report.restored)} ${report.restored === 1 ? 'its' : 'their'} old name back.` +
+          (kept ? ` ${files(kept)} kept the new name:` : ''),
+      );
+      setSkipped(report.skipped);
+    } catch (error) {
+      setOutcome(errorText(error, 'The rename could not be undone.'));
+    } finally {
+      setBusy(null);
+      if (selectionVersion) reloadPreview();
+      await refreshStatus(false);
     }
   }
 
@@ -343,7 +419,7 @@ export function RenameWorkspace({ desktop, visible = true }: { desktop: boolean;
           <button
             type="button"
             className="btn"
-            disabled={!desktop || picking}
+            disabled={!desktop || picking || busy !== null}
             onClick={() => void chooseFiles()}
           >
             {picking ? 'Choosing…' : 'Choose files'}
@@ -440,11 +516,38 @@ export function RenameWorkspace({ desktop, visible = true }: { desktop: boolean;
           <PreviewTable key={selectionVersion} preview={preview} visible={visible} />
         )}
         <div className="row">
-          <button type="button" className="btn" disabled>
-            Rename files
+          <button
+            type="button"
+            className="btn"
+            disabled={
+              !desktop || picking || busy !== null || !preview?.canApply || previewRules !== rules
+            }
+            onClick={() => void applyRenames()}
+          >
+            {busy === 'applying' ? 'Renaming…' : 'Rename files'}
           </button>
+          {undoCount !== null && (
+            <button
+              type="button"
+              className="btn btn-quiet"
+              disabled={busy !== null || picking}
+              onClick={() => void undoRenames()}
+            >
+              {busy === 'undoing' ? 'Undoing…' : `Undo last rename (${files(undoCount)})`}
+            </button>
+          )}
           <p className="hint">{applyHint(preview)}</p>
         </div>
+        <p role="status" className="rename-outcome">
+          {outcome}
+        </p>
+        {skipped.length > 0 && (
+          <ul className="skipped">
+            {skipped.map((line, index) => (
+              <li key={index}>{line}</li>
+            ))}
+          </ul>
+        )}
       </section>
     </div>
   );

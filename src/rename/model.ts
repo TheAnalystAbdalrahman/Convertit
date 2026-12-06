@@ -63,6 +63,8 @@ export interface Preview {
   rows: PreviewRow[];
   canApply: boolean;
   unlistedFolders: number;
+  /** The version of the native selection this preview describes. */
+  version: number;
 }
 
 export const STATUS_LABELS: Record<RowStatus, string> = {
@@ -162,5 +164,5 @@ export function applyHint(preview: Preview | null): string {
       return 'No name changes yet. Add or edit a rule.';
     }
   }
-  return 'Applying renames, with undo, arrives in the next update. This preview changes nothing.';
+  return 'Only names change, never contents. You can undo the last rename.';
 }

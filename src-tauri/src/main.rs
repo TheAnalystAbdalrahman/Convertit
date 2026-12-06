@@ -21,11 +21,9 @@ mod media_inspect;
 mod media_probe;
 mod output_file;
 mod output_path;
+mod rename_apply;
 mod rename_preview;
 mod rename_session;
-// The Rename page applies and undoes batches through this module in the next PR (#13).
-#[cfg_attr(not(test), allow(dead_code))]
-mod rename_apply;
 
 const MAIN_WINDOW: &str = "main";
 const BUSY: &str = "Wait until the file dialog is closed and earlier files have been checked.";
@@ -721,6 +719,12 @@ fn main() -> Result<(), tauri::Error> {
         .manage(media_inspect::EngineCache::default())
         .manage(convert_job::ActiveJob::default())
         .manage(LastOutput::default())
+        .setup(|app| {
+            // Settles any rename a crash interrupted before the page can start another.
+            let journal = app.path().app_local_data_dir()?.join("rename-journal");
+            app.manage(rename_session::RenameJournal::open(journal));
+            Ok(())
+        })
         .on_window_event(on_window_event)
         .invoke_handler(tauri::generate_handler![
             get_app_info,
@@ -729,6 +733,9 @@ fn main() -> Result<(), tauri::Error> {
             watch_input_drops,
             rename_session::choose_rename_files,
             rename_session::preview_renames,
+            rename_session::rename_status,
+            rename_session::apply_renames,
+            rename_session::undo_renames,
             inspect_inputs,
             start_conversion,
             cancel_conversion,

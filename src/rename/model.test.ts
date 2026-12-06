@@ -81,6 +81,7 @@ test('the apply hint explains the real reason renaming is blocked', () => {
     rows,
     canApply: false,
     unlistedFolders,
+    version: 1,
   });
   assert.strictEqual(applyHint(preview([row('unchanged')])), 'No name changes yet. Add or edit a rule.');
   assert.strictEqual(
@@ -91,6 +92,6 @@ test('the apply hint explains the real reason renaming is blocked', () => {
     applyHint(preview([row('ready')], 1)),
     'Renaming is blocked until every folder can be checked.',
   );
-  assert.match(applyHint(null), /next update/);
-  assert.match(applyHint({ rows: [row('ready')], canApply: true, unlistedFolders: 0 }), /next update/);
+  assert.match(applyHint(null), /undo the last rename/);
+  assert.match(applyHint({ rows: [row('ready')], canApply: true, unlistedFolders: 0, version: 1 }), /Only names change/);
 });

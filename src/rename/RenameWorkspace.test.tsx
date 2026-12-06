@@ -40,6 +40,7 @@ function preview(list: PreviewRow[], unlistedFolders = 0): Preview {
     rows: list,
     canApply: unlistedFolders === 0 && list.some((row) => row.status === 'ready'),
     unlistedFolders,
+    version: 4,
   };
 }
 
@@ -175,4 +176,105 @@ test('a failed first pick does not claim earlier files were kept', async () => {
   await act(async () => button.click());
   assert.ok(container.textContent?.includes('1 not on a local drive.'));
   assert.ok(!container.textContent?.includes('Previous files kept'));
+});
+
+const buttonNamed = (label: string) =>
+  [...container.querySelectorAll('button')].find((item) => item.textContent === label);
+const outcome = () => container.querySelector('.rename-outcome')?.textContent;
+
+/** Answers each command like Rust would; `status` is what rename_status reports. */
+function backend(answers: Record<string, unknown>) {
+  invoke.mockImplementation(async (command: string) => {
+    const answer = answers[command];
+    if (answer instanceof Error) throw answer.message;
+    return answer;
+  });
+}
+
+test('Rename files applies the previewed rules, then offers Undo', async () => {
+  const status = { undo: null as number | null, recovery: null };
+  backend({
+    rename_status: status,
+    choose_rename_files: { kind: 'chosen', count: 2, skipped: null },
+    preview_renames: preview(rows(2)),
+    apply_renames: 2,
+  });
+  act(() => root.render(<RenameWorkspace desktop />));
+  await choose(preview(rows(2)));
+  backend({ rename_status: { undo: 2, recovery: null }, preview_renames: preview(rows(2)), apply_renames: 2 });
+  await act(async () => buttonNamed('Rename files')!.click());
+  const applied = invoke.mock.calls.find((call) => call[0] === 'apply_renames')!;
+  assert.deepEqual(applied[1].rules[0].kind, 'replace');
+  assert.strictEqual(applied[1].version, 4);
+  assert.strictEqual(outcome(), 'Renamed 2 files. You can undo this.');
+  assert.ok(buttonNamed('Undo last rename (2 files)'));
+});
+
+test('Undo reports the files that kept their new names', async () => {
+  backend({
+    rename_status: { undo: 3, recovery: null },
+    undo_renames: { restored: 2, skipped: ['"b.txt" was edited after the rename.'] },
+  });
+  act(() => root.render(<RenameWorkspace desktop />));
+  await settle();
+  backend({
+    rename_status: { undo: null, recovery: null },
+    undo_renames: { restored: 2, skipped: ['"b.txt" was edited after the rename.'] },
+  });
+  await act(async () => buttonNamed('Undo last rename (3 files)')!.click());
+  assert.strictEqual(outcome(), 'Gave 2 files their old name back. 1 file kept the new name:');
+  assert.include(container.querySelector('.skipped')?.textContent, 'was edited after the rename');
+  assert.strictEqual(
+    [...container.querySelectorAll('button')].some((item) => item.textContent?.startsWith('Undo')),
+    false,
+  );
+});
+
+test('what startup recovery did is shown once', async () => {
+  backend({
+    rename_status: { undo: null, recovery: 'A rename or undo was interrupted last time.' },
+  });
+  act(() => root.render(<RenameWorkspace desktop />));
+  await settle();
+  assert.strictEqual(outcome(), 'A rename or undo was interrupted last time.');
+});
+
+test('Rename files waits until the preview matches the rules', async () => {
+  backend({ rename_status: { undo: null, recovery: null } });
+  act(() => root.render(<RenameWorkspace desktop />));
+  await choose(preview(rows(2)));
+  assert.notOk(buttonNamed('Rename files')!.disabled);
+  const find = container.querySelector<HTMLInputElement>('.rule input[type="text"]')!;
+  act(() => {
+    const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!;
+    setter.call(find, 'IMG');
+    find.dispatchEvent(new Event('input', { bubbles: true }));
+  });
+  assert.ok(buttonNamed('Rename files')!.disabled);
+  await settle();
+  assert.notOk(buttonNamed('Rename files')!.disabled);
+});
+
+test('Rename files is off while new files are being chosen', async () => {
+  backend({ rename_status: { undo: null, recovery: null } });
+  act(() => root.render(<RenameWorkspace desktop />));
+  await choose(preview(rows(2)));
+  assert.notOk(buttonNamed('Rename files')!.disabled);
+  invoke.mockImplementation((command: string) =>
+    command === 'choose_rename_files' ? new Promise(() => {}) : Promise.resolve(null),
+  );
+  await act(async () => buttonNamed('Choose files')!.click());
+  assert.ok(buttonNamed('Rename files')!.disabled);
+});
+
+test('Undo is off while new files are being chosen', async () => {
+  backend({ rename_status: { undo: 2, recovery: null } });
+  act(() => root.render(<RenameWorkspace desktop />));
+  await settle();
+  assert.notOk(buttonNamed('Undo last rename (2 files)')!.disabled);
+  invoke.mockImplementation((command: string) =>
+    command === 'choose_rename_files' ? new Promise(() => {}) : Promise.resolve(null),
+  );
+  await act(async () => buttonNamed('Choose files')!.click());
+  assert.ok(buttonNamed('Undo last rename (2 files)')!.disabled);
 });
