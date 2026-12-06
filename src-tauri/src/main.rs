@@ -534,9 +534,18 @@ fn reveal_in_explorer(path: &std::path::Path) -> std::io::Result<()> {
     let windows =
         std::env::var_os("SystemRoot").map_or_else(|| PathBuf::from(r"C:\Windows"), PathBuf::from);
     let target = explorer_target(path).ok_or(std::io::ErrorKind::InvalidInput)?;
-    std::process::Command::new(windows.join("explorer.exe"))
-        .raw_arg(format!("/select,\"{target}\""))
+    let explorer = || {
+        let mut command = std::process::Command::new(windows.join("explorer.exe"));
+        command.raw_arg(format!("/select,\"{target}\""));
+        command
+    };
+    // Explorer leaves the job that ends engines with Convertit, so closing Convertit never
+    // closes the user's Explorer window. A job Convertit was started in may forbid leaving;
+    // Explorer then starts as usual.
+    explorer()
+        .creation_flags(windows_sys::Win32::System::Threading::CREATE_BREAKAWAY_FROM_JOB)
         .spawn()
+        .or_else(|_| explorer().spawn())
         .map(drop)
 }
 

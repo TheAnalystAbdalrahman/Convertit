@@ -10,8 +10,14 @@
 //! The runner supervises one process: the direct child it starts. It is meant for engines
 //! that start no processes of their own. That is the expected behaviour of FFprobe and FFmpeg
 //! with Convertit's fixed arguments, but it must still be confirmed with the approved builds.
-//! Containing a process tree needs a Job Object in place before the engine's first
-//! instruction. That is a separate change.
+//!
+//! Before the first engine starts, Convertit puts itself in a Job Object that ends every
+//! process in it when the job's last handle closes. Only Convertit holds that handle, for its
+//! whole life. A process created from inside a job joins it as part of being created, so
+//! every engine is in the job from its first instruction, and ends when Convertit ends, even
+//! in a crash. An engine therefore never writes an output after the app that recorded it is
+//! gone. Processes started with `CREATE_BREAKAWAY_FROM_JOB`, such as File Explorer for "Show
+//! in folder", stay out. If Convertit cannot join such a job, no engine is started.
 //!
 //! # Time
 //!
@@ -51,11 +57,10 @@
 //!
 //! # Not provided
 //!
-//! - A descendant of the engine is not stopped. If one keeps a pipe open, the run cannot
-//!   reach end of file and ends as [`RunError::TimedOut`]. Cleanup still closes the read
-//!   end, so the descendant then sees a broken pipe. Nothing of the run is left waiting on
-//!   it.
-//! - If Convertit itself ends mid-run, the engine keeps running until it exits on its own.
+//! - A descendant of the engine is not stopped when its run ends, only when Convertit does.
+//!   If one keeps a pipe open, the run cannot reach end of file and ends as
+//!   [`RunError::TimedOut`]. Cleanup still closes the read end, so the descendant then sees a
+//!   broken pipe. Nothing of the run is left waiting on it.
 
 use std::ffi::OsString;
 use std::fmt;
@@ -329,6 +334,7 @@ mod native {
     use std::path::Path;
     use std::process::{Child, Command, ExitStatus, Stdio};
     use std::ptr;
+    use std::sync::OnceLock;
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::thread;
     use std::time::Instant;
@@ -339,11 +345,16 @@ mod native {
     use windows_sys::Win32::Storage::FileSystem::{
         CreateFileW, FILE_FLAG_FIRST_PIPE_INSTANCE, OPEN_EXISTING, PIPE_ACCESS_INBOUND, ReadFile,
     };
+    use windows_sys::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_BREAKAWAY_OK,
+        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+        JobObjectExtendedLimitInformation, SetInformationJobObject,
+    };
     use windows_sys::Win32::System::Pipes::{
         CreateNamedPipeW, PIPE_NOWAIT, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS,
         PIPE_TYPE_BYTE,
     };
-    use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
+    use windows_sys::Win32::System::Threading::{CREATE_NO_WINDOW, GetCurrentProcess};
 
     /// The most read from one pipe in one pass.
     const READ_CHUNK: usize = 8 * 1024;
@@ -356,6 +367,7 @@ mod native {
         limits: &Limits,
         watch: &mut dyn Watch,
     ) -> Result<EngineOutput, RunError> {
+        contain_engines()?;
         let (stdout, stdout_writer) = OutputPipe::create(Stream::Stdout, limits.max_stdout)?;
         let (stderr, stderr_writer) = OutputPipe::create(Stream::Stderr, limits.max_stderr)?;
         let mut pipes = [stdout, stderr];
@@ -400,6 +412,47 @@ mod native {
             }
             Err(cause) => Err(clean_up(&mut child, exit.is_some(), pipes, cause)),
         }
+    }
+
+    /// Puts this process in the job that ends engines with it, once. A failure is kept, so
+    /// no engine ever starts outside the job. See "Supported process scope".
+    fn contain_engines() -> Result<(), RunError> {
+        static JOB: OnceLock<Result<OwnedHandle, io::ErrorKind>> = OnceLock::new();
+        JOB.get_or_init(|| app_job().map_err(|error| error.kind()))
+            .as_ref()
+            .map(drop)
+            .map_err(|&kind| RunError::Spawn(kind))
+    }
+
+    fn app_job() -> io::Result<OwnedHandle> {
+        // SAFETY: no security attributes and no name: a new, unnamed job whose handle
+        // cannot be inherited, so no child can keep the job alive.
+        let handle = unsafe { CreateJobObjectW(ptr::null(), ptr::null()) };
+        if handle.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: the handle was just created and nothing else owns it.
+        let job = unsafe { OwnedHandle::from_raw_handle(handle) };
+        let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+        limits.BasicLimitInformation.LimitFlags =
+            JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_BREAKAWAY_OK;
+        // SAFETY: `limits` is a complete JOBOBJECT_EXTENDED_LIMIT_INFORMATION that outlives the
+        // call, and the job handle is open.
+        let set = unsafe {
+            SetInformationJobObject(
+                job.as_raw_handle(),
+                JobObjectExtendedLimitInformation,
+                (&raw const limits).cast(),
+                size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            )
+        };
+        // SAFETY: the job handle is open; the pseudo handle of this process needs no closing.
+        if set == 0
+            || unsafe { AssignProcessToJobObject(job.as_raw_handle(), GetCurrentProcess()) } == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(job)
     }
 
     /// Waits for the engine to exit and both pipes to end, or for the first failure.
@@ -1114,6 +1167,95 @@ mod tests {
         canceller.join().unwrap();
         assert_eq!(result.unwrap_err(), RunError::Cancelled);
         assert!(started.elapsed() < Duration::from_secs(8));
+    }
+
+    const ORPHAN_HELPER: &str = "CONVERTIT_ENGINE_ORPHAN_HELPER";
+
+    /// Runs inside the process `an_engine_ends_with_the_app_that_started_it` starts and
+    /// kills. Does nothing in an ordinary test run.
+    #[test]
+    fn orphan_helper() {
+        if std::env::var_os(ORPHAN_HELPER).is_none() {
+            return;
+        }
+        /// Announces the engine's PID once its whole line has arrived.
+        struct Announce(Vec<u8>);
+        impl Watch for Announce {
+            fn stdout(&mut self, new: &[u8]) {
+                use std::io::Write;
+                let had_line = self.0.contains(&b'\n');
+                self.0.extend_from_slice(new);
+                if !had_line && let Some(end) = self.0.iter().position(|&byte| byte == b'\n') {
+                    let pid = String::from_utf8_lossy(&self.0[..end]).trim().to_string();
+                    let mut out = std::io::stdout().lock();
+                    let _ = writeln!(out, "ENGINE_PID={pid}");
+                    let _ = out.flush();
+                }
+            }
+        }
+        let _ = run_engine_watched(
+            &powershell(),
+            &args(&[
+                "-NoLogo",
+                "-NoProfile",
+                "-Command",
+                "[Console]::Out.WriteLine($PID); [Console]::Out.Flush(); Start-Sleep -Seconds 60",
+            ]),
+            &SLOW_START,
+            &mut Announce(Vec::new()),
+        );
+    }
+
+    /// An engine ends with the process that started it, even when that process is killed
+    /// and none of its cleanup runs.
+    #[test]
+    fn an_engine_ends_with_the_app_that_started_it() {
+        use std::io::{BufRead, BufReader};
+        let mut helper = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "engine_process::tests::orphan_helper",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(ORPHAN_HELPER, "1")
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let stdout = helper.stdout.take().unwrap();
+        let (sender, receiver) = std::sync::mpsc::channel();
+        thread::spawn(move || {
+            for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                // libtest may print the test's name on the same line first.
+                if let Some(pid) = line
+                    .split("ENGINE_PID=")
+                    .nth(1)
+                    .and_then(|pid| pid.trim().parse().ok())
+                {
+                    let _ = sender.send(pid);
+                }
+            }
+        });
+        let pid: u32 = match receiver.recv_timeout(Duration::from_secs(120)) {
+            Ok(pid) => pid,
+            Err(error) => {
+                let _ = helper.kill();
+                panic!("the helper reported no engine: {error}");
+            }
+        };
+        assert!(running(pid));
+        // As a crash would: TerminateProcess, so nothing in the helper cleans up.
+        helper.kill().unwrap();
+        helper.wait().unwrap();
+        let killed = Instant::now();
+        while running(pid) && killed.elapsed() < Duration::from_secs(10) {
+            thread::sleep(Duration::from_millis(100));
+        }
+        assert!(
+            !running(pid),
+            "engine {pid} outlived the app that started it"
+        );
     }
 
     /// A panicking watch still leaves no engine running.
