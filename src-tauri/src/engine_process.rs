@@ -855,6 +855,13 @@ mod tests {
         max_stderr: 64 * 1024,
     };
 
+    /// For Windows PowerShell, whose first start on a busy CI runner can take over 20 seconds.
+    /// These tests check output and cleanup, not the deadline.
+    const SLOW_START: Limits = Limits {
+        timeout: Duration::from_secs(120),
+        ..ROOMY
+    };
+
     #[test]
     fn captures_output_and_exit_status() {
         let out = run_engine(
@@ -926,7 +933,7 @@ mod tests {
         let limits = Limits {
             max_stdout: 1024 * 1024,
             max_stderr: 1024 * 1024,
-            ..ROOMY
+            ..SLOW_START
         };
         // One buffered write of 240,000 bytes per stream; far faster than a cmd echo loop.
         let powershell = cmd()
@@ -1129,7 +1136,7 @@ mod tests {
                     "-Command",
                     "[Console]::Out.WriteLine($PID); [Console]::Out.Flush(); Start-Sleep -Seconds 15",
                 ]),
-                &ROOMY,
+                &SLOW_START,
                 &mut watch,
             )
         }));
