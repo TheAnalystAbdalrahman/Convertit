@@ -706,6 +706,8 @@ pub fn undoable(store: &JournalStore) -> Option<Applied> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UndoReport {
     pub restored: usize,
+    /// Each restored file's path before and after the undo.
+    pub moved: Vec<(PathBuf, PathBuf)>,
     /// One line per file that kept its new name, and why.
     pub skipped: Vec<String>,
 }
@@ -793,6 +795,7 @@ fn undo_with(
     if restored == 0 {
         return Ok(Ok(UndoReport {
             restored,
+            moved: Vec::new(),
             skipped: report,
         }));
     }
@@ -831,8 +834,13 @@ fn undo_with(
                     hook().map_err(|_| Crashed)?;
                     // If this fails, recovery only deletes the journal.
                     let _ = store.remove(&journal.batch);
+                    let moved = undoing
+                        .iter()
+                        .map(|entry| (entry.path(Side::To), entry.path(Side::From)))
+                        .collect();
                     return Ok(Ok(UndoReport {
                         restored,
+                        moved,
                         skipped: report,
                     }));
                 }
