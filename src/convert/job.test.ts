@@ -28,6 +28,8 @@ test('blockers explain why a file cannot be converted yet', () => {
 test('events move a job from start to one ending', () => {
   let state: JobState = { stage: 'starting', name: 'a.mp4', fraction: null };
   assert.strictEqual(runningText(state), 'Reading a.mp4…');
+  // A retried merge reports merging where a conversion reports its track.
+  assert.deepEqual(advance(state, { kind: 'merging' }), { stage: 'converting', name: 'a.mp4', fraction: null });
   state = advance(state, { kind: 'started', track: 1 });
   state = advance(state, { kind: 'progress', outSeconds: 3, fraction: 0.425, done: false });
   assert.strictEqual(runningText(state), 'Converting a.mp4: 43%');
@@ -84,5 +86,6 @@ test('images take image formats, and media files take audio formats', () => {
   assert.strictEqual(blocker({ error: 'Damaged.' }, webp, null), 'Damaged.');
   assert.strictEqual(presetLabel('m4aSmall'), 'M4A, 128 kbit/s');
   assert.strictEqual(presetLabel(webp), 'WebP, small size');
+  assert.strictEqual(presetLabel('merge'), 'Merge');
   assert.strictEqual(presetLabel({ format: 'jpeg', quality: 'high' }), 'JPEG, high quality');
 });

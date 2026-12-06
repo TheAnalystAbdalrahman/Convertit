@@ -40,6 +40,7 @@ const job = (fields: Partial<HistoryJob>): HistoryJob => ({
   id: 'a',
   name: 'clip.mp4',
   preset: 'mp3',
+  also: 0,
   state: 'succeeded',
   updatedMs: 1,
   message: null,
@@ -112,6 +113,22 @@ test('a retry runs with progress and Cancel, then reloads the list', async () =>
   assert.notOk(button('Retry')?.disabled);
 });
 
+test('a merge retried from the history reports merging, then its result', async () => {
+  answer(
+    { notice: null, jobs: [job({ preset: 'merge', also: 1, state: 'cancelled', canRetry: true })] },
+    (command) => (command === 'retry_conversion' ? 5 : true),
+  );
+  await render();
+  assert.deepEqual(rows(), ['clip.mp4Merge with 1 more file · CancelledRetry']);
+  await act(async () => button('Retry')!.click());
+  act(() => sent!({ kind: 'merging' }));
+  assert.strictEqual(status(), 'Converting clip.mp4…');
+  act(() => sent!({ kind: 'progress', outSeconds: 1, fraction: 0.5, done: false }));
+  assert.strictEqual(status(), 'Converting clip.mp4: 50%');
+  await act(async () => sent!({ kind: 'finished', name: 'clip joined.mp4' }));
+  assert.strictEqual(status(), 'Saved clip joined.mp4 next to the original.');
+});
+
 test('a retry Rust refuses shows its message', async () => {
   invoke.mockImplementation(async (command: string) => {
     if (command === 'list_jobs') return { notice: null, jobs: [job({ state: 'failed', canRetry: true })] };
@@ -159,4 +176,10 @@ test('image jobs name their format and quality', () => {
   const picture = job({ name: 'photo.png', preset: { format: 'webp', quality: 'small' }, output: 'photo.webp' });
   assert.strictEqual(describeJob(picture), 'WebP, small size · Converted to photo.webp');
   assert.strictEqual(describeJob(job({ preset: 'mp3Small', state: 'failed', message: 'Damaged.' })), 'MP3, smaller · Failed. Damaged.');
+  const merged = job({ preset: 'merge', also: 2, output: 'clip joined.mp4' });
+  assert.strictEqual(describeJob(merged), 'Merge with 2 more files · Merged to clip joined.mp4');
+  assert.strictEqual(
+    describeJob(job({ preset: 'merge', also: 1, state: 'failed', output: null, message: 'Different sizes.' })),
+    'Merge with 1 more file · Failed. Different sizes.',
+  );
 });

@@ -19,8 +19,6 @@ mod job_history;
 mod job_store;
 mod media_convert;
 mod media_inspect;
-// The Merge page (#30) uses the merge job next.
-#[cfg_attr(not(test), allow(dead_code))]
 mod media_join;
 mod media_probe;
 mod output_file;
@@ -507,11 +505,63 @@ fn start_conversion(
         slot,
         Plan::New {
             source,
+            also: Vec::new(),
             preset: preset.into(),
             track,
         },
         channel,
     )
+}
+
+/// Merges the files at `order` of selection `generation`, in that order, into one file
+/// next to the first, without re-encoding (#30). Returns the job's ID, which Cancel names,
+/// like [`start_conversion`]. The job checks that the files can be merged before it writes
+/// anything, and its ending says why it could not.
+#[tauri::command]
+fn start_merge(
+    window: tauri::WebviewWindow,
+    generation: u64,
+    order: Vec<usize>,
+    channel: Channel<ConvertEvent>,
+    selection: tauri::State<'_, InputSelection>,
+    jobs: tauri::State<'_, convert_job::ActiveJob>,
+) -> Result<u64, String> {
+    if window.label() != MAIN_WINDOW {
+        return Err("Merging is only available in the main window.".into());
+    }
+    let mut sources = merge_sources(&selection, generation, &order)?;
+    let source = sources.remove(0);
+    let slot = jobs.begin(1)?;
+    spawn_job(
+        window,
+        slot,
+        Plan::New {
+            source,
+            also: sources,
+            preset: job_store::JobPreset::Merge(job_store::MergePreset::Merge),
+            track: None,
+        },
+        channel,
+    )
+}
+
+/// The files to merge, in order. A file may appear more than once; fewer than two files
+/// or more than [`media_join::MAX_JOIN_FILES`] are refused.
+fn merge_sources(
+    selection: &InputSelection,
+    generation: u64,
+    order: &[usize],
+) -> Result<Vec<PathBuf>, String> {
+    if order.len() < 2 {
+        return Err(media_join::JoinError::TooFew.to_string());
+    }
+    if order.len() > media_join::MAX_JOIN_FILES {
+        return Err(media_join::JoinError::TooMany.to_string());
+    }
+    order
+        .iter()
+        .map(|&index| selection.source(index, generation).map_err(String::from))
+        .collect()
 }
 
 /// Converts recorded job `record` again, if it failed, was cancelled or was interrupted and
@@ -531,10 +581,12 @@ fn retry_conversion(
     spawn_job(window, slot, Plan::Retry(record), channel)
 }
 
-/// What a conversion runs: a new job for a chosen file, or a recorded one again.
+/// What a conversion runs: a new job for a chosen file, or a recorded one again. A merge
+/// joins `also` after `source`; other jobs leave it empty.
 enum Plan {
     New {
         source: PathBuf,
+        also: Vec<PathBuf>,
         preset: job_store::JobPreset,
         track: Option<u32>,
     },
@@ -586,10 +638,11 @@ fn convert_one(
     }
     let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let history = app.state::<job_history::JobHistory>();
-        let (record, source, preset, track) = record_start(&history, plan)?;
+        let (record, source, also, preset, track) = record_start(&history, plan)?;
         let end = run_preset(
             preset,
             &source,
+            &also,
             track,
             cancel,
             &mut |reserved| {
@@ -619,10 +672,14 @@ fn convert_one(
 }
 
 /// Converts `source` with `preset`: audio with the media engine, which `engine` finds,
-/// and images without it. `track` applies to audio only; images report no progress.
+/// and images without it. `track` applies to audio only; images report no progress. A
+/// merge joins `also` after `source`, also with the media engine.
+// Each part of a job is passed separately.
+#[allow(clippy::too_many_arguments)]
 fn run_preset(
     preset: job_store::JobPreset,
     source: &std::path::Path,
+    also: &[PathBuf],
     track: Option<u32>,
     cancel: &AtomicBool,
     reserved: &mut dyn FnMut(&output_file::ReservedOutput) -> Result<(), String>,
@@ -642,6 +699,18 @@ fn run_preset(
         job_store::JobPreset::Image(preset) => {
             image_convert::run_image_job(source, preset, cancel, reserved)
         }
+        job_store::JobPreset::Merge(_) => match engine() {
+            Ok(engine) => {
+                let sources: Vec<PathBuf> = std::iter::once(source.to_path_buf())
+                    .chain(also.iter().cloned())
+                    .collect();
+                convert_job::run_join(&engine, &sources, cancel, reserved, report)
+            }
+            Err(message) => convert_job::JobEnd::Failed {
+                message,
+                cleaned: true,
+            },
+        },
     }
 }
 
@@ -708,7 +777,7 @@ fn start_batch(
     if window.label() != MAIN_WINDOW {
         return Err("Conversion is only available in the main window.".into());
     }
-    let sources = batch_sources(&selection, generation, &items)?;
+    let sources = batch_sources(&selection, generation, &items, preset)?;
     let slot = jobs.begin(items.len())?;
     let id = slot.id;
     if let Ok(mut latest) = outputs.0.lock() {
@@ -726,6 +795,7 @@ fn start_batch(
                 };
                 let plan = Plan::New {
                     source: sources[item].clone(),
+                    also: Vec::new(),
                     preset,
                     track: items[item].track,
                 };
@@ -763,12 +833,17 @@ fn start_batch(
 }
 
 /// The source of each item, in order. Refuses an empty or oversized batch, a file named
-/// twice, and items of a selection other than `generation`.
+/// twice, items of a selection other than `generation`, and a merge, which joins several
+/// files into one job.
 fn batch_sources(
     selection: &InputSelection,
     generation: u64,
     items: &[BatchItem],
+    preset: job_store::JobPreset,
 ) -> Result<Vec<PathBuf>, String> {
+    if matches!(preset, job_store::JobPreset::Merge(_)) {
+        return Err("Files are merged from the Merge page, not converted as a batch.".into());
+    }
     if items.is_empty() {
         return Err("Choose at least one file to convert.".into());
     }
@@ -827,34 +902,61 @@ fn show_batch_output(
     reveal_in_explorer(&path).map_err(|_| "File Explorer could not be opened.".to_string())
 }
 
+/// What [`record_start`] recorded: the job's ID, its source and the files a merge joins
+/// after it, and how to convert them.
+type Started = (
+    String,
+    PathBuf,
+    Vec<PathBuf>,
+    job_store::JobPreset,
+    Option<u32>,
+);
+
 /// Records `plan` as a running job: a new one, or a recorded one queued again after its
-/// source was checked. Returns the job's ID and what to convert. Nothing runs unless this
+/// sources were checked. Returns the job's ID and what to convert. Nothing runs unless this
 /// worked.
-fn record_start(
-    history: &job_history::JobHistory,
-    plan: Plan,
-) -> Result<(String, PathBuf, job_store::JobPreset, Option<u32>), String> {
+fn record_start(history: &job_history::JobHistory, plan: Plan) -> Result<Started, String> {
     use job_store::JobState::Running;
     match plan {
         Plan::New {
             source,
+            also,
             preset,
             track,
         } => {
             let fingerprint = job_store::Fingerprint::of(&source).map_err(|_| {
                 "The file could not be read. Check it and convert again.".to_string()
             })?;
+            let joined = also
+                .iter()
+                .map(|path| {
+                    job_store::Fingerprint::of(path).map_err(|_| {
+                        let name = path.file_name().unwrap_or_default().to_string_lossy();
+                        format!("\"{name}\" could not be read. Check it and merge again.")
+                    })
+                })
+                .collect::<Result<Vec<_>, _>>()?;
             history.with(|store| {
-                let id = store.queue(fingerprint, preset, track)?;
+                let id = match preset {
+                    job_store::JobPreset::Merge(_) => store.queue_merge(fingerprint, joined)?,
+                    _ => store.queue(fingerprint, preset, track)?,
+                };
                 store.transition(&id, Running, Default::default())?;
-                Ok((id, source, preset, track))
+                Ok((id, source, also, preset, track))
             })
         }
         Plan::Retry(id) => history.with(|store| {
             store.retry(&id)?;
             store.transition(&id, Running, Default::default())?;
             let job = store.get(&id).ok_or(job_store::JobError::UnknownJob)?;
-            Ok((id.clone(), job.source.path.clone(), job.preset, job.track))
+            let also = job.also.iter().map(|joined| joined.path.clone()).collect();
+            Ok((
+                id.clone(),
+                job.source.path.clone(),
+                also,
+                job.preset,
+                job.track,
+            ))
         }),
     }
 }
@@ -1139,6 +1241,7 @@ fn main() -> Result<(), tauri::Error> {
             rename_session::undo_renames,
             inspect_inputs,
             start_conversion,
+            start_merge,
             retry_conversion,
             conversion_limits,
             start_batch,
@@ -1181,6 +1284,7 @@ mod tests {
         let end = run_preset(
             preset,
             &source,
+            &[],
             None,
             &AtomicBool::new(false),
             &mut |_| Ok(()),
@@ -1194,6 +1298,23 @@ mod tests {
         let end = run_preset(
             media_convert::Preset::Mp3.into(),
             &source,
+            &[],
+            None,
+            &AtomicBool::new(false),
+            &mut |_| Ok(()),
+            &mut |_| {},
+            &|| Err("The media engine is missing.".into()),
+        );
+        assert!(matches!(
+            end,
+            convert_job::JobEnd::Failed { ref message, cleaned: true }
+                if message == "The media engine is missing."
+        ));
+        // A merge needs the media engine too.
+        let end = run_preset(
+            job_store::JobPreset::Merge(job_store::MergePreset::Merge),
+            &source,
+            std::slice::from_ref(&source),
             None,
             &AtomicBool::new(false),
             &mut |_| Ok(()),
@@ -1404,6 +1525,8 @@ mod tests {
         assert!(refused.contains("chosen files changed"), "{refused}");
     }
 
+    const MP3: job_store::JobPreset = job_store::JobPreset::Media(media_convert::Preset::Mp3);
+
     #[test]
     fn a_batch_names_each_chosen_file_once_from_one_selection() {
         let selection = in_convert();
@@ -1422,11 +1545,11 @@ mod tests {
                 .collect()
         };
         assert_eq!(
-            batch_sources(&selection, generation, &items(&[2, 0])),
+            batch_sources(&selection, generation, &items(&[2, 0]), MP3),
             Ok(vec![PathBuf::from("c.mp4"), PathBuf::from("a.mp4")])
         );
         let refused = |indices: &[usize], generation| {
-            batch_sources(&selection, generation, &items(indices)).unwrap_err()
+            batch_sources(&selection, generation, &items(indices), MP3).unwrap_err()
         };
         assert!(refused(&[], generation).contains("at least one"));
         assert!(refused(&[1, 1], generation).contains("twice"));
@@ -1434,6 +1557,133 @@ mod tests {
         assert!(refused(&[0], generation + 1).contains("chosen files changed"));
         let oversized = vec![0; inputs::MAX_OFFERED_ITEMS + 1];
         assert!(refused(&oversized, generation).contains("at most 1,000"));
+        let merge = job_store::JobPreset::Merge(job_store::MergePreset::Merge);
+        assert!(
+            batch_sources(&selection, generation, &items(&[0, 1]), merge)
+                .unwrap_err()
+                .contains("Merge page")
+        );
+    }
+
+    #[test]
+    fn merges_are_recorded_run_and_retried_with_every_file() {
+        let Some(dir) = std::env::var_os(engine_locator::ENGINE_DIR_VAR) else {
+            eprintln!("skipped: CONVERTIT_ENGINE_DIR is not set");
+            return;
+        };
+        let candidates = engine_locator::candidate_dirs(|| None, Some(dir)).unwrap();
+        let (version, pins) = engine_locator::pins().unwrap();
+        let engine = engine_locator::locate_in(&candidates, &version, &pins).unwrap();
+        // Reservation wants the canonical drive path, not an 8.3 alias.
+        let base =
+            std::env::temp_dir().join(format!("convertit-main-merge-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir(&base).unwrap();
+        let canonical = std::fs::canonicalize(&base).unwrap();
+        let dir = canonical
+            .to_str()
+            .and_then(|s| s.strip_prefix(r"\\?\"))
+            .map(PathBuf::from)
+            .unwrap_or(canonical);
+        let tone = |name: &str, rate: u32| {
+            let path = dir.join(name);
+            let status = std::process::Command::new(engine.ffmpeg())
+                .args(["-v", "error", "-nostdin", "-f", "lavfi", "-i"])
+                .arg(format!("sine=frequency=440:sample_rate={rate}:duration=1"))
+                .args(["-c:a", "aac", "-f", "mp4"])
+                .arg(&path)
+                .status()
+                .unwrap();
+            assert!(status.success());
+            path
+        };
+        let (a, b, other) = (
+            tone("a.m4a", 44_100),
+            tone("b.m4a", 44_100),
+            tone("c.m4a", 48_000),
+        );
+        let history = job_history::JobHistory::new(Some(dir.join("jobs")));
+        let merge = job_store::JobPreset::Merge(job_store::MergePreset::Merge);
+        let run = |plan: Plan| {
+            let (record, source, also, preset, track) = record_start(&history, plan).unwrap();
+            let end = run_preset(
+                preset,
+                &source,
+                &also,
+                track,
+                &AtomicBool::new(false),
+                &mut |_| Ok(()),
+                &mut |_| {},
+                &|| Ok(engine.clone()),
+            );
+            let (state, details) = job_history::ending(&end);
+            history
+                .with(|store| store.transition(&record, state, details))
+                .unwrap();
+            (record, also, end)
+        };
+
+        let (_, also, end) = run(Plan::New {
+            source: b.clone(),
+            also: vec![a.clone()],
+            preset: merge,
+            track: None,
+        });
+        assert_eq!(also, std::slice::from_ref(&a));
+        let convert_job::JobEnd::Finished { output, .. } = end else {
+            panic!("the files were not merged: {end:?}");
+        };
+        assert_eq!(output, dir.join("b joined.m4a"));
+
+        // A refused merge is recorded with its reason, and a retry runs every file again.
+        let (failed, _, end) = run(Plan::New {
+            source: a.clone(),
+            also: vec![other.clone()],
+            preset: merge,
+            track: None,
+        });
+        assert!(matches!(
+            end,
+            convert_job::JobEnd::Failed { cleaned: true, .. }
+        ));
+        let (retried, also, _) = run(Plan::Retry(failed.clone()));
+        assert_eq!((retried, also), (failed, vec![other]));
+        let view = history.view().unwrap();
+        assert!(
+            view.jobs
+                .iter()
+                .all(|job| job.preset == merge && job.also == 1)
+        );
+        assert_eq!(view.jobs[1].output.as_deref(), Some("b joined.m4a"));
+        drop(history);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_merge_names_at_least_two_chosen_files_in_order() {
+        let selection = in_convert();
+        let token = selection.begin().expect("begin").expect("in Convert");
+        settle(&selection, token, offer(&["a.mp4", "b.mp4"]), "chosen");
+        let (_, generation) = selection.snapshot().expect("snapshot");
+        // The same file may be joined more than once.
+        assert_eq!(
+            merge_sources(&selection, generation, &[1, 0, 1]),
+            Ok(vec![
+                PathBuf::from("b.mp4"),
+                PathBuf::from("a.mp4"),
+                PathBuf::from("b.mp4")
+            ])
+        );
+        let refused =
+            |order: &[usize], generation| merge_sources(&selection, generation, order).unwrap_err();
+        assert_eq!(
+            refused(&[0], generation),
+            "Choose at least two files to merge."
+        );
+        assert!(refused(&[0, 2], generation).contains("no longer chosen"));
+        assert!(refused(&[0, 1], generation + 1).contains("chosen files changed"));
+        let oversized = vec![0; media_join::MAX_JOIN_FILES + 1];
+        assert!(refused(&oversized, generation).starts_with("Up to 100 files"));
     }
 
     #[test]
