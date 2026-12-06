@@ -61,7 +61,7 @@ export function trackLabel(track: AudioTrack): string {
     .join(' ');
 }
 
-/** One line per file, such as "MOV · 0:01 · video · 2 audio tracks: AAC mono, AAC stereo". */
+/** One line per file, such as "MOV · 0:01 · video · 2 audio tracks: 1. AAC mono, 2. AAC stereo". */
 export function describe(summary: MediaSummary): string {
   const parts = [summary.container.toUpperCase(), formatDuration(summary.durationSeconds)];
   if (summary.hasVideo) parts.push('video');
@@ -70,7 +70,13 @@ export function describe(summary: MediaSummary): string {
     parts.push('no audio');
   } else {
     const label = tracks.length === 1 ? '1 audio track' : `${tracks.length} audio tracks`;
-    parts.push(`${label}: ${tracks.map(trackLabel).join(', ')}`);
+    // Numbered in stream order, so identical tracks stay distinguishable; Convert uses the
+    // same numbers when it asks which track to use. The stream index itself stays in the data.
+    const listed =
+      tracks.length === 1
+        ? trackLabel(tracks[0])
+        : tracks.map((track, i) => `${i + 1}. ${trackLabel(track)}`).join(', ');
+    parts.push(`${label}: ${listed}`);
   }
   return parts.join(' · ');
 }

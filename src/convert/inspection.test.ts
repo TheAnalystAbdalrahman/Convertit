@@ -24,11 +24,20 @@ test('summaries list every audio track in order', () => {
       durationSeconds: 1,
       hasVideo: true,
       audio: [
-        { index: 1, codec: 'aac', channels: 1, language: null },
-        { index: 2, codec: 'aac', channels: 2, language: 'eng' },
+        { index: 1, codec: 'aac', channels: 2, language: null },
+        { index: 3, codec: 'aac', channels: 2, language: null },
       ],
     }),
-    'MOV · 0:01 · video · 2 audio tracks: AAC mono, AAC stereo eng',
+    'MOV · 0:01 · video · 2 audio tracks: 1. AAC stereo, 2. AAC stereo',
+  );
+  assert.strictEqual(
+    describe({
+      container: 'mov',
+      durationSeconds: 1,
+      hasVideo: false,
+      audio: [{ index: 0, codec: 'aac', channels: 1, language: 'eng' }],
+    }),
+    'MOV · 0:01 · 1 audio track: AAC mono eng',
   );
   assert.strictEqual(
     describe({ container: 'mov', durationSeconds: null, hasVideo: true, audio: [] }),
