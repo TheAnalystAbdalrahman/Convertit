@@ -34,7 +34,7 @@ use std::time::Duration;
 use serde::Serialize;
 
 use crate::engine_locator;
-use crate::engine_process::{self, Limits, NoWatch, RunError};
+use crate::engine_process::{self, Limits, NoWatch, RunError, Watch};
 use crate::pdf_engine::PdfEngine;
 
 /// How long reading one page count may take. qpdf counts 20,000 pages in well under a second.
@@ -197,8 +197,17 @@ pub fn page_count_args(path: &Path) -> Result<Vec<OsString>, PdfError> {
 
 /// Reads `path`'s page count with `engine`.
 pub fn page_count(engine: &PdfEngine, path: &Path) -> Result<PdfInfo, PdfError> {
+    page_count_watched(engine, path, &mut NoWatch)
+}
+
+/// [`page_count`], stopped early when `watch` says the job was cancelled.
+pub fn page_count_watched(
+    engine: &PdfEngine,
+    path: &Path,
+    watch: &mut dyn Watch,
+) -> Result<PdfInfo, PdfError> {
     let args = page_count_args(path)?;
-    let output = engine_process::run_engine_watched(&engine.qpdf(), &args, &LIMITS, &mut NoWatch)
+    let output = engine_process::run_engine_watched(&engine.qpdf(), &args, &LIMITS, watch)
         .map_err(PdfError::Run)?;
     classify(output.status.code(), &output.stdout, &output.stderr)
 }
@@ -268,15 +277,68 @@ fn classify_error(stderr: &str) -> PdfError {
 /// Small PDFs for tests, built byte by byte.
 #[cfg(test)]
 pub mod test_pdf {
+    use std::fs;
+    use std::io;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    use crate::pdf_engine::{self, PdfEngine};
+
+    /// A fresh directory created exclusively by this test run, its name holding `tag` and
+    /// non-ASCII letters; removed on drop.
+    pub struct TempDir(pub PathBuf);
+
+    impl TempDir {
+        pub fn new(tag: &str) -> Self {
+            static NEXT: AtomicU32 = AtomicU32::new(0);
+            let base = std::env::temp_dir();
+            loop {
+                let n = NEXT.fetch_add(1, Ordering::Relaxed);
+                let dir = base.join(format!(
+                    "convertit-pdf-{tag}-test-{}-{n}-ü 音",
+                    std::process::id()
+                ));
+                match fs::create_dir(&dir) {
+                    Ok(()) => return Self(dir),
+                    Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+                    Err(error) => panic!("temp dir: {error}"),
+                }
+            }
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// The verified development engine, when `CONVERTIT_PDF_ENGINE_DIR` is set.
+    pub fn engine() -> Option<PdfEngine> {
+        let Some(dir) = std::env::var_os(pdf_engine::PDF_ENGINE_DIR_VAR).filter(|v| !v.is_empty())
+        else {
+            eprintln!("skipped: {} is not set", pdf_engine::PDF_ENGINE_DIR_VAR);
+            return None;
+        };
+        let candidates = pdf_engine::candidate_dirs(|| None, Some(dir)).unwrap();
+        let (version, pins) = pdf_engine::pins().unwrap();
+        Some(pdf_engine::locate_in(&candidates, &version, &pins).unwrap())
+    }
+
     /// A PDF with `pages` empty pages. Without `xref`, the cross-reference table is left out,
     /// so a reader must rebuild it.
     pub fn build(pages: usize, xref: bool) -> Vec<u8> {
-        assemble(&page_objects(pages), xref, "")
+        assemble(&page_objects(&vec![(200, 0); pages]), xref, "")
+    }
+
+    /// A PDF with one page per `(width, rotation)`, so tests can tell pages apart.
+    pub fn sized(pages: &[(u32, u32)]) -> Vec<u8> {
+        assemble(&page_objects(pages), true, "")
     }
 
     /// A one-page PDF whose trailer names `encrypt` as its encryption dictionary.
     pub fn with_encryption(encrypt: &str) -> Vec<u8> {
-        let mut objects = page_objects(1);
+        let mut objects = page_objects(&[(200, 0)]);
         objects.push(encrypt.to_string());
         let trailer = format!(
             "/Encrypt {} 0 R /ID [<00112233445566778899aabbccddeeff> <00112233445566778899aabbccddeeff>]",
@@ -285,18 +347,18 @@ pub mod test_pdf {
         assemble(&objects, true, &trailer)
     }
 
-    fn page_objects(pages: usize) -> Vec<String> {
+    fn page_objects(pages: &[(u32, u32)]) -> Vec<String> {
         let mut objects = vec!["<< /Type /Catalog /Pages 2 0 R >>".to_string()];
-        let kids: Vec<String> = (0..pages).map(|i| format!("{} 0 R", 3 + i)).collect();
+        let kids: Vec<String> = (0..pages.len()).map(|i| format!("{} 0 R", 3 + i)).collect();
         objects.push(format!(
-            "<< /Type /Pages /Kids [{}] /Count {pages} >>",
-            kids.join(" ")
+            "<< /Type /Pages /Kids [{}] /Count {} >>",
+            kids.join(" "),
+            pages.len()
         ));
-        for _ in 0..pages {
-            objects.push(
-                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Resources << >> >>"
-                    .to_string(),
-            );
+        for (width, rotation) in pages {
+            objects.push(format!(
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {width} 200] /Rotate {rotation} /Resources << >> >>"
+            ));
         }
         objects
     }
@@ -330,11 +392,10 @@ pub mod test_pdf {
 
 #[cfg(test)]
 mod tests {
+    use super::test_pdf::TempDir;
     use super::*;
-    use crate::pdf_engine;
     use std::fs;
     use std::path::PathBuf;
-    use std::sync::atomic::{AtomicU32, Ordering};
 
     #[test]
     fn arguments_are_fixed_and_need_a_local_drive_path() {
@@ -551,46 +612,6 @@ mod tests {
         assert!(text[start..].starts_with("xref\n0 5\n"));
     }
 
-    /// A fresh directory created exclusively by this test run; removed on drop.
-    struct TempDir(PathBuf);
-
-    impl TempDir {
-        fn new() -> Self {
-            static NEXT: AtomicU32 = AtomicU32::new(0);
-            let base = std::env::temp_dir();
-            loop {
-                let n = NEXT.fetch_add(1, Ordering::Relaxed);
-                let dir = base.join(format!(
-                    "convertit-pdf-info-test-{}-{n}-ü 音",
-                    std::process::id()
-                ));
-                match fs::create_dir(&dir) {
-                    Ok(()) => return Self(dir),
-                    Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
-                    Err(error) => panic!("temp dir: {error}"),
-                }
-            }
-        }
-    }
-
-    impl Drop for TempDir {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
-
-    /// The verified development engine, when `CONVERTIT_PDF_ENGINE_DIR` is set.
-    fn engine() -> Option<PdfEngine> {
-        let Some(dir) = std::env::var_os(pdf_engine::PDF_ENGINE_DIR_VAR).filter(|v| !v.is_empty())
-        else {
-            eprintln!("skipped: {} is not set", pdf_engine::PDF_ENGINE_DIR_VAR);
-            return None;
-        };
-        let candidates = pdf_engine::candidate_dirs(|| None, Some(dir)).unwrap();
-        let (version, pins) = pdf_engine::pins().unwrap();
-        Some(pdf_engine::locate_in(&candidates, &version, &pins).unwrap())
-    }
-
     /// Encrypts `source` into `target` with qpdf, using AES-256.
     fn encrypt(engine: &PdfEngine, source: &Path, target: &Path, user_password: &str) {
         let args: Vec<OsString> = vec![
@@ -614,8 +635,10 @@ mod tests {
     /// Runs the real engine on generated files, one per class.
     #[test]
     fn real_engine_reads_and_classifies_generated_files() {
-        let Some(engine) = engine() else { return };
-        let temp = TempDir::new();
+        let Some(engine) = test_pdf::engine() else {
+            return;
+        };
+        let temp = TempDir::new("info");
         let write = |name: &str, bytes: &[u8]| {
             let path = temp.0.join(name);
             fs::write(&path, bytes).unwrap();

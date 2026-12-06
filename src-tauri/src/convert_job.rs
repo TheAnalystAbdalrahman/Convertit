@@ -217,8 +217,8 @@ impl Drop for JobSlot {
     }
 }
 
-/// Stops an FFprobe run when the job is cancelled.
-struct CancelWatch<'a>(&'a AtomicBool);
+/// Stops an engine run when the job is cancelled.
+pub(crate) struct CancelWatch<'a>(pub(crate) &'a AtomicBool);
 
 impl Watch for CancelWatch<'_> {
     fn cancelled(&self) -> bool {
@@ -543,13 +543,26 @@ pub fn run_join(
         return discard(reserved, cancel, String::new());
     }
 
+    publish_joined(reserved, first, &extension)
+}
+
+/// Publishes a merge's checked output next to `first` as "<first's stem> joined.<extension>",
+/// or the first free name after it.
+pub(crate) fn publish_joined(reserved: ReservedOutput, first: &Path, extension: &str) -> JobEnd {
+    let Some(dir) = first.parent() else {
+        return discard(
+            reserved,
+            &AtomicBool::new(false),
+            "The first file has no folder.".into(),
+        );
+    };
     let temp = reserved.temp_path().to_path_buf();
     let stem = first.file_stem().unwrap_or_default().to_string_lossy();
     // Planned from a name in another folder, so the planner does not skip the name as the
     // source's own.
     let named = Path::new("merged").join(format!("{stem} joined.{extension}"));
     let mut planner = OutputPlanner::new(dir, existing_names(dir));
-    let candidates = std::iter::from_fn(|| planner.plan(&named, &extension).ok());
+    let candidates = std::iter::from_fn(|| planner.plan(&named, extension).ok());
     match reserved.publish_first_free(candidates) {
         Ok(output) => JobEnd::Finished {
             output,
@@ -907,7 +920,7 @@ fn process_running(pid: u32) -> bool {
 
 /// Removes the temporary output. The job ends as cancelled if cancellation was asked for,
 /// otherwise as failed with `message`.
-fn discard(reserved: ReservedOutput, cancel: &AtomicBool, message: String) -> JobEnd {
+pub(crate) fn discard(reserved: ReservedOutput, cancel: &AtomicBool, message: String) -> JobEnd {
     let cleaned = reserved.discard().is_ok();
     if cancel.load(Ordering::SeqCst) {
         JobEnd::Cancelled { cleaned }
