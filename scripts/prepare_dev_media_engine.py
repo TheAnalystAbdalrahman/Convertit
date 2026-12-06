@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""Prepare a verified DEVELOPMENT FFmpeg/FFprobe directory.
+"""Prepare a verified DEVELOPMENT engine directory.
 
 Reads an already downloaded, exactly pinned release archive and copies only the
-allowlisted files listed in dev-media-engine-lock.json into a new directory.
-Development use only; distribution and notices are tracked in issue #10.
+allowlisted files listed in a lock file into a new directory. The default lock,
+dev-media-engine-lock.json, pins FFmpeg/FFprobe (issue #10); --lock
+dev-pdf-engine-lock.json pins qpdf (issue #9). Development use only.
 This script never downloads anything and never runs the extracted binaries.
 """
 
@@ -145,8 +146,8 @@ def copy_member(zf, info, entry, dest):
         )
 
 
-def prepare(archive, out):
-    asset, archive_bytes, archive_sha, files = load_lock(LOCK_PATH)
+def prepare(archive, out, lock_path=LOCK_PATH):
+    asset, archive_bytes, archive_sha, files = load_lock(lock_path)
     if os.path.lexists(out):
         raise PrepError(f"output path already exists: {out}")
     parent = Path(os.path.abspath(out)).parent
@@ -172,15 +173,20 @@ def prepare(archive, out):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(
-        description="Prepare a verified DEVELOPMENT FFmpeg/FFprobe directory "
-        "from the pinned archive (see fixtures/FFMPEG.md)."
+        description="Prepare a verified DEVELOPMENT engine directory from a pinned "
+        "archive (see fixtures/FFMPEG.md and fixtures/QPDF.md)."
+    )
+    parser.add_argument(
+        "--lock",
+        default=str(LOCK_PATH),
+        help="lock file naming the archive and files (default: the FFmpeg lock)",
     )
     parser.add_argument("--archive", required=True, help="path to the downloaded pinned .zip")
     parser.add_argument("--out", required=True, help="new directory to create; must not exist")
     args = parser.parse_args(argv)
     out = Path(args.out)
     try:
-        count = prepare(Path(args.archive), out)
+        count = prepare(Path(args.archive), out, Path(args.lock))
     except (PrepError, OSError, zipfile.BadZipFile, NotImplementedError, RuntimeError, EOFError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
