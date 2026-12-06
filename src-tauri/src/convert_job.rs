@@ -473,7 +473,11 @@ pub fn run_join(
         return discard(reservation, cancel, not_created(error));
     }
     let reserved = reservation;
-    let args = match media_join::ffmpeg_args(&list.0, reserved.temp_path(), muxer) {
+    let streams: Vec<u32> = media_join::joined_streams(&infos[0])
+        .iter()
+        .map(|stream| stream.index)
+        .collect();
+    let args = match media_join::ffmpeg_args(&list.0, reserved.temp_path(), muxer, &streams) {
         Ok(args) => args,
         Err(error) => return discard(reserved, cancel, error.to_string()),
     };
@@ -1271,10 +1275,22 @@ mod tests {
         assert_eq!(sha256(&source), before);
     }
 
-    /// Writes a `seconds` long tone at `rate` Hz to `output`; `output_args` choose the
-    /// codec and container.
+    /// Writes a `seconds` long 440 Hz tone sampled at `rate` Hz to `output`; `output_args`
+    /// choose the codec and container.
     fn tone(engine: &Engine, output: &Path, seconds: u32, rate: u32, output_args: &[&str]) {
-        let source = format!("sine=frequency=440:sample_rate={rate}:duration={seconds}");
+        pitched(engine, output, seconds, 440, rate, output_args);
+    }
+
+    /// Like [`tone`], at `frequency` Hz.
+    fn pitched(
+        engine: &Engine,
+        output: &Path,
+        seconds: u32,
+        frequency: u32,
+        rate: u32,
+        output_args: &[&str],
+    ) {
+        let source = format!("sine=frequency={frequency}:sample_rate={rate}:duration={seconds}");
         let status = Command::new(engine.ffmpeg())
             .args([
                 "-hide_banner",
@@ -1308,20 +1324,58 @@ mod tests {
 
     const M4A: &[&str] = &["-c:a", "aac", "-f", "mp4"];
 
+    /// The pitch of the first audio of `path` from `start` for half a second, in Hz, by
+    /// counting zero crossings.
+    fn pitch_at(engine: &Engine, path: &Path, start: f64) -> f64 {
+        let output = Command::new(engine.ffmpeg())
+            .args([
+                "-hide_banner",
+                "-v",
+                "error",
+                "-nostdin",
+                "-ss",
+                &start.to_string(),
+            ])
+            .arg("-i")
+            .arg(path)
+            .args(["-t", "0.5", "-map", "0:a:0", "-ac", "1", "-ar", "48000"])
+            .args(["-f", "s16le", "pipe:1"])
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        let samples: Vec<i16> = output
+            .stdout
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&pair| i16::from_le_bytes(pair))
+            .collect();
+        let crossings = samples
+            .windows(2)
+            .filter(|pair| (pair[0] < 0) != (pair[1] < 0))
+            .count();
+        crossings as f64 / 2.0 / (samples.len() as f64 / 48_000.0)
+    }
+
     #[test]
     fn merges_matching_files_next_to_the_first_in_order() {
         let Some(engine) = engine() else {
             return;
         };
         let tmp = TempDir::new("merge");
-        let sources: Vec<PathBuf> = [("b.m4a", 2), ("a.m4a", 1), ("c ü 音's.m4a", 1)]
-            .into_iter()
-            .map(|(name, seconds)| {
-                let path = tmp.0.join(name);
-                tone(&engine, &path, seconds, 44_100, M4A);
-                path
-            })
-            .collect();
+        // Each file has its own pitch, so the order can be heard in the result.
+        let sources: Vec<PathBuf> = [
+            ("b.m4a", 2, 300),
+            ("a.m4a", 1, 1200),
+            ("c ü 音's.m4a", 1, 2400),
+        ]
+        .into_iter()
+        .map(|(name, seconds, frequency)| {
+            let path = tmp.0.join(name);
+            pitched(&engine, &path, seconds, frequency, 44_100, M4A);
+            path
+        })
+        .collect();
         let before: Vec<_> = sources.iter().map(|source| sha256(source)).collect();
         let idle = AtomicBool::new(false);
 
@@ -1341,6 +1395,13 @@ mod tests {
         assert_eq!(joined.streams[0].codec.as_deref(), Some("aac"));
         let length = joined.duration_seconds.unwrap();
         assert!((length - 4.0).abs() < 0.3, "{length}");
+        for (start, frequency) in [(0.7, 300.0), (2.25, 1200.0), (3.25, 2400.0)] {
+            let found = pitch_at(&engine, &output, start);
+            assert!(
+                (found - frequency).abs() < frequency * 0.1,
+                "{start}: {found} Hz"
+            );
+        }
 
         // A second merge never overwrites the first.
         let (end, _) = merge(&engine, &sources, &idle);
@@ -1421,6 +1482,30 @@ mod tests {
         assert_eq!(kinds(&joined), kinds(&one));
         let expected = 2.0 * one.duration_seconds.unwrap();
         assert!((joined.duration_seconds.unwrap() - expected).abs() < 0.3);
+
+        // Audio before video stays in that order.
+        let first = tmp.0.join("audio first.mp4");
+        let status = Command::new(engine.ffmpeg())
+            .args(["-hide_banner", "-v", "error", "-nostdin"])
+            .args(["-f", "lavfi", "-i", "sine=frequency=440:duration=1"])
+            .args(["-f", "lavfi", "-i", "testsrc2=s=64x48:d=1"])
+            .args([
+                "-map", "0:a", "-map", "1:v", "-c:a", "aac", "-c:v", "mpeg4", "-f", "mp4",
+            ])
+            .arg(&first)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let second = tmp.0.join("audio second.mp4");
+        fs::copy(&first, &second).unwrap();
+        let (end, _) = merge(&engine, &[first.clone(), second], &idle);
+        let JobEnd::Finished { output, .. } = end else {
+            panic!("{end:?}");
+        };
+        let joined = media_inspect::inspect_file(&engine, &output).unwrap();
+        let one = media_inspect::inspect_file(&engine, &first).unwrap();
+        assert_eq!(kinds(&joined), kinds(&one));
+        assert_eq!(kinds(&joined)[0], crate::media_probe::StreamKind::Audio);
     }
 
     #[test]

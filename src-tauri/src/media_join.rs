@@ -370,9 +370,16 @@ pub fn concat_list(sources: &[&Path]) -> Result<String, JoinError> {
 }
 
 /// FFmpeg's arguments to join the files in `list` into `output`, written as `muxer`, with
-/// progress on stdout. Only audio and non-picture video are copied.
-pub fn ffmpeg_args(list: &Path, output: &Path, muxer: &str) -> Result<Vec<OsString>, JoinError> {
-    if !list.is_absolute() || !output.is_absolute() {
+/// progress on stdout. Only `streams`, the first file's stream indexes from
+/// [`joined_streams`], are copied, in that order: the concat demuxer numbers its streams as
+/// the first file does, so each keeps its place.
+pub fn ffmpeg_args(
+    list: &Path,
+    output: &Path,
+    muxer: &str,
+    streams: &[u32],
+) -> Result<Vec<OsString>, JoinError> {
+    if !list.is_absolute() || !output.is_absolute() || streams.is_empty() {
         return Err(JoinError::UnusablePath);
     }
     let mut args: Vec<OsString> = [
@@ -395,11 +402,11 @@ pub fn ffmpeg_args(list: &Path, output: &Path, muxer: &str) -> Result<Vec<OsStri
     .map(OsString::from)
     .collect();
     args.push(prefixed(list));
+    for index in streams {
+        args.push("-map".into());
+        args.push(format!("0:{index}").into());
+    }
     let rest = [
-        "-map",
-        "0:V?",
-        "-map",
-        "0:a?",
         "-c",
         "copy",
         "-sn",
@@ -793,6 +800,7 @@ mod tests {
             Path::new(r"C:\t\list.txt"),
             Path::new(r"C:\t\out.part"),
             "ipod",
+            &[2, 0],
         )
         .unwrap();
         let args: Vec<_> = args
@@ -805,12 +813,20 @@ mod tests {
         );
         assert!(args.windows(4).any(|w| w == ["-f", "concat", "-safe", "0"]));
         assert!(args.windows(2).any(|w| w == ["-c", "copy"]));
-        assert!(args.windows(2).any(|w| w == ["-map", "0:V?"]));
+        // Each stream is mapped by index, in the order given.
+        let maps: Vec<_> = args
+            .windows(2)
+            .filter(|w| w[0] == "-map")
+            .map(|w| w[1].as_str())
+            .collect();
+        assert_eq!(maps, ["0:2", "0:0"]);
         assert_eq!(args.last().unwrap(), r"file:C:\t\out.part");
-        assert_eq!(
-            ffmpeg_args(Path::new("list.txt"), Path::new(r"C:\o"), "mp4"),
-            Err(JoinError::UnusablePath)
-        );
+        for (list, streams) in [("list.txt", &[0][..]), (r"C:\t\list.txt", &[])] {
+            assert_eq!(
+                ffmpeg_args(Path::new(list), Path::new(r"C:\o"), "mp4", streams),
+                Err(JoinError::UnusablePath)
+            );
+        }
         assert_eq!(muxer("M4A"), Some("ipod"));
         assert_eq!(muxer("wav"), Some("wav"));
         assert_eq!(muxer("mkv"), None);
