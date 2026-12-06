@@ -1,18 +1,19 @@
-//! Merges whole PDFs, in the chosen order, into one new PDF next to the first (#21).
+//! Merges PDFs, in the chosen order, into one new PDF next to the first (#21): every page
+//! of each, or the pages chosen from each (see [`crate::pdf_pages`]).
 //!
-//! Every source's page count is read first, so an encrypted, damaged or non-PDF file is
-//! refused by name before anything is written. qpdf then copies the pages of every source,
-//! in order, into a reserved temporary file:
+//! Every source's page count is read first, so an encrypted, damaged or non-PDF file, or a
+//! page it does not have, is refused by name before anything is written. qpdf then copies
+//! the pages, in order, into a reserved temporary file:
 //!
 //! ```text
-//! qpdf --no-warn --empty --pages <source>... -- <temporary file>
+//! qpdf --no-warn --empty --pages --file=<source> [--range=<pages>]... -- <temporary file>
 //! ```
 //!
 //! qpdf may warn about every page of a file it repairs, which for a long document is far more
 //! than Convertit keeps of its output, so warnings are not printed. A merge that had warnings
 //! still exits with 3, as a success.
 //!
-//! The result must hold exactly as many pages as the sources together, read back with qpdf,
+//! The result must hold exactly as many pages as were chosen, read back with qpdf,
 //! before it is published under a free name. A failure or cancellation removes the
 //! temporary file. Sources are only read, and the same file may be listed more than once.
 
@@ -29,6 +30,7 @@ use crate::media_join::{JoinError, MAX_JOIN_FILES};
 use crate::output_file::{PublishError, ReservedOutput};
 use crate::pdf_engine::PdfEngine;
 use crate::pdf_info::{self, PdfError};
+use crate::pdf_pages::PageSelection;
 
 /// Merging copies pages without rendering them; even very large files finish well within
 /// this. stdout stays empty, and qpdf's warnings are short.
@@ -38,13 +40,22 @@ const MERGE_LIMITS: Limits = Limits {
     max_stderr: 256 * 1024,
 };
 
-/// The fixed argument vector for merging `sources`, in order, into `output`. Every path is
-/// a plain local drive path (see [`pdf_info::engine_path`]), so none can be read as an
-/// option, an argument file or a page range.
-pub fn merge_args(sources: &[PathBuf], output: &Path) -> Result<Vec<OsString>, PdfError> {
+/// The fixed argument vector for merging `sources`, in order, into `output`, each with the
+/// pages chosen from it (none: every page). Every path is a plain local drive path (see
+/// [`pdf_info::engine_path`]), so the output cannot be read as an option or an argument
+/// file, and each source is named by `--file=`, so it cannot be read as a page range.
+pub fn merge_args(
+    sources: &[(PathBuf, Option<PageSelection>)],
+    output: &Path,
+) -> Result<Vec<OsString>, PdfError> {
     let mut args: Vec<OsString> = vec!["--no-warn".into(), "--empty".into(), "--pages".into()];
-    for source in sources {
-        args.push(pdf_info::engine_path(source)?.into_os_string());
+    for (source, pages) in sources {
+        let mut file = OsString::from("--file=");
+        file.push(pdf_info::engine_path(source)?);
+        args.push(file);
+        if let Some(pages) = pages {
+            args.push(format!("--range={}", pages.to_qpdf()).into());
+        }
     }
     args.push("--".into());
     args.push(pdf_info::engine_path(output)?.into_os_string());
@@ -58,11 +69,14 @@ fn name_of(path: &Path) -> String {
     )
 }
 
-/// Merges `sources` into one PDF next to the first. `reserved` is told about the
-/// temporary output before qpdf writes to it, so a crash leaves it recorded for cleanup.
+/// Merges `sources` into one PDF next to the first. `pages` holds the pages to take from
+/// each source as typed (blank: every page), or is empty for every page of every source.
+/// `reserved` is told about the temporary output before qpdf writes to it, so a crash
+/// leaves it recorded for cleanup.
 pub fn run(
     qpdf: &PdfEngine,
     sources: &[PathBuf],
+    pages: &[String],
     cancel: &AtomicBool,
     reserved: &mut dyn FnMut(&ReservedOutput) -> Result<(), String>,
     report: &mut dyn FnMut(JobUpdate),
@@ -84,16 +98,34 @@ pub fn run(
     if sources.len() > MAX_JOIN_FILES {
         return stop(JoinError::TooMany.to_string());
     }
+    if !pages.is_empty() && pages.len() != sources.len() {
+        return stop("The page list does not match the files to merge.".into());
+    }
     let first = &sources[0];
     let mut expected: u64 = 0;
-    for source in sources {
+    let mut chosen = Vec::with_capacity(sources.len());
+    for (index, source) in sources.iter().enumerate() {
         if cancelled() {
             return JobEnd::Cancelled { cleaned: true };
         }
-        match pdf_info::page_count_watched(qpdf, source, &mut CancelWatch(cancel)) {
-            Ok(info) => expected += u64::from(info.pages),
+        let count = match pdf_info::page_count_watched(qpdf, source, &mut CancelWatch(cancel)) {
+            Ok(info) => info.pages,
             Err(error) => return stop(format!("{}: {error}", name_of(source))),
-        }
+        };
+        let typed = pages.get(index).map_or("", String::as_str);
+        let selection = if typed.trim().is_empty() {
+            expected += u64::from(count);
+            None
+        } else {
+            match PageSelection::parse(typed, count) {
+                Ok(selection) => {
+                    expected += selection.count();
+                    Some(selection)
+                }
+                Err(error) => return stop(format!("{}: {error}", name_of(source))),
+            }
+        };
+        chosen.push((source.clone(), selection));
     }
     let Some(dir) = first.parent() else {
         return stop("The first file has no folder.".into());
@@ -124,7 +156,7 @@ pub fn run(
         return convert_job::discard(reservation, cancel, not_created(error));
     }
     let reserved = reservation;
-    let args = match merge_args(sources, reserved.temp_path()) {
+    let args = match merge_args(&chosen, reserved.temp_path()) {
         Ok(args) => args,
         Err(error) => return convert_job::discard(reserved, cancel, error.to_string()),
     };
@@ -183,18 +215,22 @@ mod tests {
     #[test]
     fn arguments_are_fixed_and_paths_plain() {
         let sources = [
-            PathBuf::from(r"C:\docs\-a @1.pdf"),
-            PathBuf::from(r"\\?\D:\b ü.pdf"),
-            PathBuf::from(r"C:\docs\-a @1.pdf"),
+            (PathBuf::from(r"C:\docs\-a @1.pdf"), None),
+            (
+                PathBuf::from(r"\\?\D:\1-3.pdf"),
+                Some(PageSelection::parse("3-1, 2", 3).unwrap()),
+            ),
+            (PathBuf::from(r"C:\docs\-a @1.pdf"), None),
         ];
         let args = merge_args(&sources, Path::new(r"\\?\C:\docs\.convertit-1-2.part")).unwrap();
         let expected: Vec<OsString> = [
             "--no-warn",
             "--empty",
             "--pages",
-            r"C:\docs\-a @1.pdf",
-            r"D:\b ü.pdf",
-            r"C:\docs\-a @1.pdf",
+            r"--file=C:\docs\-a @1.pdf",
+            r"--file=D:\1-3.pdf",
+            "--range=3-1,2",
+            r"--file=C:\docs\-a @1.pdf",
             "--",
             r"C:\docs\.convertit-1-2.part",
         ]
@@ -204,7 +240,7 @@ mod tests {
         assert_eq!(args, expected);
         assert_eq!(
             merge_args(
-                &[PathBuf::from(r"\\server\share\a.pdf")],
+                &[(PathBuf::from(r"\\server\share\a.pdf"), None)],
                 Path::new(r"C:\o.part")
             ),
             Err(PdfError::NotLocal)
@@ -250,11 +286,90 @@ mod tests {
         sources: &[PathBuf],
         cancel: &AtomicBool,
     ) -> (JobEnd, Vec<JobUpdate>) {
+        merge_pages(engine, sources, &[], cancel)
+    }
+
+    fn merge_pages(
+        engine: &PdfEngine,
+        sources: &[PathBuf],
+        pages: &[&str],
+        cancel: &AtomicBool,
+    ) -> (JobEnd, Vec<JobUpdate>) {
+        let pages: Vec<String> = pages.iter().map(|text| text.to_string()).collect();
         let mut updates = Vec::new();
-        let end = run(engine, sources, cancel, &mut |_| Ok(()), &mut |update| {
-            updates.push(update)
-        });
+        let end = run(
+            engine,
+            sources,
+            &pages,
+            cancel,
+            &mut |_| Ok(()),
+            &mut |update| updates.push(update),
+        );
         (end, updates)
+    }
+
+    #[test]
+    fn real_engine_merges_chosen_pages_in_the_order_typed() {
+        let Some(engine) = test_pdf::engine() else {
+            return;
+        };
+        let temp = TempDir::new("merge-pages");
+        let a = temp.0.join("a.pdf");
+        fs::write(&a, test_pdf::sized(&[(201, 0), (202, 90), (203, 0)])).unwrap();
+        let b = temp.0.join("1-3.pdf");
+        fs::write(&b, test_pdf::sized(&[(301, 0), (302, 0)])).unwrap();
+        let no = AtomicBool::new(false);
+
+        let (end, _) = merge_pages(
+            &engine,
+            &[a.clone(), b.clone(), a.clone()],
+            &["3-1", "", " 2,2 "],
+            &no,
+        );
+        let JobEnd::Finished { output, .. } = end else {
+            panic!("{end:?}")
+        };
+        assert_eq!(
+            pages_of(&engine, &output),
+            vec![
+                (203.0, 0),
+                (202.0, 90),
+                (201.0, 0),
+                (301.0, 0),
+                (302.0, 0),
+                (202.0, 90),
+                (202.0, 90)
+            ]
+        );
+
+        // A page a file does not have, or a selection that is not one, writes nothing.
+        let before = fs::read_dir(&temp.0).unwrap().count();
+        for (pages, message) in [
+            (
+                ["", "3"],
+                "1-3.pdf: There is no page 3: this PDF has 2 pages.",
+            ),
+            (
+                ["z", ""],
+                "a.pdf: Type pages as numbers and ranges separated by commas, such as 1-3, 5.",
+            ),
+            (["0", ""], "a.pdf: Pages are counted from 1."),
+        ] {
+            let (end, updates) = merge_pages(&engine, &[a.clone(), b.clone()], &pages, &no);
+            assert_eq!(
+                end,
+                JobEnd::Failed {
+                    message: message.into(),
+                    cleaned: true
+                }
+            );
+            assert!(updates.is_empty());
+        }
+        let (end, _) = merge_pages(&engine, &[a.clone(), b.clone()], &["1"], &no);
+        assert!(
+            matches!(end, JobEnd::Failed { ref message, .. } if message.contains("does not match"))
+        );
+        assert_eq!(fs::read_dir(&temp.0).unwrap().count(), before);
     }
 
     fn leftovers(dir: &Path) -> Vec<String> {
@@ -392,11 +507,18 @@ mod tests {
                     cancel.store(true, Ordering::SeqCst);
                 }
             });
-            let end = run(&engine, &sources, cancel, &mut |_| Ok(()), &mut |update| {
-                if update == JobUpdate::Merging {
-                    let _ = started.send(());
-                }
-            });
+            let end = run(
+                &engine,
+                &sources,
+                &[],
+                cancel,
+                &mut |_| Ok(()),
+                &mut |update| {
+                    if update == JobUpdate::Merging {
+                        let _ = started.send(());
+                    }
+                },
+            );
             drop(started);
             end
         });

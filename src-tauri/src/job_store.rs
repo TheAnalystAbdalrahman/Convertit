@@ -208,6 +208,10 @@ pub struct JobRecord {
     /// The files a merge joins after `source`, in order. Empty for a conversion.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub also: Vec<Fingerprint>,
+    /// The pages a PDF merge takes from each file, `source` first, as typed: blank is every
+    /// page. Empty when every page of every file is merged, and for other jobs.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pages: Vec<String>,
     pub preset: JobPreset,
     pub track: Option<u32>,
     pub state: JobState,
@@ -363,7 +367,7 @@ impl JobStore {
         preset: impl Into<JobPreset>,
         track: Option<u32>,
     ) -> Result<String, JobError> {
-        self.queue_job(source, Vec::new(), preset.into(), track)
+        self.queue_job(source, Vec::new(), Vec::new(), preset.into(), track)
     }
 
     /// Records a new queued merge of `source` and then `also`, in order, and returns its ID.
@@ -371,14 +375,22 @@ impl JobStore {
         &mut self,
         source: Fingerprint,
         also: Vec<Fingerprint>,
+        pages: Vec<String>,
     ) -> Result<String, JobError> {
-        self.queue_job(source, also, JobPreset::Merge(MergePreset::Merge), None)
+        self.queue_job(
+            source,
+            also,
+            pages,
+            JobPreset::Merge(MergePreset::Merge),
+            None,
+        )
     }
 
     fn queue_job(
         &mut self,
         source: Fingerprint,
         also: Vec<Fingerprint>,
+        pages: Vec<String>,
         preset: JobPreset,
         track: Option<u32>,
     ) -> Result<String, JobError> {
@@ -392,6 +404,7 @@ impl JobStore {
             id: id.clone(),
             source,
             also,
+            pages,
             preset,
             track,
             state: JobState::Queued,
@@ -787,7 +800,11 @@ mod tests {
             dir.source("c.m4a", "c"),
         );
         let id = store
-            .queue_merge(b.clone(), vec![a.clone(), c.clone(), a.clone()])
+            .queue_merge(
+                b.clone(),
+                vec![a.clone(), c.clone(), a.clone()],
+                vec![String::new(), "2-1".into(), String::new(), "3".into()],
+            )
             .unwrap();
         drop(store);
         let (mut store, _) = dir.store();
@@ -795,6 +812,7 @@ mod tests {
         assert_eq!(job.preset, merge);
         assert_eq!(job.source, b);
         assert_eq!(job.also, [a.clone(), c.clone(), a.clone()]);
+        assert_eq!(job.pages, ["", "2-1", "", "3"]);
         assert_eq!(job.track, None);
 
         // Interrupted by the reopen; a later file that changed stops the retry.

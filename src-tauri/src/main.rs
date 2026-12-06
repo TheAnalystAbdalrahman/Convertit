@@ -28,6 +28,7 @@ mod output_path;
 mod pdf_engine;
 mod pdf_info;
 mod pdf_merge;
+mod pdf_pages;
 mod rename_apply;
 mod rename_preview;
 mod rename_session;
@@ -528,6 +529,7 @@ fn start_conversion(
         Plan::New {
             source,
             also: Vec::new(),
+            pages: Vec::new(),
             preset: preset.into(),
             track,
         },
@@ -538,12 +540,14 @@ fn start_conversion(
 /// Merges the files at `order` of selection `generation`, in that order, into one file
 /// next to the first, without re-encoding (#30). Returns the job's ID, which Cancel names,
 /// like [`start_conversion`]. The job checks that the files can be merged before it writes
-/// anything, and its ending says why it could not.
+/// anything, and its ending says why it could not. For PDFs, `pages` may give the pages to
+/// take from each file in `order`, as typed (blank: every page); the job checks them.
 #[tauri::command]
 fn start_merge(
     window: tauri::WebviewWindow,
     generation: u64,
     order: Vec<usize>,
+    pages: Option<Vec<String>>,
     channel: Channel<ConvertEvent>,
     selection: tauri::State<'_, InputSelection>,
     jobs: tauri::State<'_, convert_job::ActiveJob>,
@@ -552,6 +556,7 @@ fn start_merge(
         return Err("Merging is only available in the main window.".into());
     }
     let mut sources = merge_sources(&selection, generation, &order)?;
+    let pages = merge_pages(&sources, pages)?;
     let source = sources.remove(0);
     let slot = jobs.begin(1)?;
     spawn_job(
@@ -560,11 +565,36 @@ fn start_merge(
         Plan::New {
             source,
             also: sources,
+            pages,
             preset: job_store::JobPreset::Merge(job_store::MergePreset::Merge),
             track: None,
         },
         channel,
     )
+}
+
+/// The page selections for a merge of `sources`: one per file, or none for every page of
+/// every file. Only PDFs take them.
+fn merge_pages(sources: &[PathBuf], pages: Option<Vec<String>>) -> Result<Vec<String>, String> {
+    let Some(pages) = pages.filter(|pages| pages.iter().any(|text| !text.trim().is_empty())) else {
+        return Ok(Vec::new());
+    };
+    if pages.len() != sources.len() {
+        return Err("The page list does not match the files to merge.".into());
+    }
+    if !sources
+        .first()
+        .is_some_and(|source| inputs::has_pdf_extension(source))
+    {
+        return Err("Pages can only be chosen when merging PDFs.".into());
+    }
+    if pages
+        .iter()
+        .any(|text| text.len() > pdf_pages::MAX_SELECTION_LEN)
+    {
+        return Err(pdf_pages::SelectionError::TooLong.to_string());
+    }
+    Ok(pages)
 }
 
 /// The files to merge, in order. A file may appear more than once; fewer than two files
@@ -609,6 +639,8 @@ enum Plan {
     New {
         source: PathBuf,
         also: Vec<PathBuf>,
+        /// The pages of each PDF a merge takes, `source` first; empty for every page.
+        pages: Vec<String>,
         preset: job_store::JobPreset,
         track: Option<u32>,
     },
@@ -660,11 +692,12 @@ fn convert_one(
     }
     let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let history = app.state::<job_history::JobHistory>();
-        let (record, source, also, preset, track) = record_start(&history, plan)?;
+        let (record, source, also, pages, preset, track) = record_start(&history, plan)?;
         let end = run_preset(
             preset,
             &source,
             &also,
+            &pages,
             track,
             cancel,
             &mut |reserved| {
@@ -697,13 +730,15 @@ fn convert_one(
 /// Converts `source` with `preset`: audio with the media engine, which `engine` finds,
 /// and images without it. `track` applies to audio only; images report no progress. A
 /// merge joins `also` after `source`: PDFs, by the first file's type, with the PDF engine,
-/// which `pdf_engine` finds, and media with the media engine.
+/// which `pdf_engine` finds, taking `pages` from each (none: every page), and media with
+/// the media engine.
 // Each part of a job is passed separately.
 #[allow(clippy::too_many_arguments)]
 fn run_preset(
     preset: job_store::JobPreset,
     source: &std::path::Path,
     also: &[PathBuf],
+    pages: &[String],
     track: Option<u32>,
     cancel: &AtomicBool,
     reserved: &mut dyn FnMut(&output_file::ReservedOutput) -> Result<(), String>,
@@ -745,7 +780,7 @@ fn run_preset(
                 .chain(also.iter().cloned())
                 .collect();
             match pdf_engine() {
-                Ok(qpdf) => pdf_merge::run(&qpdf, &sources, cancel, reserved, report),
+                Ok(qpdf) => pdf_merge::run(&qpdf, &sources, pages, cancel, reserved, report),
                 Err(message) => convert_job::JobEnd::Failed {
                     message,
                     cleaned: true,
@@ -868,6 +903,7 @@ fn run_batch(
                 let plan = Plan::New {
                     source,
                     also: Vec::new(),
+                    pages: Vec::new(),
                     preset,
                     track,
                 };
@@ -1033,11 +1069,12 @@ fn show_batch_output(
 }
 
 /// What [`record_start`] recorded: the job's ID, its source and the files a merge joins
-/// after it, and how to convert them.
+/// after it with the pages it takes from each, and how to convert them.
 type Started = (
     String,
     PathBuf,
     Vec<PathBuf>,
+    Vec<String>,
     job_store::JobPreset,
     Option<u32>,
 );
@@ -1051,6 +1088,7 @@ fn record_start(history: &job_history::JobHistory, plan: Plan) -> Result<Started
         Plan::New {
             source,
             also,
+            pages,
             preset,
             track,
         } => {
@@ -1068,11 +1106,13 @@ fn record_start(history: &job_history::JobHistory, plan: Plan) -> Result<Started
                 .collect::<Result<Vec<_>, _>>()?;
             history.with(|store| {
                 let id = match preset {
-                    job_store::JobPreset::Merge(_) => store.queue_merge(fingerprint, joined)?,
+                    job_store::JobPreset::Merge(_) => {
+                        store.queue_merge(fingerprint, joined, pages.clone())?
+                    }
                     _ => store.queue(fingerprint, preset, track)?,
                 };
                 store.transition(&id, Running, Default::default())?;
-                Ok((id, source, also, preset, track))
+                Ok((id, source, also, pages, preset, track))
             })
         }
         Plan::Retry(id) => history.with(|store| {
@@ -1084,6 +1124,7 @@ fn record_start(history: &job_history::JobHistory, plan: Plan) -> Result<Started
                 id.clone(),
                 job.source.path.clone(),
                 also,
+                job.pages.clone(),
                 job.preset,
                 job.track,
             ))
@@ -1424,6 +1465,7 @@ mod tests {
             preset,
             &source,
             &[],
+            &[],
             None,
             &AtomicBool::new(false),
             &mut |_| Ok(()),
@@ -1438,6 +1480,7 @@ mod tests {
         let end = run_preset(
             media_convert::Preset::Mp3.into(),
             &source,
+            &[],
             &[],
             None,
             &AtomicBool::new(false),
@@ -1456,6 +1499,7 @@ mod tests {
             job_store::JobPreset::Merge(job_store::MergePreset::Merge),
             &source,
             std::slice::from_ref(&source),
+            &[],
             None,
             &AtomicBool::new(false),
             &mut |_| Ok(()),
@@ -1474,6 +1518,7 @@ mod tests {
             job_store::JobPreset::Merge(job_store::MergePreset::Merge),
             &pdf,
             std::slice::from_ref(&source),
+            &[],
             None,
             &AtomicBool::new(false),
             &mut |_| Ok(()),
@@ -1487,6 +1532,30 @@ mod tests {
                 if message == "The PDF engine is missing."
         ));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn merge_pages_are_one_per_file_and_only_for_pdfs() {
+        let pdfs = [PathBuf::from(r"C:\a.PDF"), PathBuf::from(r"C:\b.pdf")];
+        let blank = || Some(vec![String::new(), " ".to_string()]);
+        assert_eq!(merge_pages(&pdfs, None), Ok(Vec::new()));
+        assert_eq!(merge_pages(&pdfs, blank()), Ok(Vec::new()));
+        let chosen = vec!["2-1".to_string(), String::new()];
+        assert_eq!(merge_pages(&pdfs, Some(chosen.clone())), Ok(chosen));
+        assert_eq!(
+            merge_pages(&pdfs, Some(vec!["1".into()])),
+            Err("The page list does not match the files to merge.".into())
+        );
+        let media = [PathBuf::from(r"C:\a.m4a"), PathBuf::from(r"C:\b.pdf")];
+        assert_eq!(
+            merge_pages(&media, Some(vec!["1".into(), String::new()])),
+            Err("Pages can only be chosen when merging PDFs.".into())
+        );
+        assert_eq!(merge_pages(&media, blank()), Ok(Vec::new()));
+        assert_eq!(
+            merge_pages(&pdfs, Some(vec!["1,".repeat(600), String::new()])),
+            Err("This page list is too long.".into())
+        );
     }
 
     #[test]
@@ -1814,11 +1883,13 @@ mod tests {
         let history = job_history::JobHistory::new(Some(dir.join("jobs")));
         let merge = job_store::JobPreset::Merge(job_store::MergePreset::Merge);
         let run = |plan: Plan| {
-            let (record, source, also, preset, track) = record_start(&history, plan).unwrap();
+            let (record, source, also, pages, preset, track) =
+                record_start(&history, plan).unwrap();
             let end = run_preset(
                 preset,
                 &source,
                 &also,
+                &pages,
                 track,
                 &AtomicBool::new(false),
                 &mut |_| Ok(()),
@@ -1836,6 +1907,7 @@ mod tests {
         let (_, also, end) = run(Plan::New {
             source: b.clone(),
             also: vec![a.clone()],
+            pages: Vec::new(),
             preset: merge,
             track: None,
         });
@@ -1849,6 +1921,7 @@ mod tests {
         let (failed, _, end) = run(Plan::New {
             source: a.clone(),
             also: vec![other.clone()],
+            pages: Vec::new(),
             preset: merge,
             track: None,
         });
