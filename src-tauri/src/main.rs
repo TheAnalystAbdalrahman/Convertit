@@ -14,6 +14,9 @@ mod batch;
 mod convert_job;
 mod engine_locator;
 mod engine_process;
+// The image queue and commands use this in the next PR (#20).
+#[cfg_attr(not(test), allow(dead_code))]
+mod image_convert;
 mod job_history;
 mod job_store;
 mod media_convert;
