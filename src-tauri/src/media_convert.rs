@@ -143,12 +143,7 @@ pub fn ffmpeg_args(
     .collect();
     args.push(prefixed(input));
     let map = format!("0:{track}");
-    let codec: &[&str] = match preset {
-        Preset::Mp3 => &["-c:a", "libmp3lame", "-q:a", "2", "-f", "mp3"],
-        Preset::M4aCopy => &["-c:a", "copy", "-f", "ipod"],
-        Preset::Mp3Small => &["-c:a", "libmp3lame", "-q:a", "6", "-f", "mp3"],
-        Preset::M4aSmall => &["-c:a", "aac", "-b:a", "128k", "-f", "ipod"],
-    };
+    let codec = encode_args(preset);
     let common = [
         "-map",
         map.as_str(),
@@ -164,7 +159,19 @@ pub fn ffmpeg_args(
     Ok(args)
 }
 
-fn prefixed(path: &Path) -> OsString {
+/// The audio codec and muxer arguments for `preset`.
+pub fn encode_args(preset: Preset) -> &'static [&'static str] {
+    match preset {
+        Preset::Mp3 => &["-c:a", "libmp3lame", "-q:a", "2", "-f", "mp3"],
+        Preset::M4aCopy => &["-c:a", "copy", "-f", "ipod"],
+        Preset::Mp3Small => &["-c:a", "libmp3lame", "-q:a", "6", "-f", "mp3"],
+        Preset::M4aSmall => &["-c:a", "aac", "-b:a", "128k", "-f", "ipod"],
+    }
+}
+
+/// `path` with the `file:` prefix, so FFmpeg reads it as a local file and never as an
+/// option, a URL or another protocol.
+pub fn prefixed(path: &Path) -> OsString {
     let mut value = OsString::from("file:");
     value.push(path.as_os_str());
     value

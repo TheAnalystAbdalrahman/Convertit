@@ -21,6 +21,9 @@ mod media_convert;
 mod media_inspect;
 mod media_join;
 mod media_probe;
+// Called by the split job, the next part of #31.
+#[allow(dead_code)]
+mod media_split;
 mod output_file;
 mod output_path;
 mod rename_apply;
