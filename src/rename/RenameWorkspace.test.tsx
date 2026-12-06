@@ -23,10 +23,14 @@ beforeEach(() => {
 });
 
 afterEach(async () => {
-  // Whatever state a test ends in, axe-core finds nothing wrong with it.
-  assert.deepEqual(await axeProblems(container), []);
-  act(() => root.unmount());
-  container.remove();
+  try {
+    // Whatever state a test ends in, axe-core finds nothing wrong with it.
+    assert.deepEqual(await axeProblems(container), []);
+  } finally {
+    // Even after a failed check, so no React root is left for the next test.
+    act(() => root.unmount());
+    container.remove();
+  }
 });
 
 function rows(count: number, status: RowStatus = 'ready'): PreviewRow[] {
