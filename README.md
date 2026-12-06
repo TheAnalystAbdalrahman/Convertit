@@ -15,7 +15,7 @@ Convert · Compress · Merge · Split · Rename
 
 ## Why
 
-Converting, shrinking and renaming files shouldn't need a subscription, an account or an upload to someone else's server. Convertit is a free desktop app being built to do this everyday file work on your own computer. Today you can turn the audio in an MP4 into an MP3 file (or copy AAC audio into M4A), and rename many files at once with undo. Images, PDFs, video and large batches are still being built. It is the first in a series of free apps, with their source public on GitHub, built to replace software people are used to paying for every month.
+Converting, shrinking and renaming files shouldn't need a subscription, an account or an upload to someone else's server. Convertit is a free desktop app being built to do this everyday file work on your own computer. Today you can turn the audio in MP4, M4A and WAV files into MP3 or M4A, many files at a time, and rename many files at once with undo. Images, PDFs and video are still being built. It is the first in a series of free apps, with their source public on GitHub, built to replace software people are used to paying for every month.
 
 ## Principles
 
@@ -28,10 +28,11 @@ Converting, shrinking and renaming files shouldn't need a subscription, an accou
 
 **Version 0.1.0 · in development.** The desktop app opens with its Convert, Compress, Merge, Split and Rename sections.
 
-- **Convert.** Choose or drop MP4, M4A or WAV files and see each one's length and tracks. Then turn its audio into MP3, or copy AAC audio into M4A, with progress, Cancel and Show in folder.
+- **Convert.** Choose or drop MP4, M4A or WAV files and see each one's length and tracks. Convert them all at once into MP3, a smaller MP3, M4A at 128 kbit/s, or M4A with the original AAC audio. A few run at a time, and each file shows its own progress, result, Cancel and Show in folder. Files that cannot be converted are skipped, with the reason shown.
+- **Recent conversions.** Convert keeps a list of past conversions, even after a crash, with Retry for one that failed, was cancelled or was interrupted, if its original is unchanged.
 - **Rename.** Preview every new name, then rename the files and undo the last rename if you change your mind. Undo leaves alone any file edited or moved since.
 
-Compress, Merge and Split don't do anything yet.
+The Compress, Merge and Split sections don't do anything yet. The smaller audio formats live in Convert.
 
 | Feature | Status |
 |---|---|
@@ -39,15 +40,17 @@ Compress, Merge and Split don't do anything yet.
 | Choose MP4, M4A and WAV files in Convert (up to 1,000 at once) | ✅ Available |
 | Drag and drop files into Convert | ✅ Available |
 | See details of each chosen MP4, M4A or WAV file (length, audio and video tracks) | ✅ Available |
-| Turn the audio in an MP4 into MP3, or copy its AAC audio into M4A | ✅ Available |
-| Progress, Cancel and Show in folder for a conversion | ✅ Available |
+| Turn the audio in MP4, M4A and WAV files into MP3, or copy AAC audio into M4A | ✅ Available |
+| Convert many files at once, a few at a time, with a result for each | ✅ Available |
+| Progress, Cancel and Show in folder for each file, and Cancel all | ✅ Available |
+| Smaller MP3 and 128 kbit/s M4A, with a note when a result is larger than its original | ✅ Available |
+| List of recent conversions with Retry, kept after a crash | ✅ Available |
+| Unfinished files from a crash are cleaned up at the next start | ✅ Available |
 | Converted files never replace existing ones | ✅ Available |
 | Preview a bulk rename and spot name clashes before anything changes | ✅ Available |
 | Apply a bulk rename and undo it | ✅ Available |
-| Large batches with per-file results, resumed after a crash | 🚧 In progress |
 | Convert and compress JPEG, PNG and WebP images | 📋 Planned |
 | Merge, split and slim down PDFs | 📋 Planned |
-| Compress audio with simple quality presets | 📋 Planned |
 | Convert and compress common video formats | 📋 Planned |
 | Merge and split audio and video | 📋 Planned |
 | Saved presets and watched folders | 📋 Planned |
@@ -56,9 +59,9 @@ Compress, Merge and Split don't do anything yet.
 
 ## What's next
 
-1. **Whole batches.** You will be able to queue many files, see a result for each one, and pick up where you left off after a crash.
-2. **Images.** You will be able to convert and compress JPEG, PNG and WebP images.
-3. **PDFs.** You will be able to merge PDFs in the order you choose and split them into page ranges.
+1. **Images.** You will be able to convert and compress JPEG, PNG and WebP images.
+2. **PDFs.** You will be able to merge PDFs in the order you choose and split them into page ranges.
+3. **Video.** You will be able to convert and shrink common video files.
 
 ## Changelog
 
@@ -70,6 +73,9 @@ Compress, Merge and Split don't do anything yet.
 - Convert shows the length and the audio and video tracks of each chosen MP4, M4A or WAV file.
 - Convert turns the audio in an MP4 into MP3, or copies AAC audio into M4A without re-encoding. It shows progress, can cancel, checks the result, and offers Show in folder. The original is never changed, and the new file never replaces an existing one.
 - Rename applies a previewed batch and can undo the last one. If any file changed since the preview, nothing is renamed. Undo skips files that were edited or moved since the rename and says why. If Convertit closes in the middle of a rename or undo, it puts back every file it can the next time it starts, and says if any could not be.
+- Convert runs many files as one batch, a few at a time (you can choose how many), with progress, a result, Cancel and Show in folder for each file, Cancel all, and a summary. A file that fails does not stop the others, and files that cannot be converted are listed with the reason before anything runs.
+- Convert adds two smaller audio formats: a smaller MP3 and M4A at 128 kbit/s. A result that ends up larger than its original says so.
+- Convert records each conversion. Recent conversions lists them with Retry, which first checks that the original is unchanged, and Clear finished. If Convertit closes in the middle of a conversion, the next start marks it as interrupted and removes the unfinished file. FFmpeg stops when Convertit does.
 - Every change to `main` is built and checked on Windows automatically.
 
 ## Download
