@@ -11,7 +11,7 @@ use std::time::Duration;
 use serde::Serialize;
 
 use crate::engine_locator::{self, Engine};
-use crate::engine_process::{self, Limits, RunError};
+use crate::engine_process::{self, Limits, NoWatch, RunError, Watch};
 use crate::media_probe::{self, MediaInfo, ProbeError, StreamKind};
 
 /// How long one probe may take. Local files normally take well under a second.
@@ -101,8 +101,18 @@ impl From<&MediaInfo> for MediaSummary {
 
 /// Probes one file. Every failure becomes a short message for that file.
 pub fn inspect_file(engine: &Engine, path: &Path) -> Result<MediaInfo, String> {
+    inspect_file_watched(engine, path, &mut NoWatch)
+}
+
+/// [`inspect_file`], stopping FFprobe when `watch` reports cancellation.
+pub fn inspect_file_watched(
+    engine: &Engine,
+    path: &Path,
+    watch: &mut dyn Watch,
+) -> Result<MediaInfo, String> {
     let args = media_probe::probe_args(path).map_err(|error| error.to_string())?;
-    let output = match engine_process::run_engine(&engine.ffprobe(), &args, &PROBE_LIMITS) {
+    let run = engine_process::run_engine_watched(&engine.ffprobe(), &args, &PROBE_LIMITS, watch);
+    let output = match run {
         Ok(output) => output,
         Err(RunError::TimedOut) => {
             return Err("Reading this file took too long, so it was skipped.".into());

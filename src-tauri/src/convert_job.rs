@@ -7,6 +7,7 @@
 
 use std::ffi::OsString;
 use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -15,10 +16,10 @@ use std::time::Duration;
 use serde::Serialize;
 
 use crate::engine_locator::Engine;
-use crate::engine_process::{self, Limits, RunError, Watch};
+use crate::engine_process::{self, Limits, Watch};
 use crate::media_convert::{self, Preset, Progress, ProgressParser};
 use crate::media_inspect;
-use crate::output_file::ReservedOutput;
+use crate::output_file::{PublishError, ReservedOutput};
 use crate::output_path::OutputPlanner;
 
 /// Conversions of very long recordings can take a while; anything longer is stuck.
@@ -70,18 +71,19 @@ pub enum JobEnd {
 
 /// The one conversion that may run at a time, and its cancel flag.
 #[derive(Debug, Default)]
-pub struct ActiveJob(Mutex<Option<Arc<AtomicBool>>>);
+pub struct ActiveJob(Arc<Mutex<Option<Arc<AtomicBool>>>>);
 
-/// Marks a job as running until dropped.
+/// Marks a job as running until dropped. It owns its link to [`ActiveJob`], so it can be
+/// claimed on the command thread and moved into the worker.
 #[derive(Debug)]
-pub struct JobSlot<'a> {
-    job: &'a ActiveJob,
+pub struct JobSlot {
+    active: Arc<Mutex<Option<Arc<AtomicBool>>>>,
     pub cancel: Arc<AtomicBool>,
 }
 
 impl ActiveJob {
     /// Claims the slot, or fails if a conversion is already running.
-    pub fn begin(&self) -> Result<JobSlot<'_>, &'static str> {
+    pub fn begin(&self) -> Result<JobSlot, &'static str> {
         let mut active = self
             .0
             .lock()
@@ -91,7 +93,10 @@ impl ActiveJob {
         }
         let cancel = Arc::new(AtomicBool::new(false));
         *active = Some(Arc::clone(&cancel));
-        Ok(JobSlot { job: self, cancel })
+        Ok(JobSlot {
+            active: Arc::clone(&self.0),
+            cancel,
+        })
     }
 
     /// Asks the running conversion to stop. Returns `false` when none is running, so
@@ -107,11 +112,20 @@ impl ActiveJob {
     }
 }
 
-impl Drop for JobSlot<'_> {
+impl Drop for JobSlot {
     fn drop(&mut self) {
-        if let Ok(mut active) = self.job.0.lock() {
+        if let Ok(mut active) = self.active.lock() {
             *active = None;
         }
+    }
+}
+
+/// Stops an FFprobe run when the job is cancelled.
+struct CancelWatch<'a>(&'a AtomicBool);
+
+impl Watch for CancelWatch<'_> {
+    fn cancelled(&self) -> bool {
+        self.0.load(Ordering::SeqCst)
     }
 }
 
@@ -136,7 +150,8 @@ impl Watch for JobWatch<'_> {
 
 /// Converts `source` with `preset`. `track` is the audio stream index to use; `None` takes
 /// the only audio track and fails if there are several. Setting `cancel` stops the job at
-/// the next step, including while FFmpeg runs.
+/// the next step, including while FFprobe or FFmpeg runs; a job cancelled before it ends
+/// always ends as cancelled.
 pub fn run_job(
     engine: &Engine,
     source: &Path,
@@ -145,41 +160,51 @@ pub fn run_job(
     cancel: &AtomicBool,
     report: &mut dyn FnMut(JobUpdate),
 ) -> JobEnd {
-    let failed = |message: String| JobEnd::Failed {
-        message,
-        cleaned: true,
+    let cancelled = || cancel.load(Ordering::SeqCst);
+    // Until the output is reserved nothing has been written, so there is nothing to clean.
+    let stop = |message: String| {
+        if cancelled() {
+            JobEnd::Cancelled { cleaned: true }
+        } else {
+            JobEnd::Failed {
+                message,
+                cleaned: true,
+            }
+        }
     };
-    // Everything up to here checks the plan; nothing has been written yet.
-    let info = match media_inspect::inspect_file(engine, source) {
+    if cancelled() {
+        return JobEnd::Cancelled { cleaned: true };
+    }
+    let info = match media_inspect::inspect_file_watched(engine, source, &mut CancelWatch(cancel)) {
         Ok(info) => info,
-        Err(message) => return failed(message),
+        Err(message) => return stop(message),
     };
     let chosen = match media_convert::choose_track(&info, track) {
         Ok(stream) => stream,
-        Err(error) => return failed(error.to_string()),
+        Err(error) => return stop(error.to_string()),
     };
     if let Err(error) = media_convert::check_compatible(preset, chosen) {
-        return failed(error.to_string());
+        return stop(error.to_string());
     }
     let expected = media_convert::expected_duration(&info, chosen);
-    if cancel.load(Ordering::SeqCst) {
+    if cancelled() {
         return JobEnd::Cancelled { cleaned: true };
     }
     let Some(dir) = source.parent() else {
-        return failed("The source file has no folder.".into());
+        return stop("The source file has no folder.".into());
     };
     let reserved = match ReservedOutput::create(dir) {
         Ok(reserved) => reserved,
         Err(error) => {
-            return failed(format!(
-                "The output could not be created next to the source: {error}"
+            return stop(format!(
+                "The output could not be created next to the source. {error}"
             ));
         }
     };
     let args = match media_convert::ffmpeg_args(preset, source, chosen.index, reserved.temp_path())
     {
         Ok(args) => args,
-        Err(error) => return discard(reserved, Err(error.to_string())),
+        Err(error) => return discard(reserved, cancel, error.to_string()),
     };
 
     report(JobUpdate::Started {
@@ -195,23 +220,25 @@ pub fn run_job(
     let report = watch.report;
     match run {
         Ok(output) if output.status.success() => {}
-        Ok(output) => {
-            return discard(reserved, Err(engine_failure(&output.stderr)));
-        }
-        Err(RunError::Cancelled) => return discard(reserved, Ok(())),
-        Err(error) => return discard(reserved, Err(error.to_string())),
+        Ok(output) => return discard(reserved, cancel, engine_failure(&output.stderr)),
+        Err(error) => return discard(reserved, cancel, error.to_string()),
     }
 
-    report(JobUpdate::Validating);
-    let checked = media_inspect::inspect_file(engine, reserved.temp_path()).and_then(|output| {
-        media_convert::validate_output(preset, chosen, expected, &output)
-            .map_err(|error| error.to_string())
-    });
-    if let Err(message) = checked {
-        return discard(reserved, Err(message));
+    if cancelled() {
+        return discard(reserved, cancel, String::new());
     }
-    if cancel.load(Ordering::SeqCst) {
-        return discard(reserved, Ok(()));
+    report(JobUpdate::Validating);
+    let checked =
+        media_inspect::inspect_file_watched(engine, reserved.temp_path(), &mut CancelWatch(cancel))
+            .and_then(|output| {
+                media_convert::validate_output(preset, chosen, expected, &output)
+                    .map_err(|error| error.to_string())
+            });
+    if let Err(message) = checked {
+        return discard(reserved, cancel, message);
+    }
+    if cancelled() {
+        return discard(reserved, cancel, String::new());
     }
 
     let temp = reserved.temp_path().to_path_buf();
@@ -219,20 +246,27 @@ pub fn run_job(
     let candidates = std::iter::from_fn(|| planner.plan(source, preset.extension()).ok());
     match reserved.publish_first_free(candidates) {
         Ok(output) => JobEnd::Finished { output },
-        // The reserved file removes itself when publication fails; report whether it did.
+        // A failed publication removes the reserved file when it can prove the file is its
+        // own; after these two errors it cannot, so the file stays.
         Err(error) => JobEnd::Failed {
-            message: format!("The output could not be saved: {error}"),
-            cleaned: !temp.exists(),
+            message: error.to_string(),
+            cleaned: !matches!(
+                error,
+                PublishError::OwnershipLost | PublishError::DestinationChanged
+            ) && fs::symlink_metadata(&temp)
+                .is_err_and(|error| error.kind() == io::ErrorKind::NotFound),
         },
     }
 }
 
-/// Removes the temporary output and ends the job as cancelled (`Ok`) or failed (`Err`).
-fn discard(reserved: ReservedOutput, end: Result<(), String>) -> JobEnd {
+/// Removes the temporary output. The job ends as cancelled if cancellation was asked for,
+/// otherwise as failed with `message`.
+fn discard(reserved: ReservedOutput, cancel: &AtomicBool, message: String) -> JobEnd {
     let cleaned = reserved.discard().is_ok();
-    match end {
-        Ok(()) => JobEnd::Cancelled { cleaned },
-        Err(message) => JobEnd::Failed { message, cleaned },
+    if cancel.load(Ordering::SeqCst) {
+        JobEnd::Cancelled { cleaned }
+    } else {
+        JobEnd::Failed { message, cleaned }
     }
 }
 
@@ -249,18 +283,22 @@ fn existing_names(dir: &Path) -> Vec<OsString> {
         .unwrap_or_default()
 }
 
-/// FFmpeg's last error line, which names the cause, or a general message.
+/// FFmpeg's last error line, which names the cause, or a general message. FFmpeg puts the
+/// file it was working on before the cause (`file:C:\x\a.part: Permission denied`), so only
+/// the part after the last `": "` is kept when the line mentions a file.
 fn engine_failure(stderr: &[u8]) -> String {
     let text = String::from_utf8_lossy(stderr);
-    let last = text
-        .lines()
-        .map(str::trim)
-        .rfind(|line| !line.is_empty())
-        .map(|line| line.chars().take(300).collect::<String>());
-    match last {
-        Some(line) => format!("The conversion failed: {line}"),
-        None => "The conversion failed.".into(),
-    }
+    let Some(line) = text.lines().map(str::trim).rfind(|line| !line.is_empty()) else {
+        return "The conversion failed.".into();
+    };
+    let names_a_file = line.contains("file:") || line.contains(":\\") || line.contains(":/");
+    let cause = match line.rsplit_once(": ") {
+        Some((_, cause)) if names_a_file => cause,
+        _ if names_a_file => return "The conversion failed.".into(),
+        _ => line,
+    };
+    let cause: String = cause.chars().take(300).collect();
+    format!("The conversion failed: {cause}")
 }
 
 #[cfg(test)]
@@ -281,7 +319,11 @@ mod tests {
         assert!(slot.cancel.load(Ordering::SeqCst));
         drop(slot);
         assert!(!job.cancel(), "cancelling after completion does nothing");
-        assert!(!job.begin().unwrap().cancel.load(Ordering::SeqCst));
+        let slot = job.begin().unwrap();
+        assert!(
+            !slot.cancel.load(Ordering::SeqCst),
+            "a new job starts uncancelled"
+        );
     }
 
     #[test]
@@ -293,6 +335,17 @@ mod tests {
         assert_eq!(engine_failure(b""), "The conversion failed.");
         let long = "x".repeat(1000);
         assert_eq!(engine_failure(long.as_bytes()).chars().count(), 23 + 300);
+        // Paths never reach the page; only FFmpeg's cause does.
+        assert_eq!(
+            engine_failure(
+                br"[out] file:\\?\C:\Users\me\.convertit-1-2.part: No space left on device"
+            ),
+            "The conversion failed: No space left on device"
+        );
+        assert_eq!(
+            engine_failure(br"Error opening C:\x\a.mp4"),
+            "The conversion failed."
+        );
     }
 
     #[test]
@@ -354,19 +407,56 @@ mod tests {
         names
     }
 
-    /// The verified development engine and the MP4 corpus, when both are configured.
-    fn setup() -> Option<(Engine, PathBuf)> {
-        let (Some(dir), Some(corpus)) = (
-            std::env::var_os(engine_locator::ENGINE_DIR_VAR),
-            std::env::var_os("CONVERTIT_MP4_CORPUS"),
-        ) else {
-            eprintln!("skipped: CONVERTIT_ENGINE_DIR and CONVERTIT_MP4_CORPUS are not set");
+    /// The verified development engine, when `CONVERTIT_ENGINE_DIR` is set.
+    fn engine() -> Option<Engine> {
+        let Some(dir) = std::env::var_os(engine_locator::ENGINE_DIR_VAR) else {
+            eprintln!("skipped: CONVERTIT_ENGINE_DIR is not set");
             return None;
         };
         let candidates = engine_locator::candidate_dirs(|| None, Some(dir)).unwrap();
         let (version, pins) = engine_locator::pins().unwrap();
-        let engine = engine_locator::locate_in(&candidates, &version, &pins).unwrap();
-        Some((engine, PathBuf::from(corpus)))
+        Some(engine_locator::locate_in(&candidates, &version, &pins).unwrap())
+    }
+
+    /// The engine and the MP4 corpus, when both are configured.
+    fn setup() -> Option<(Engine, PathBuf)> {
+        let Some(corpus) = std::env::var_os("CONVERTIT_MP4_CORPUS") else {
+            eprintln!("skipped: CONVERTIT_MP4_CORPUS is not set");
+            return None;
+        };
+        Some((engine()?, PathBuf::from(corpus)))
+    }
+
+    /// Writes a sine tone of `seconds` to `output` with FFmpeg, encoded with `codec`.
+    fn generate(engine: &Engine, output: &Path, seconds: u32, codec: &str) {
+        let tone = format!("sine=frequency=440:sample_rate=44100:duration={seconds}");
+        let args: Vec<OsString> = [
+            "-hide_banner",
+            "-v",
+            "error",
+            "-nostdin",
+            "-f",
+            "lavfi",
+            "-i",
+            &tone,
+            "-ac",
+            "2",
+            "-c:a",
+            codec,
+            "-f",
+            "mp4",
+        ]
+        .into_iter()
+        .map(OsString::from)
+        .chain([output.as_os_str().to_owned()])
+        .collect();
+        assert!(
+            Command::new(engine.ffmpeg())
+                .args(&args)
+                .status()
+                .unwrap()
+                .success()
+        );
     }
 
     fn convert(
@@ -460,39 +550,11 @@ mod tests {
 
     #[test]
     fn cancelling_stops_ffmpeg_and_removes_the_partial_output() {
-        let Some((engine, _)) = setup() else { return };
+        let Some(engine) = engine() else { return };
         let tmp = TempDir::new("cancel");
         let source = tmp.0.join("long.mp4");
         // Ten minutes of stereo audio: encoding takes long enough to cancel mid-run.
-        let args: Vec<OsString> = [
-            "-hide_banner",
-            "-v",
-            "error",
-            "-nostdin",
-            "-f",
-            "lavfi",
-            "-i",
-            "sine=frequency=440:sample_rate=44100:duration=600",
-            "-ac",
-            "2",
-            "-c:a",
-            "aac",
-            "-b:a",
-            "64k",
-            "-f",
-            "mp4",
-        ]
-        .into_iter()
-        .map(OsString::from)
-        .chain([source.clone().into_os_string()])
-        .collect();
-        assert!(
-            Command::new(engine.ffmpeg())
-                .args(&args)
-                .status()
-                .unwrap()
-                .success()
-        );
+        generate(&engine, &source, 600, "aac");
         let before = sha256(&source);
 
         // Already cancelled: nothing is reserved or started.
@@ -520,6 +582,99 @@ mod tests {
         assert!(!updates.contains(&JobUpdate::Validating));
         assert!(started.elapsed() < Duration::from_secs(10));
         assert_eq!(names(&tmp.0), ["long.mp4"]);
+        assert_eq!(sha256(&source), before);
+    }
+
+    #[test]
+    fn cancelling_during_validation_keeps_nothing() {
+        let Some(engine) = engine() else { return };
+        let tmp = TempDir::new("validate");
+        let source = tmp.0.join("short.mp4");
+        generate(&engine, &source, 2, "aac");
+        let cancel = AtomicBool::new(false);
+        let end = run_job(
+            &engine,
+            &source,
+            Preset::Mp3,
+            None,
+            &cancel,
+            &mut |update| {
+                if update == JobUpdate::Validating {
+                    cancel.store(true, Ordering::SeqCst);
+                }
+            },
+        );
+        assert_eq!(end, JobEnd::Cancelled { cleaned: true });
+        assert_eq!(names(&tmp.0), ["short.mp4"]);
+    }
+
+    #[test]
+    fn incompatible_tracks_are_rejected_before_anything_is_written() {
+        let Some(engine) = engine() else { return };
+        let tmp = TempDir::new("incompatible");
+        let source = tmp.0.join("mp3 audio.mp4");
+        generate(&engine, &source, 1, "libmp3lame");
+        let idle = AtomicBool::new(false);
+        let (end, updates) = convert(&engine, &source, Preset::M4aCopy, None, &idle);
+        match end {
+            JobEnd::Failed { message, cleaned } => {
+                assert!(cleaned);
+                assert!(message.contains("AAC"), "{message}");
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(updates.is_empty());
+        assert_eq!(names(&tmp.0), ["mp3 audio.mp4"]);
+    }
+
+    /// Denies everyone the right to add files to `dir` until dropped.
+    struct WriteDenied<'a>(&'a Path);
+
+    impl<'a> WriteDenied<'a> {
+        fn new(dir: &'a Path) -> Self {
+            let output = Command::new("icacls")
+                .arg(dir)
+                .args(["/deny", "*S-1-1-0:(WD,AD)"])
+                .output()
+                .unwrap();
+            assert!(output.status.success());
+            Self(dir)
+        }
+    }
+
+    impl Drop for WriteDenied<'_> {
+        fn drop(&mut self) {
+            let _ = Command::new("icacls")
+                .arg(self.0)
+                .args(["/remove:d", "*S-1-1-0"])
+                .output();
+        }
+    }
+
+    #[test]
+    fn an_unwritable_folder_fails_clearly_and_keeps_its_files() {
+        let Some(engine) = engine() else { return };
+        let tmp = TempDir::new("readonly");
+        let source = tmp.0.join("song.mp4");
+        generate(&engine, &source, 1, "aac");
+        let before = sha256(&source);
+        let idle = AtomicBool::new(false);
+        let (end, updates) = {
+            let _denied = WriteDenied::new(&tmp.0);
+            convert(&engine, &source, Preset::Mp3, None, &idle)
+        };
+        match end {
+            JobEnd::Failed { message, cleaned } => {
+                assert!(cleaned);
+                assert!(
+                    message.starts_with("The output could not be created"),
+                    "{message}"
+                );
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(updates.is_empty());
+        assert_eq!(names(&tmp.0), ["song.mp4"]);
         assert_eq!(sha256(&source), before);
     }
 }

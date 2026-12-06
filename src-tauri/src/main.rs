@@ -347,13 +347,49 @@ async fn inspect_inputs(
     .map_err(str::to_string)
 }
 
+/// How a conversion ended, as the page sees it: the output's file name, never its path.
+#[derive(Clone, Debug, PartialEq, serde::Serialize)]
+#[serde(
+    tag = "kind",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+enum ConvertEnd {
+    Finished { name: String },
+    Cancelled { cleaned: bool },
+    Failed { message: String, cleaned: bool },
+}
+
+impl From<&convert_job::JobEnd> for ConvertEnd {
+    fn from(end: &convert_job::JobEnd) -> Self {
+        match end {
+            convert_job::JobEnd::Finished { output } => Self::Finished {
+                name: output
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_default(),
+            },
+            convert_job::JobEnd::Cancelled { cleaned } => Self::Cancelled { cleaned: *cleaned },
+            convert_job::JobEnd::Failed { message, cleaned } => Self::Failed {
+                message: message.clone(),
+                cleaned: *cleaned,
+            },
+        }
+    }
+}
+
 /// Everything the page hears about one conversion: progress, then exactly one ending.
 #[derive(Clone, Debug, serde::Serialize)]
 #[serde(untagged)]
 enum ConvertEvent {
     Update(convert_job::JobUpdate),
-    End(convert_job::JobEnd),
+    End(ConvertEnd),
 }
+
+/// Set when the window was asked to close during a conversion: it closes once the
+/// cancelled job has cleaned up.
+#[derive(Default)]
+struct CloseAfterJob(AtomicBool);
 
 /// Converts the chosen file at `index` with `preset`. `track` picks the audio stream when
 /// the file has several. Runs off the event loop; one conversion runs at a time.
@@ -364,19 +400,21 @@ async fn start_conversion(
     preset: media_convert::Preset,
     track: Option<u32>,
     channel: Channel<ConvertEvent>,
+    selection: tauri::State<'_, InputSelection>,
+    jobs: tauri::State<'_, convert_job::ActiveJob>,
 ) -> Result<(), String> {
     if window.label() != MAIN_WINDOW {
         return Err("Conversion is only available in the main window.".into());
     }
+    let (paths, _) = selection.snapshot()?;
+    let source = paths
+        .get(index)
+        .ok_or("That file is no longer chosen.")?
+        .clone();
+    // Claimed here, before any waiting, so a Cancel right after Start always reaches it.
+    let slot = jobs.begin()?;
     let app = window.app_handle().clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        let (paths, _) = app.state::<InputSelection>().snapshot()?;
-        let source = paths
-            .get(index)
-            .ok_or("That file is no longer chosen.")?
-            .clone();
-        let jobs = app.state::<convert_job::ActiveJob>();
-        let slot = jobs.begin()?;
+    let end = tauri::async_runtime::spawn_blocking(move || {
         let end = match app.state::<media_inspect::EngineCache>().get() {
             Ok(engine) => convert_job::run_job(
                 &engine,
@@ -394,12 +432,20 @@ async fn start_conversion(
             },
         };
         drop(slot);
-        let _ = channel.send(ConvertEvent::End(end));
-        Ok::<(), &'static str>(())
+        let _ = channel.send(ConvertEvent::End((&end).into()));
+        end
     })
     .await
-    .map_err(|_| "The conversion could not be run.".to_string())?
-    .map_err(str::to_string)
+    .map_err(|_| "The conversion could not be run.".to_string())?;
+    drop(end);
+    if window
+        .state::<CloseAfterJob>()
+        .0
+        .swap(false, Ordering::SeqCst)
+    {
+        let _ = window.close();
+    }
+    Ok(())
 }
 
 /// Asks the running conversion to stop; `false` if none is running.
@@ -457,6 +503,19 @@ fn watch_input_drops(
 /// network path can still stall the window there. The scope grants nothing on its own: the
 /// app's capabilities include no fs plugin or asset-protocol permission.
 fn on_window_event(window: &tauri::Window, event: &WindowEvent) {
+    if let WindowEvent::CloseRequested { api, .. } = event
+        && window.label() == MAIN_WINDOW
+        && window.state::<convert_job::ActiveJob>().cancel()
+    {
+        // Closing now would leave FFmpeg running and its temporary file behind. Cancel,
+        // and close once the job has cleaned up.
+        api.prevent_close();
+        window
+            .state::<CloseAfterJob>()
+            .0
+            .store(true, Ordering::SeqCst);
+        return;
+    }
     let WindowEvent::DragDrop(drag) = event else {
         return;
     };
@@ -542,6 +601,7 @@ fn main() -> Result<(), tauri::Error> {
         .manage(rename_session::RenameSelection::default())
         .manage(media_inspect::EngineCache::default())
         .manage(convert_job::ActiveJob::default())
+        .manage(CloseAfterJob::default())
         .on_window_event(on_window_event)
         .invoke_handler(tauri::generate_handler![
             get_app_info,
@@ -560,6 +620,37 @@ fn main() -> Result<(), tauri::Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn conversion_events_reach_the_page_without_paths() {
+        let json = |event: ConvertEvent| serde_json::to_value(event).unwrap();
+        let finished = convert_job::JobEnd::Finished {
+            output: PathBuf::from(r"C:\Music\ü 音.mp3"),
+        };
+        assert_eq!(
+            json(ConvertEvent::End((&finished).into())),
+            serde_json::json!({"kind": "finished", "name": "ü 音.mp3"})
+        );
+        assert_eq!(
+            json(ConvertEvent::End(ConvertEnd::Cancelled { cleaned: true })),
+            serde_json::json!({"kind": "cancelled", "cleaned": true})
+        );
+        assert_eq!(
+            json(ConvertEvent::Update(convert_job::JobUpdate::Validating)),
+            serde_json::json!({"kind": "validating"})
+        );
+        let progress = media_convert::Progress {
+            out_seconds: None,
+            fraction: None,
+            done: false,
+        };
+        assert_eq!(
+            json(ConvertEvent::Update(convert_job::JobUpdate::Progress(
+                progress
+            ))),
+            serde_json::json!({"kind": "progress", "outSeconds": null, "fraction": null, "done": false})
+        );
+    }
 
     fn in_convert() -> InputSelection {
         let selection = InputSelection::default();
