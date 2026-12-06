@@ -196,3 +196,25 @@ test('keyboard focus stays in the list when rows move or are left out', () => {
   // Using all files again returns focus to the list.
   assert.equal(press('Use all files again'), 'Merge order, 4 files');
 });
+
+test('leaving every file out moves focus to Use all files again, and other updates leave focus alone', async () => {
+  invoke.mockImplementation(async (command: string) => (command === 'start_merge' ? 6 : undefined));
+  render({ names: ['a.m4a', 'b.m4a'] });
+  button('Leave a.m4a out')!.focus();
+  click('Leave a.m4a out');
+  assert.equal(document.activeElement?.getAttribute('aria-label'), 'Leave b.m4a out');
+  click('Leave b.m4a out');
+  assert.equal(document.activeElement?.textContent, 'Use all files again');
+  click('Use all files again');
+  assert.equal(document.activeElement?.getAttribute('aria-label'), 'Merge order, 2 files');
+
+  // A control outside the panel keeps focus through a merge and a new selection.
+  const outside = document.createElement('button');
+  document.body.append(outside);
+  outside.focus();
+  await act(async () => button('Merge')!.click());
+  send({ kind: 'finished', name: 'a joined.m4a' });
+  render({ selection: 2, names: ['x.mp4', 'y.mp4'] });
+  assert.equal(document.activeElement, outside);
+  outside.remove();
+});
