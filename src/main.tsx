@@ -7,6 +7,7 @@ import { JobHistory } from './convert/JobHistory';
 import { describeDetail, detailOf, type FileDetail, type InspectUpdate } from './convert/inspection';
 import { MergePanel } from './merge/MergePanel';
 import { RenameWorkspace } from './rename/RenameWorkspace';
+import { SplitPanel } from './split/SplitPanel';
 import './styles.css';
 
 interface AppInfo {
@@ -41,17 +42,39 @@ type PickOutcome =
   | { kind: 'cancelled' | 'stale' };
 
 const IGNORED_DROP =
-  'Dropped files were ignored. Files can only be dropped in Convert or Merge, and the chosen files are unchanged.';
+  'Dropped files were ignored. Files can only be dropped in Convert, Merge or Split, and the chosen files are unchanged.';
 
 const ACTIVATE_FAILED =
   'Could not enable dropping or choosing files. Switch tools and back to try again.';
 const LEAVE_FAILED =
   'Could not leave this tool safely, so it is still showing. Try again, or restart Convertit.';
 
-/** Convert and Merge share the chosen files; other tools have their own. */
-function usesInputs(tool: Tool) {
-  return tool.name === 'Convert' || tool.name === 'Merge';
+/** The tools that share the chosen files; other tools have their own. */
+type InputTool = 'convert' | 'merge' | 'split';
+
+/** The tool's name when it shares the chosen files, or `null`. */
+function inputTool(tool: Tool): InputTool | null {
+  switch (tool.name) {
+    case 'Convert':
+      return 'convert';
+    case 'Merge':
+      return 'merge';
+    case 'Split':
+      return 'split';
+    default:
+      return null;
+  }
 }
+
+function usesInputs(tool: Tool) {
+  return inputTool(tool) !== null;
+}
+
+const DROP_HINTS: Record<InputTool, string> = {
+  convert: 'Drop MP4, M4A or WAV files, or JPEG, PNG or WebP images, here, or',
+  merge: 'Drop the MP4, M4A or WAV files to merge here, or',
+  split: 'Drop the MP4, M4A or WAV file to split here, or',
+};
 
 function countLabel(count: number) {
   return `${count} file${count === 1 ? '' : 's'}`;
@@ -67,14 +90,15 @@ function skippedSuffix(skipped: string | null) {
 
 function InputPicker({
   desktop,
-  merging,
+  tool,
   ready,
   onDropNotice,
   onJobEnded,
 }: {
   desktop: boolean;
-  /** Merge is showing: the chosen files are listed in the order they will be joined. */
-  merging: boolean;
+  /** The tool showing. Merge lists the chosen files in the order they will be joined, and
+   * Split shows the file it cuts, so only Convert lists them here. */
+  tool: InputTool;
   /** True only once Rust has acknowledged that Convert is the active workspace. */
   ready: boolean;
   /** Workspace-level notice for drops that Rust ignored; `''` clears it. Must be stable. */
@@ -222,13 +246,7 @@ function InputPicker({
     <section className="picker" aria-labelledby="picker-title">
       <h3 id="picker-title">Input files</h3>
       <div className="dropzone" data-dragging={dragging || undefined} aria-busy={picking}>
-        <p>
-          {dragging
-            ? 'Release to add the dropped files.'
-            : merging
-              ? 'Drop the MP4, M4A or WAV files to merge here, or'
-              : 'Drop MP4, M4A or WAV files, or JPEG, PNG or WebP images, here, or'}
-        </p>
+        <p>{dragging ? 'Release to add the dropped files.' : DROP_HINTS[tool]}</p>
         <button
           type="button"
           className="btn"
@@ -240,7 +258,7 @@ function InputPicker({
       </div>
       <p role="status">{status}</p>
       {names.length > 0 && <p role="status">{inspectStatus}</p>}
-      {names.length > 0 && !merging && (
+      {names.length > 0 && tool === 'convert' && (
         <ol className="files" tabIndex={0} aria-label={`Chosen files, ${countLabel(names.length)}`}>
           {names.map((name, index) => {
             const detail = details[index];
@@ -257,8 +275,8 @@ function InputPicker({
           })}
         </ol>
       )}
-      {/* Both stay mounted, so a running job keeps its progress when the tool changes. */}
-      <div hidden={merging}>
+      {/* All stay mounted, so a running job keeps its progress when the tool changes. */}
+      <div hidden={tool !== 'convert'}>
         <ConvertPanel
           desktop={desktop}
           selection={selection}
@@ -269,8 +287,19 @@ function InputPicker({
           onEnded={onJobEnded}
         />
       </div>
-      <div hidden={!merging}>
+      <div hidden={tool !== 'merge'}>
         <MergePanel
+          desktop={desktop}
+          selection={selection}
+          generation={generation}
+          names={names}
+          details={details}
+          unreadable={unreadable}
+          onEnded={onJobEnded}
+        />
+      </div>
+      <div hidden={tool !== 'split'}>
+        <SplitPanel
           desktop={desktop}
           selection={selection}
           generation={generation}
@@ -304,6 +333,7 @@ function App() {
   const [transitioning, setTransitioning] = useState(desktop);
   const isConvert = active.name === 'Convert';
   const isMerge = active.name === 'Merge';
+  const isSplit = active.name === 'Split';
   const hasInputs = usesInputs(active);
   const isRename = active.name === 'Rename';
 
@@ -344,7 +374,7 @@ function App() {
     // Ignore clicks while Rust has not answered, so invokes can never arrive out of order.
     if (transitionRef.current || tool === active) return;
     const entering = usesInputs(tool);
-    // Rust accepts drops in both Convert and Merge, so moving between them changes nothing there.
+    // Rust accepts drops in Convert, Merge and Split, so moving between them changes nothing there.
     if (!desktop || hasInputs === entering) {
       setActive(tool);
       setDropNotice('');
@@ -368,7 +398,7 @@ function App() {
       }
       return;
     }
-    // Leaving Convert or Merge: only show the other tool once Rust has stopped accepting drops.
+    // Leaving Convert, Merge or Split: only show the other tool once Rust has stopped accepting drops.
     // On failure stay (picker disabled) so a drop can't land behind another tool.
     try {
       await invoke('set_input_workspace', { convert: false });
@@ -439,7 +469,7 @@ function App() {
         <div hidden={!hasInputs}>
           <InputPicker
             desktop={desktop}
-            merging={isMerge}
+            tool={inputTool(active) ?? 'convert'}
             ready={ready}
             onDropNotice={setDropNotice}
             onJobEnded={jobEnded}
@@ -458,7 +488,9 @@ function App() {
               ? 'Converted files are saved next to the originals, which are never changed.'
               : isMerge
                 ? 'The merged file is saved next to the first file. The originals are never changed.'
-                : 'Not available in this build. Convertit does not open, change or save any files yet.'}
+                : isSplit
+                  ? 'Each part is saved next to the original, which is never changed.'
+                  : 'Not available in this build. Convertit does not open, change or save any files yet.'}
           </p>
         )}
       </main>
