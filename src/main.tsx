@@ -455,7 +455,8 @@ function App() {
         </section>
       </header>
 
-      <div className="tools" role="group" aria-label="Tools">
+      {/* A landmark, so screen reader users can jump to the tools. */}
+      <nav className="tools" aria-label="Tools">
         {TOOLS.map((tool) => (
           <button
             key={tool.name}
@@ -469,7 +470,7 @@ function App() {
             {tool.name}
           </button>
         ))}
-      </div>
+      </nav>
 
       <main className="workspace" data-tool={active.name.toLowerCase()}>
         <h2>{active.name}</h2>
