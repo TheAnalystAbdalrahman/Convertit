@@ -10,19 +10,20 @@ Convert · Compress · Merge · Split · Rename
 ![Version](https://img.shields.io/badge/version-0.1.0-blue)
 ![Status](https://img.shields.io/badge/status-in%20development-orange)
 ![Platform](https://img.shields.io/badge/platform-Windows%20x64-0078D6)
+[![Licence: MIT](https://img.shields.io/badge/licence-MIT-green)](LICENSE)
 
 </div>
 
 ## Why
 
-Converting, shrinking and renaming files shouldn't need a subscription, an account or an upload to someone else's server. Convertit is a free desktop app being built to do this everyday file work on your own computer. Today you can turn the audio in MP4, M4A and WAV files into MP3 or M4A (keeping the original audio in M4A needs an AAC track), convert and shrink JPEG, PNG and WebP images, many files at a time, join MP4 and M4A files, or WAV files, into one in the order you choose, cut parts out of them by time, and rename many files at once with undo. PDFs and video are still being built. It is the first in a series of free apps, with their source public on GitHub, built to replace software people are used to paying for every month.
+Converting, shrinking and renaming files shouldn't need a subscription, an account or an upload to someone else's server. Convertit is a free desktop app being built to do this everyday file work on your own computer. Today you can turn the audio in MP4, M4A and WAV files into MP3 or M4A (keeping the original audio in M4A needs an AAC track), convert and shrink JPEG, PNG and WebP images, many files at a time, join MP4 and M4A files, or WAV files, into one in the order you choose, cut parts out of them by time, and rename many files at once with undo. PDFs and video are still being built. It is the first in a series of free, open-source apps built to replace software people are used to paying for every month.
 
 ## Principles
 
 - **Offline.** No account, no upload, no telemetry. Your files never leave your computer.
 - **Safe.** Convert, Merge and Split never change the originals: they save a new file next to them and never replace an existing file. Rename changes only the names of the files you chose, never takes the name of a file outside that batch, and can undo its last batch, leaving alone any file edited or moved since.
 - **One workflow.** Five tools designed to share the same steps: choose files, preview, run, check the result.
-- **Free, with public source.** No price and no subscription. The source is public on GitHub.
+- **Free and open source.** No price and no subscription. The source is public on GitHub under the MIT licence.
 
 ## Status
 
@@ -120,13 +121,15 @@ To type-check and bundle the frontend, run `npm run build`. To run the frontend 
 
 ## Continuous integration
 
-`.github/workflows/windows.yml` runs on pull requests targeting `main` and on pushes to `main`. It uses a `windows-2025` runner, Node.js from `.node-version`, and the Rust toolchain pinned in `rust-toolchain.toml`. It checks formatting and the Cargo lockfile, runs the frontend tests, compiles the release executable without bundling, runs Clippy and runs the Rust tests. It does not produce installers or upload artifacts.
+`.github/workflows/windows.yml` runs on pull requests targeting `main` and on pushes to `main`. It uses a `windows-2025` runner, Node.js from `.node-version`, and the Rust toolchain pinned in `rust-toolchain.toml`. It checks formatting, the Cargo lockfile and the licences of third-party code, runs the frontend tests, compiles the release executable without bundling, runs Clippy and runs the Rust tests. It does not produce installers or upload artifacts.
 
 To reproduce the checks locally, run these from the repository root in the same order:
 
 ```powershell
 cargo fmt --manifest-path src-tauri/Cargo.toml --all --check
 cargo fetch --manifest-path src-tauri/Cargo.toml --locked --target x86_64-pc-windows-msvc
+python -m unittest discover -s scripts -p 'test_licence_inventory.py'
+python scripts/licence_inventory.py --check
 npm ci
 npm test
 npm run tauri -- build --no-bundle -- --locked
@@ -135,3 +138,7 @@ cargo test --manifest-path src-tauri/Cargo.toml --locked
 ```
 
 The release build runs `npm run build` itself, so you don't need a separate frontend build. If the formatting check fails, run `cargo fmt --manifest-path src-tauri/Cargo.toml --all` and commit the result.
+
+## Licence
+
+Convertit is released under the [MIT licence](LICENSE). The libraries it uses and the engines it runs, such as FFmpeg, keep their own licences. See [docs/licensing.md](docs/licensing.md) for what ships and what each release must include.
