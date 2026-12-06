@@ -79,7 +79,7 @@ The Compress, Merge and Split sections don't do anything yet. To save space, use
 - Convert runs many files as one batch, a few at a time (you can choose how many), with progress, a result, Cancel and Show in folder for each file, Cancel all, and a summary. A file that fails does not stop the others, and files that cannot be converted are listed with the reason before anything runs.
 - Convert adds two formats for saving space: a smaller MP3, and M4A at a fixed 128 kbit/s. Neither is always smaller than the original, so a result that ends up larger says so.
 - Convert records each conversion. Recent conversions lists them with Retry, which first checks that the original is unchanged, and Clear finished. If Convertit closes before a conversion finishes, the next start marks it as interrupted, along with any that were still waiting. It also removes the unfinished file a conversion left, if that is still the file Convertit made; one it cannot remove yet is tried again at the next start. FFmpeg stops when Convertit does.
-- Convert handles JPEG, PNG and WebP images: choose or drop them, see each one's type and size, and convert them to JPEG, PNG or WebP at high quality, balanced or small size, in the same list, history and Retry as audio. The picture is turned the way it is meant to be shown, its colour profile is kept, and location and other photo details are removed. Animated WebP and other image types are refused with a reason. Each result is checked before it is saved, and it never replaces an existing file.
+- Convert handles JPEG, PNG and WebP images: choose or drop them, see each one's type and size, and convert them to JPEG, PNG or WebP at high quality, balanced or small size, in the same list, history and Retry as audio. The picture is turned the way it is meant to be shown, and location and other photo details are removed. A colour profile is kept when it still describes the converted picture. Animated WebP and other image types are refused with a reason. Each result is checked before it is saved, and it never replaces an existing file.
 - Every change to `main` is built and checked on Windows automatically.
 
 ## Download
@@ -105,7 +105,7 @@ npm run tauri -- dev
 
 Select **Check connection** in the desktop window. The status should report the app name and version returned by Rust.
 
-- **Convert** reads and converts audio with FFmpeg. To get the development engine, follow [fixtures/FFMPEG.md](fixtures/FFMPEG.md), then set `CONVERTIT_ENGINE_DIR` to the prepared folder before starting the app. Without it, Convert cannot read or convert any file, images included.
+- **Convert** reads and converts audio with FFmpeg. To get the development engine, follow [fixtures/FFMPEG.md](fixtures/FFMPEG.md), then set `CONVERTIT_ENGINE_DIR` to the prepared folder before starting the app. Without it, Convert cannot read newly chosen files, images included, or convert audio. Retrying an image conversion from the history does not need it.
 - **Rename** renames real files. Try it on copies first.
 
 To type-check and bundle the frontend, run `npm run build`. To run the frontend unit and component tests, run `npm test`. To compile the desktop executable with embedded frontend assets, run `npm run tauri -- build --no-bundle`. The executable is `src-tauri/target/release/convertit.exe`.
