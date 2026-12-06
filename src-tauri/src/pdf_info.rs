@@ -146,7 +146,9 @@ fn is_device_name(stem: &str) -> bool {
 
 /// Whether a plain path still names `name` itself. Windows strips trailing dots and spaces
 /// from plain path components and reads device names, with or without an extension, as
-/// devices; a verbatim path does neither. Such a name is refused rather than changed.
+/// devices; a verbatim path does neither. Such a name is refused rather than changed. So is a
+/// name holding a character Windows does not allow in names, such as `/`, which a verbatim
+/// component keeps but a plain path reads as a separator.
 fn keeps_its_meaning(name: &OsStr) -> bool {
     let name = name.to_string_lossy();
     let stem = name
@@ -154,7 +156,9 @@ fn keeps_its_meaning(name: &OsStr) -> bool {
         .next()
         .unwrap_or_default()
         .trim_end_matches(' ');
-    !name.ends_with(['.', ' ']) && !is_device_name(stem)
+    let forbidden =
+        |c: char| c < ' ' || matches!(c, '/' | '\\' | '<' | '>' | ':' | '"' | '|' | '?' | '*');
+    !name.ends_with(['.', ' ']) && !name.contains(forbidden) && !is_device_name(stem)
 }
 
 /// The form of `path` qpdf can open: a local drive path, verbatim prefix removed, shorter
@@ -391,6 +395,14 @@ mod tests {
             r"\\?\C:\docs\LPT9.pdf",
             r"\\?\C:\docs\com¹.pdf",
             r"\\?\C:\docs\conout$.pdf",
+            r"\\?\C:\docs/three.pdf",
+            r"\\?\C:\docs\a/../b.pdf",
+            r"\\?\C:\docs\a?.pdf",
+            r"\\?\C:\docs\a*.pdf",
+            r"\\?\C:\docs\a|b.pdf",
+            r"\\?\C:\docs\a<b>.pdf",
+            "\\\\?\\C:\\docs\\a\"b.pdf",
+            "\\\\?\\C:\\docs\\tab\there.pdf",
         ] {
             assert_eq!(
                 engine_path(Path::new(bad)),
