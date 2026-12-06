@@ -10,8 +10,7 @@ use tauri::ipc::Channel;
 use tauri::{DragDropEvent, Manager, WindowEvent};
 use tauri_plugin_dialog::DialogExt;
 
-// Convert starts inspecting selected files once the probe runner lands (#14).
-#[cfg_attr(not(test), allow(dead_code))]
+mod media_inspect;
 mod media_probe;
 // Conversion jobs start using the planner when output reservation lands (#8, #15).
 #[cfg_attr(not(test), allow(dead_code))]
@@ -52,6 +51,8 @@ struct Shared {
     /// Bumped by every picker run, drop and workspace change. Work started under an older value
     /// is stale and cannot commit.
     epoch: u64,
+    /// Bumped only when `paths` changes. Inspection of an older selection stops early.
+    generation: u64,
 }
 
 /// Chosen input paths stay on the native side; only display names reach the webview.
@@ -118,7 +119,18 @@ impl InputSelection {
             return Ok(false);
         }
         shared.paths = paths;
+        shared.generation = shared.generation.wrapping_add(1);
         Ok(true)
+    }
+
+    /// The chosen paths and their generation.
+    fn snapshot(&self) -> Result<(Vec<PathBuf>, u64), &'static str> {
+        let shared = self.shared.lock().map_err(|_| SELECTION_FAILED)?;
+        Ok((shared.paths.clone(), shared.generation))
+    }
+
+    fn generation(&self) -> Option<u64> {
+        self.shared.lock().ok().map(|shared| shared.generation)
     }
 
     fn drop_channel(&self) -> Option<Channel<DropUpdate>> {
@@ -270,6 +282,80 @@ async fn choose_input_files(
     }
 }
 
+/// Inspection progress for the chosen files. Carries indexes and details, never paths.
+#[derive(Clone, Debug, serde::Serialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+enum InspectUpdate {
+    Started {
+        count: usize,
+        engine_version: String,
+    },
+    /// The engine is missing or failed verification; no file was inspected.
+    EngineUnavailable {
+        message: String,
+    },
+    File {
+        index: usize,
+        summary: Option<media_inspect::MediaSummary>,
+        error: Option<String>,
+    },
+    Done,
+    /// The selection changed, so the rest of this run was skipped.
+    Superseded,
+}
+
+/// Inspects the current selection with FFprobe, one file at a time, off the event loop.
+/// Results go to `channel` as they arrive; a newer selection stops the run.
+#[tauri::command]
+async fn inspect_inputs(
+    window: tauri::WebviewWindow,
+    channel: Channel<InspectUpdate>,
+) -> Result<(), String> {
+    if window.label() != MAIN_WINDOW {
+        return Err("Inspection is only available in the main window.".into());
+    }
+    let app = window.app_handle().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let selection = app.state::<InputSelection>();
+        let (paths, generation) = selection.snapshot()?;
+        let engine = match app.state::<media_inspect::EngineCache>().get() {
+            Ok(engine) => engine,
+            Err(message) => {
+                let _ = channel.send(InspectUpdate::EngineUnavailable { message });
+                return Ok(());
+            }
+        };
+        let _ = channel.send(InspectUpdate::Started {
+            count: paths.len(),
+            engine_version: engine.version.clone(),
+        });
+        for (index, path) in paths.iter().enumerate() {
+            if selection.generation() != Some(generation) {
+                let _ = channel.send(InspectUpdate::Superseded);
+                return Ok(());
+            }
+            let update = match media_inspect::inspect_file(&engine, path) {
+                Ok(info) => InspectUpdate::File {
+                    index,
+                    summary: Some((&info).into()),
+                    error: None,
+                },
+                Err(error) => InspectUpdate::File {
+                    index,
+                    summary: None,
+                    error: Some(error),
+                },
+            };
+            let _ = channel.send(update);
+        }
+        let _ = channel.send(InspectUpdate::Done);
+        Ok(())
+    })
+    .await
+    .map_err(|_| "The files could not be inspected.".to_string())?
+    .map_err(str::to_string)
+}
+
 /// The page reports whether Convert is showing. Drops are ignored anywhere else.
 #[tauri::command]
 fn set_input_workspace(
@@ -396,6 +482,7 @@ fn main() -> Result<(), tauri::Error> {
         .plugin(tauri_plugin_dialog::init())
         .manage(InputSelection::default())
         .manage(rename_session::RenameSelection::default())
+        .manage(media_inspect::EngineCache::default())
         .on_window_event(on_window_event)
         .invoke_handler(tauri::generate_handler![
             get_app_info,
@@ -403,7 +490,8 @@ fn main() -> Result<(), tauri::Error> {
             set_input_workspace,
             watch_input_drops,
             rename_session::choose_rename_files,
-            rename_session::preview_renames
+            rename_session::preview_renames,
+            inspect_inputs
         ])
         .run(tauri::generate_context!())
 }
@@ -496,6 +584,24 @@ mod tests {
             DropUpdate::Rejected { message } if message == LEFT_CONVERT
         ));
         assert!(paths(&selection).is_empty());
+    }
+
+    #[test]
+    fn only_committed_selections_change_the_generation() {
+        let selection = in_convert();
+        let (_, start) = selection.snapshot().expect("snapshot");
+        selection.set_convert_active(false).expect("leave");
+        selection.set_convert_active(true).expect("return");
+        assert_eq!(
+            selection.generation(),
+            Some(start),
+            "workspace changes keep it"
+        );
+        let token = selection.begin().expect("begin").expect("in Convert");
+        settle(&selection, token, offer(&["a.mp4"]), "chosen");
+        let (paths, after) = selection.snapshot().expect("snapshot");
+        assert_eq!(paths, [PathBuf::from("a.mp4")]);
+        assert_ne!(after, start);
     }
 
     #[test]
