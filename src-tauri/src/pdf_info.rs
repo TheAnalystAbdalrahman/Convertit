@@ -277,11 +277,14 @@ fn classify_error(stderr: &str) -> PdfError {
 /// Small PDFs for tests, built byte by byte.
 #[cfg(test)]
 pub mod test_pdf {
+    use std::ffi::OsString;
     use std::fs;
     use std::io;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicU32, Ordering};
+    use std::time::Duration;
 
+    use crate::engine_process::{self, Limits};
     use crate::pdf_engine::{self, PdfEngine};
 
     /// A fresh directory created exclusively by this test run, its name holding `tag` and
@@ -323,6 +326,36 @@ pub mod test_pdf {
         let candidates = pdf_engine::candidate_dirs(|| None, Some(dir)).unwrap();
         let (version, pins) = pdf_engine::pins().unwrap();
         Some(pdf_engine::locate_in(&candidates, &version, &pins).unwrap())
+    }
+
+    /// Each page's width and rotation in `path`, in page order, read with qpdf's JSON.
+    pub fn pages_of(engine: &PdfEngine, path: &Path) -> Vec<(f64, i64)> {
+        let args: Vec<OsString> = vec![
+            "--json".into(),
+            "--json-key=pages".into(),
+            "--json-key=qpdf".into(),
+            super::engine_path(path).unwrap().into(),
+        ];
+        let limits = Limits {
+            timeout: Duration::from_secs(30),
+            max_stdout: 16 * 1024 * 1024,
+            max_stderr: 1024 * 1024,
+        };
+        let output = engine_process::run_engine(&engine.qpdf(), &args, &limits).unwrap();
+        assert!(matches!(output.status.code(), Some(0 | 3)), "{output:?}");
+        let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        let objects = &json["qpdf"][1];
+        json["pages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|page| {
+                let key = format!("obj:{}", page["object"].as_str().unwrap());
+                let value = &objects[&key]["value"];
+                let width = value["/MediaBox"][2].as_f64().unwrap();
+                (width, value["/Rotate"].as_i64().unwrap_or(0))
+            })
+            .collect()
     }
 
     /// A PDF with `pages` empty pages. Without `xref`, the cross-reference table is left out,

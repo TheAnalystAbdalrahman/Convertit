@@ -1,0 +1,413 @@
+//! Extracts page ranges of one PDF into new PDFs next to it (#26), one file per range.
+//!
+//! A range is a first page and, unless it runs to the end, a last page: `1-3`, `5` or `8-`.
+//! Ranges may overlap. Each one is its own job, so a batch keeps the parts already saved when
+//! it is cancelled. A job reads the source's page count, refuses a range past the end,
+//! copies the pages into a reserved temporary file with
+//!
+//! ```text
+//! qpdf --no-warn --empty --pages --file=<source> --range=<first>-<last> -- <temporary file>
+//! ```
+//!
+//! checks that it holds exactly those pages, and publishes it as `<stem> pages 1-3.pdf` or
+//! `<stem> page 5.pdf`, or the first free name after it. The source is only read.
+
+use std::ffi::OsString;
+use std::fmt;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+
+use crate::convert_job::{self, CancelWatch, JobEnd, JobUpdate};
+use crate::engine_process::{self, Limits};
+use crate::free_space;
+use crate::media_split;
+use crate::output_file::{PublishError, ReservedOutput};
+use crate::pdf_engine::PdfEngine;
+use crate::pdf_info::{self, PdfError};
+
+/// The most ranges one split may produce.
+pub const MAX_RANGES: usize = 1000;
+
+/// Copying pages renders nothing, so even a very long document finishes well within this.
+const SPLIT_LIMITS: Limits = Limits {
+    timeout: Duration::from_secs(30 * 60),
+    max_stdout: 64 * 1024,
+    max_stderr: 256 * 1024,
+};
+
+/// Pages `first` to `last` of a PDF, 1-based; `last: None` runs to the end.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PageRange {
+    pub first: u32,
+    pub last: Option<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RangeError {
+    /// No range was given.
+    None,
+    /// More than [`MAX_RANGES`].
+    TooMany,
+    /// Page 0: pages count from 1.
+    Zero(PageRange),
+    /// A range that ends before it starts.
+    Reversed(PageRange),
+    /// A page after the last one.
+    PastEnd { page: u32, pages: u32 },
+}
+
+impl fmt::Display for RangeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::None => f.write_str("Choose at least one range of pages."),
+            Self::TooMany => write!(
+                f,
+                "A PDF can be split into at most {MAX_RANGES} files at a time."
+            ),
+            Self::Zero(_) => f.write_str("Pages are counted from 1."),
+            Self::Reversed(range) => write!(
+                f,
+                "The range {}-{} ends before it starts.",
+                range.first,
+                range.last.unwrap_or_default()
+            ),
+            Self::PastEnd { page, pages: 1 } => {
+                write!(f, "There is no page {page}: this PDF has 1 page.")
+            }
+            Self::PastEnd { page, pages } => {
+                write!(f, "There is no page {page}: this PDF has {pages} pages.")
+            }
+        }
+    }
+}
+
+impl std::error::Error for RangeError {}
+
+/// Checks `ranges` without the page count: how many, page 0 and reversed ranges.
+pub fn check_ranges(ranges: &[PageRange]) -> Result<(), RangeError> {
+    if ranges.is_empty() {
+        return Err(RangeError::None);
+    }
+    if ranges.len() > MAX_RANGES {
+        return Err(RangeError::TooMany);
+    }
+    for &range in ranges {
+        if range.first == 0 || range.last == Some(0) {
+            return Err(RangeError::Zero(range));
+        }
+        if range.last.is_some_and(|last| last < range.first) {
+            return Err(RangeError::Reversed(range));
+        }
+    }
+    Ok(())
+}
+
+/// The first and last page of `range` in a PDF with `pages` pages.
+pub fn resolve(range: PageRange, pages: u32) -> Result<(u32, u32), RangeError> {
+    check_ranges(&[range])?;
+    let last = range.last.unwrap_or(pages);
+    if range.first > pages {
+        return Err(RangeError::PastEnd {
+            page: range.first,
+            pages,
+        });
+    }
+    if last > pages {
+        return Err(RangeError::PastEnd { page: last, pages });
+    }
+    Ok((range.first, last))
+}
+
+/// The name of the file holding `first` to `last` of `stem`: `report pages 1-3.pdf` or
+/// `report page 5.pdf`, shortened as [`media_split::named_part`] does.
+pub fn part_name(stem: &str, first: u32, last: u32) -> String {
+    let pages = if first == last {
+        format!("page {first}")
+    } else {
+        format!("pages {first}-{last}")
+    };
+    media_split::named_part(stem, &pages, "pdf")
+}
+
+/// The fixed argument vector for copying `first` to `last` of `source` into `output`.
+pub fn split_args(
+    source: &Path,
+    first: u32,
+    last: u32,
+    output: &Path,
+) -> Result<Vec<OsString>, PdfError> {
+    let mut file = OsString::from("--file=");
+    file.push(pdf_info::engine_path(source)?);
+    Ok(vec![
+        "--no-warn".into(),
+        "--empty".into(),
+        "--pages".into(),
+        file,
+        format!("--range={first}-{last}").into(),
+        "--".into(),
+        pdf_info::engine_path(output)?.into_os_string(),
+    ])
+}
+
+/// Copies `range` of `source` into a new PDF next to it. `reserved` is told about the
+/// temporary output before qpdf writes to it, so a crash leaves it recorded for cleanup.
+pub fn run(
+    qpdf: &PdfEngine,
+    source: &Path,
+    range: PageRange,
+    cancel: &AtomicBool,
+    reserved: &mut dyn FnMut(&ReservedOutput) -> Result<(), String>,
+    report: &mut dyn FnMut(JobUpdate),
+) -> JobEnd {
+    let cancelled = || cancel.load(Ordering::SeqCst);
+    let stop = |message: String| {
+        if cancelled() {
+            JobEnd::Cancelled { cleaned: true }
+        } else {
+            JobEnd::Failed {
+                message,
+                cleaned: true,
+            }
+        }
+    };
+    let pages = match pdf_info::page_count_watched(qpdf, source, &mut CancelWatch(cancel)) {
+        Ok(info) => info.pages,
+        Err(error) => return stop(error.to_string()),
+    };
+    let (first, last) = match resolve(range, pages) {
+        Ok(pages) => pages,
+        Err(error) => return stop(error.to_string()),
+    };
+    let Some(dir) = source.parent() else {
+        return stop("The file has no folder.".into());
+    };
+    // The part holds some of the source's pages: at most about as large as the source.
+    if let Err(message) = free_space::check(dir, fs::metadata(source).ok().map(|m| m.len())) {
+        return stop(message);
+    }
+    if cancelled() {
+        return JobEnd::Cancelled { cleaned: true };
+    }
+    let not_created =
+        |error: PublishError| format!("The part could not be created next to the file. {error}");
+    let mut reservation = match ReservedOutput::create(dir) {
+        Ok(reservation) => reservation,
+        Err(error) => return stop(not_created(error)),
+    };
+    if let Err(message) = reserved(&reservation) {
+        return convert_job::discard(reservation, cancel, message);
+    }
+    if let Err(error) = reservation.keep() {
+        return convert_job::discard(reservation, cancel, not_created(error));
+    }
+    let reserved = reservation;
+    let args = match split_args(source, first, last, reserved.temp_path()) {
+        Ok(args) => args,
+        Err(error) => return convert_job::discard(reserved, cancel, error.to_string()),
+    };
+
+    report(JobUpdate::Cutting);
+    let run = engine_process::run_engine_watched(
+        &qpdf.qpdf(),
+        &args,
+        &SPLIT_LIMITS,
+        &mut CancelWatch(cancel),
+    );
+    match run {
+        // 3: done, with warnings about a file qpdf repaired as it read it.
+        Ok(output) if matches!(output.status.code(), Some(0 | 3)) => {}
+        Ok(_) => {
+            return convert_job::discard(
+                reserved,
+                cancel,
+                "The PDF engine could not copy these pages.".into(),
+            );
+        }
+        Err(error) => {
+            return convert_job::discard(reserved, cancel, PdfError::Run(error).to_string());
+        }
+    }
+    if cancelled() {
+        return convert_job::discard(reserved, cancel, String::new());
+    }
+
+    report(JobUpdate::Validating);
+    let expected = last - first + 1;
+    let checked =
+        pdf_info::page_count_watched(qpdf, reserved.temp_path(), &mut CancelWatch(cancel));
+    let message = match checked {
+        Ok(info) if info.pages == expected => None,
+        Ok(info) => Some(format!(
+            "The new PDF has {} pages instead of {expected}, so it was not kept.",
+            info.pages
+        )),
+        Err(error) => Some(format!("The new PDF could not be checked. {error}")),
+    };
+    if let Some(message) = message {
+        return convert_job::discard(reserved, cancel, message);
+    }
+    if cancelled() {
+        return convert_job::discard(reserved, cancel, String::new());
+    }
+    let stem = source.file_stem().unwrap_or_default().to_string_lossy();
+    // Planned from a name in another folder, so the planner does not skip the name as the
+    // source's own.
+    let named = PathBuf::from("parts").join(part_name(&stem, first, last));
+    convert_job::publish_planned(reserved, dir, &named, "pdf")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pdf_info::test_pdf::{self, TempDir, pages_of};
+
+    fn range(first: u32, last: Option<u32>) -> PageRange {
+        PageRange { first, last }
+    }
+
+    #[test]
+    fn ranges_are_checked_before_and_against_the_page_count() {
+        assert_eq!(check_ranges(&[]), Err(RangeError::None));
+        assert_eq!(
+            check_ranges(&vec![range(1, None); MAX_RANGES + 1]),
+            Err(RangeError::TooMany)
+        );
+        assert!(check_ranges(&vec![range(1, Some(1)); MAX_RANGES]).is_ok());
+        assert_eq!(
+            check_ranges(&[range(0, Some(2))]),
+            Err(RangeError::Zero(range(0, Some(2))))
+        );
+        assert_eq!(
+            check_ranges(&[range(1, Some(2)), range(5, Some(3))]),
+            Err(RangeError::Reversed(range(5, Some(3))))
+        );
+        assert_eq!(resolve(range(8, None), 12), Ok((8, 12)));
+        assert_eq!(resolve(range(1, Some(12)), 12), Ok((1, 12)));
+        assert_eq!(resolve(range(1, None), 1), Ok((1, 1)));
+        assert_eq!(
+            resolve(range(13, None), 12),
+            Err(RangeError::PastEnd {
+                page: 13,
+                pages: 12
+            })
+        );
+        assert_eq!(
+            resolve(range(3, Some(14)), 12),
+            Err(RangeError::PastEnd {
+                page: 14,
+                pages: 12
+            })
+        );
+        assert_eq!(
+            RangeError::PastEnd { page: 2, pages: 1 }.to_string(),
+            "There is no page 2: this PDF has 1 page."
+        );
+        assert_eq!(
+            RangeError::Reversed(range(5, Some(3))).to_string(),
+            "The range 5-3 ends before it starts."
+        );
+    }
+
+    #[test]
+    fn parts_are_named_after_their_pages() {
+        assert_eq!(part_name("report", 1, 3), "report pages 1-3.pdf");
+        assert_eq!(part_name("report", 5, 5), "report page 5.pdf");
+        let long = part_name(&"ü".repeat(300), 1, 20_000);
+        assert!(long.ends_with(" pages 1-20000.pdf"), "{long}");
+        assert!(long.encode_utf16().count() <= 255 - 8);
+    }
+
+    #[test]
+    fn arguments_name_the_file_and_its_range() {
+        let args = split_args(
+            Path::new(r"\\?\C:\docs\1-3.pdf"),
+            2,
+            4,
+            Path::new(r"\\?\C:\docs\.convertit-1-2.part"),
+        )
+        .unwrap();
+        let expected: Vec<OsString> = [
+            "--no-warn",
+            "--empty",
+            "--pages",
+            r"--file=C:\docs\1-3.pdf",
+            "--range=2-4",
+            "--",
+            r"C:\docs\.convertit-1-2.part",
+        ]
+        .iter()
+        .map(OsString::from)
+        .collect();
+        assert_eq!(args, expected);
+    }
+
+    fn split(engine: &PdfEngine, source: &Path, range: PageRange) -> (JobEnd, Vec<JobUpdate>) {
+        let mut updates = Vec::new();
+        let end = run(
+            engine,
+            source,
+            range,
+            &AtomicBool::new(false),
+            &mut |_| Ok(()),
+            &mut |update| updates.push(update),
+        );
+        (end, updates)
+    }
+
+    #[test]
+    fn real_engine_extracts_each_range_into_its_own_file() {
+        let Some(engine) = test_pdf::engine() else {
+            return;
+        };
+        let temp = TempDir::new("split");
+        let source = temp.0.join("report ü.pdf");
+        let widths = [(201, 0), (202, 90), (203, 0), (204, 0)];
+        fs::write(&source, test_pdf::sized(&widths)).unwrap();
+        let before = fs::read(&source).unwrap();
+
+        let (end, updates) = split(&engine, &source, range(2, Some(3)));
+        let JobEnd::Finished { output, .. } = end else {
+            panic!("{end:?}")
+        };
+        assert_eq!(output, temp.0.join("report ü pages 2-3.pdf"));
+        assert_eq!(updates, vec![JobUpdate::Cutting, JobUpdate::Validating]);
+        assert_eq!(pdf_info::page_count(&engine, &output).unwrap().pages, 2);
+        assert_eq!(pages_of(&engine, &output), [(202.0, 90), (203.0, 0)]);
+
+        let (end, _) = split(&engine, &source, range(3, None));
+        let JobEnd::Finished { output, .. } = end else {
+            panic!("{end:?}")
+        };
+        assert_eq!(output, temp.0.join("report ü pages 3-4.pdf"));
+        assert_eq!(pages_of(&engine, &output), [(203.0, 0), (204.0, 0)]);
+        // The same range again takes the next free name.
+        let (end, _) = split(&engine, &source, range(2, Some(3)));
+        let JobEnd::Finished { output, .. } = end else {
+            panic!("{end:?}")
+        };
+        assert_eq!(output, temp.0.join("report ü pages 2-3 (1).pdf"));
+        let (end, _) = split(&engine, &source, range(4, Some(4)));
+        let JobEnd::Finished { output, .. } = end else {
+            panic!("{end:?}")
+        };
+        assert_eq!(output, temp.0.join("report ü page 4.pdf"));
+        assert_eq!(pages_of(&engine, &output), [(204.0, 0)]);
+
+        let (end, updates) = split(&engine, &source, range(5, None));
+        assert_eq!(
+            end,
+            JobEnd::Failed {
+                message: "There is no page 5: this PDF has 4 pages.".into(),
+                cleaned: true
+            }
+        );
+        assert!(updates.is_empty());
+        assert_eq!(fs::read(&source).unwrap(), before);
+        assert_eq!(fs::read_dir(&temp.0).unwrap().count(), 5);
+    }
+}
