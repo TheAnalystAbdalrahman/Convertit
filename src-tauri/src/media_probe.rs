@@ -17,7 +17,9 @@ const MAX_CODEC_LEN: usize = 64;
 const MAX_LANGUAGE_LEN: usize = 16;
 const MAX_CONTAINER_LEN: usize = 256;
 
-const SHOW_ENTRIES: &str = "format=format_name,duration:stream=index,codec_type,codec_name,channels,duration:stream_tags=language";
+const MAX_DETAIL_LEN: usize = 64;
+
+const SHOW_ENTRIES: &str = "format=format_name,duration:stream=index,codec_type,codec_name,channels,duration,profile,sample_rate,channel_layout,width,height,pix_fmt,sample_aspect_ratio,r_frame_rate,time_base:stream_tags=language";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProbeError {
@@ -98,6 +100,33 @@ pub struct StreamInfo {
     pub language: Option<String>,
     /// The stream's own length, which can differ from the file's.
     pub duration_seconds: Option<f64>,
+    /// What joining files without re-encoding must find equal in each.
+    pub details: StreamDetails,
+}
+
+/// A ratio such as a frame rate (30000/1001) or a time base (1/90000), as FFprobe prints
+/// it, kept unreduced. Zero denominators are never stored.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct Ratio {
+    pub num: u32,
+    pub den: u32,
+}
+
+/// Encoding parameters of a stream. Each is `None` when FFprobe does not report it or
+/// reports something unusable; audio streams have no picture fields and video no sound
+/// fields.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StreamDetails {
+    pub profile: Option<String>,
+    pub sample_rate: Option<u32>,
+    pub channel_layout: Option<String>,
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+    pub pixel_format: Option<String>,
+    pub sample_aspect_ratio: Option<Ratio>,
+    pub frame_rate: Option<Ratio>,
+    pub time_base: Option<Ratio>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -131,6 +160,15 @@ struct RawStream {
     codec_name: Option<String>,
     channels: Option<u32>,
     duration: Option<String>,
+    profile: Option<String>,
+    sample_rate: Option<String>,
+    channel_layout: Option<String>,
+    width: Option<u32>,
+    height: Option<u32>,
+    pix_fmt: Option<String>,
+    sample_aspect_ratio: Option<String>,
+    r_frame_rate: Option<String>,
+    time_base: Option<String>,
     #[serde(default)]
     tags: RawTags,
 }
@@ -180,6 +218,20 @@ pub fn parse_probe_output(stdout: &[u8]) -> Result<MediaInfo, ProbeError> {
             language: bounded(stream.tags.language, MAX_LANGUAGE_LEN)
                 .filter(|language| !language.eq_ignore_ascii_case("und")),
             duration_seconds: stream.duration.as_deref().and_then(parse_duration),
+            details: StreamDetails {
+                profile: bounded(stream.profile, MAX_DETAIL_LEN),
+                sample_rate: stream
+                    .sample_rate
+                    .and_then(|rate| rate.trim().parse().ok())
+                    .filter(|&rate| rate > 0),
+                channel_layout: bounded(stream.channel_layout, MAX_DETAIL_LEN),
+                width: stream.width.filter(|&width| width > 0),
+                height: stream.height.filter(|&height| height > 0),
+                pixel_format: bounded(stream.pix_fmt, MAX_DETAIL_LEN),
+                sample_aspect_ratio: stream.sample_aspect_ratio.as_deref().and_then(parse_ratio),
+                frame_rate: stream.r_frame_rate.as_deref().and_then(parse_ratio),
+                time_base: stream.time_base.as_deref().and_then(parse_ratio),
+            },
         });
     }
 
@@ -206,6 +258,17 @@ fn bounded(value: Option<String>, max_len: usize) -> Option<String> {
     value
         .map(|value| value.trim().to_string())
         .filter(|value| !value.is_empty() && value.len() <= max_len)
+}
+
+/// FFprobe prints ratios as `num/den` (`30000/1001`) or, for aspect ratios, `num:den`.
+/// Zero on either side means unknown, as in `0/0` for an audio stream's frame rate.
+fn parse_ratio(value: &str) -> Option<Ratio> {
+    let (num, den) = value.trim().split_once(['/', ':'])?;
+    let ratio = Ratio {
+        num: num.parse().ok()?,
+        den: den.parse().ok()?,
+    };
+    (ratio.num > 0 && ratio.den > 0).then_some(ratio)
 }
 
 /// FFprobe prints duration as a decimal string, or `N/A` when unknown.
@@ -249,6 +312,72 @@ mod tests {
         assert_eq!(info.streams[2].duration_seconds, Some(0.998));
         assert!(info.streams.iter().all(|s| s.language.is_none()));
         assert_eq!(info.streams[0].kind, StreamKind::Video);
+    }
+
+    #[test]
+    fn reads_the_details_a_join_compares() {
+        // The shape the pinned FFprobe prints for an H.264 video and an AAC audio stream.
+        let info = parse_probe_output(
+            br#"{"streams":[
+                {"index":0,"codec_name":"h264","codec_type":"video","profile":"High",
+                 "width":1280,"height":720,"pix_fmt":"yuv420p","sample_aspect_ratio":"1:1",
+                 "r_frame_rate":"30000/1001","time_base":"1/30000"},
+                {"index":1,"codec_name":"aac","codec_type":"audio","profile":"LC",
+                 "sample_rate":"48000","channels":2,"channel_layout":"stereo",
+                 "r_frame_rate":"0/0","time_base":"1/48000"}],
+                "format":{"format_name":"mov,mp4,m4a,3gp,3g2,mj2","duration":"2.0"}}"#,
+        )
+        .unwrap();
+        let video = &info.streams[0].details;
+        assert_eq!(video.profile.as_deref(), Some("High"));
+        assert_eq!((video.width, video.height), (Some(1280), Some(720)));
+        assert_eq!(video.pixel_format.as_deref(), Some("yuv420p"));
+        assert_eq!(video.sample_aspect_ratio, Some(Ratio { num: 1, den: 1 }));
+        assert_eq!(
+            video.frame_rate,
+            Some(Ratio {
+                num: 30000,
+                den: 1001
+            })
+        );
+        assert_eq!(video.time_base, Some(Ratio { num: 1, den: 30000 }));
+        assert_eq!(video.sample_rate, None);
+        let audio = &info.streams[1].details;
+        assert_eq!(audio.sample_rate, Some(48_000));
+        assert_eq!(audio.channel_layout.as_deref(), Some("stereo"));
+        assert_eq!(audio.frame_rate, None, "0/0 is unknown");
+        assert_eq!(
+            audio.time_base,
+            Some(Ratio {
+                num: 1,
+                den: 48_000
+            })
+        );
+        assert_eq!(audio.width, None);
+    }
+
+    #[test]
+    fn unusable_details_are_left_out() {
+        let info = parse_probe_output(
+            br#"{"streams":[{"index":0,"codec_type":"video","width":0,"height":-1,
+                 "sample_rate":"N/A","r_frame_rate":"30/0","time_base":"x/y",
+                 "sample_aspect_ratio":"0:1","pix_fmt":"  ",
+                 "profile":"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"}],
+                 "format":{"format_name":"mp4"}}"#,
+        );
+        // A negative height is not a u32, so the whole output is malformed.
+        assert!(matches!(info, Err(ProbeError::Malformed(_))));
+        let info = parse_probe_output(
+            br#"{"streams":[{"index":0,"codec_type":"video","width":0,
+                 "sample_rate":"N/A","r_frame_rate":"30/0","time_base":"x/y",
+                 "sample_aspect_ratio":"0:1","pix_fmt":"  ",
+                 "profile":"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"}],
+                 "format":{"format_name":"mp4"}}"#,
+        )
+        .unwrap();
+        assert_eq!(info.streams[0].details, StreamDetails::default());
+        assert_eq!(parse_ratio("16:9"), Some(Ratio { num: 16, den: 9 }));
+        assert_eq!(parse_ratio("25"), None);
     }
 
     #[test]
@@ -366,6 +495,21 @@ mod tests {
             let info = info.unwrap();
             assert!(ok, "{name}");
             assert_eq!(info.audio_streams().count(), audio_tracks, "{name}");
+            // Every stream reports the parameters a join compares.
+            for stream in &info.streams {
+                let details = &stream.details;
+                assert!(details.time_base.is_some(), "{name}: {details:?}");
+                match stream.kind {
+                    StreamKind::Audio => {
+                        assert!(details.sample_rate.is_some(), "{name}: {details:?}");
+                    }
+                    StreamKind::Video => {
+                        assert!(details.width.is_some() && details.height.is_some());
+                        assert!(details.pixel_format.is_some() && details.frame_rate.is_some());
+                    }
+                    _ => {}
+                }
+            }
             assert!(
                 info.duration_seconds
                     .is_some_and(|d| (0.75..=1.25).contains(&d))
