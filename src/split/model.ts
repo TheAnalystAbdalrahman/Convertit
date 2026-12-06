@@ -1,5 +1,6 @@
 /** Split page model (#31): the parts typed in, checked as Rust checks them, and how each
- * part's cut reads while it runs. */
+ * part's cut reads while it runs. A PDF's page ranges (#26) are read in `ranges.ts` and run
+ * as parts with no times. */
 import { clock, type AudioPreset, type CutPart } from '../convert/job';
 import type { FileDetail } from '../convert/inspection';
 import type { Row } from '../convert/queue';
@@ -55,7 +56,8 @@ export function splitBlocker(detail: FileDetail | undefined, accurate: boolean):
   if (!detail) return 'Wait until this file has been read.';
   if ('error' in detail) return detail.error;
   if ('image' in detail) return 'This is an image. Choose an audio or video file to split.';
-  if ('pdf' in detail) return 'This is a PDF. Choose an audio or video file to split.';
+  // A PDF is split by its pages, which are checked on their own.
+  if ('pdf' in detail) return null;
   if (lengthMs(detail) === null) return 'Convertit cannot tell how long this file is, so it cannot be split.';
   if (accurate && detail.summary.audio.length === 0) {
     return 'This file has no audio track to cut accurately. Choose a fast cut.';
@@ -89,9 +91,11 @@ export function checkDrafts(drafts: readonly Draft[], length: number | null): Cu
   return parts;
 }
 
-/** A part being cut: its batch row, and where a fast cut really starts and ends, once known. */
+/** A part being cut: its times (`null` for a PDF's pages), how it is named on the page, its
+ * batch row, and where a fast cut really starts and ends, once known. */
 export interface PartRow {
-  part: CutPart;
+  part: CutPart | null;
+  label: string;
   row: Row;
   cutAt: CutPart | null;
 }
@@ -112,13 +116,14 @@ export function partStatus({ part, row, cutAt }: PartRow): string {
     case 'starting':
       return 'Reading…';
     case 'converting':
+      if (!part) return 'Copying the pages…';
       return state.fraction === null ? 'Cutting…' : `Cutting: ${Math.round(state.fraction * 100)}%`;
     case 'validating':
-      return 'Checking the part…';
+      return part ? 'Checking the part…' : 'Checking the new PDF…';
     case 'ended': {
       if (row.outcome === 'cancelled') return state.message.replace('Conversion cancelled', 'Cancelled');
       if (!state.ok || !state.saved) return state.message;
-      const moved = cutAt && (cutAt.startMs !== part.startMs || cutAt.endMs !== part.endMs);
+      const moved = part && cutAt && (cutAt.startMs !== part.startMs || cutAt.endMs !== part.endMs);
       return moved ? `Saved ${state.saved}. It runs from ${rangeText(cutAt)}.` : `Saved ${state.saved}.`;
     }
     default:
@@ -131,7 +136,8 @@ export function splitStatus(rows: readonly PartRow[], done: boolean): string {
   const ended = rows.filter(({ row }) => row.outcome !== null);
   const count = (outcome: Row['outcome']) => ended.filter(({ row }) => row.outcome === outcome).length;
   const parts = rows.length === 1 ? '1 part' : `${rows.length} parts`;
-  if (!done) return `Cutting ${parts}: ${ended.length} done.`;
+  const doing = rows[0]?.part === null ? 'Copying' : 'Cutting';
+  if (!done) return `${doing} ${parts}: ${ended.length} done.`;
   const said = [`${count('converted')} saved`];
   if (count('failed')) said.push(`${count('failed')} failed`);
   if (count('cancelled')) said.push(`${count('cancelled')} cancelled`);
