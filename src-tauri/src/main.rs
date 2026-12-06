@@ -127,6 +127,20 @@ impl InputSelection {
         self.shared.lock().ok().map(|shared| shared.generation)
     }
 
+    /// The file at `index` of selection `generation`, the one the page inspected and chose
+    /// settings for. A newer selection refuses, so its file never gets the older choices.
+    fn source(&self, index: usize, generation: u64) -> Result<PathBuf, &'static str> {
+        let shared = self.shared.lock().map_err(|_| SELECTION_FAILED)?;
+        if shared.generation != generation {
+            return Err("The chosen files changed. Check the file and track, then convert again.");
+        }
+        shared
+            .paths
+            .get(index)
+            .cloned()
+            .ok_or("That file is no longer chosen.")
+    }
+
     fn drop_channel(&self) -> Option<Channel<DropUpdate>> {
         self.drop_updates
             .lock()
@@ -283,6 +297,8 @@ enum InspectUpdate {
     Started {
         count: usize,
         engine_version: String,
+        /// Which selection these results describe; Start sends it back.
+        generation: u64,
     },
     /// The engine is missing or failed verification; no file was inspected.
     EngineUnavailable {
@@ -322,6 +338,7 @@ async fn inspect_inputs(
         let _ = channel.send(InspectUpdate::Started {
             count: paths.len(),
             engine_version: engine.version.clone(),
+            generation,
         });
         for (index, path) in paths.iter().enumerate() {
             if selection.generation() != Some(generation) {
@@ -389,16 +406,19 @@ enum ConvertEvent {
     End(ConvertEnd),
 }
 
-/// Converts the chosen file at `index` with `preset`. `track` picks the audio stream when
-/// the file has several. One conversion runs at a time.
+/// Converts the file at `index` of selection `generation` with `preset`. `track` picks the
+/// audio stream when the file has several. One conversion runs at a time.
 ///
 /// Synchronous on purpose: the job is claimed before this returns, so a Cancel sent right
 /// after Start always finds it. The work runs on its own thread and reports over `channel`,
 /// ending with exactly one [`ConvertEnd`].
 #[tauri::command]
+// Tauri passes each command argument separately.
+#[allow(clippy::too_many_arguments)]
 fn start_conversion(
     window: tauri::WebviewWindow,
     index: usize,
+    generation: u64,
     preset: media_convert::Preset,
     track: Option<u32>,
     channel: Channel<ConvertEvent>,
@@ -408,11 +428,7 @@ fn start_conversion(
     if window.label() != MAIN_WINDOW {
         return Err("Conversion is only available in the main window.".into());
     }
-    let (paths, _) = selection.snapshot()?;
-    let source = paths
-        .get(index)
-        .ok_or("That file is no longer chosen.")?
-        .clone();
+    let source = selection.source(index, generation)?;
     let slot = jobs.begin()?;
     std::thread::Builder::new()
         .name("convertit-convert".into())
@@ -833,6 +849,24 @@ mod tests {
         let (paths, after) = selection.snapshot().expect("snapshot");
         assert_eq!(paths, [PathBuf::from("a.mp4")]);
         assert_ne!(after, start);
+    }
+
+    #[test]
+    fn a_conversion_starts_only_from_the_selection_it_was_set_up_for() {
+        let selection = in_convert();
+        let token = selection.begin().expect("begin").expect("in Convert");
+        settle(&selection, token, offer(&["a.mp4", "b.mp4"]), "chosen");
+        let (_, inspected) = selection.snapshot().expect("snapshot");
+        assert_eq!(selection.source(1, inspected), Ok(PathBuf::from("b.mp4")));
+        assert_eq!(
+            selection.source(2, inspected),
+            Err("That file is no longer chosen.")
+        );
+        // A pick or drop replaces the files while Start is on its way.
+        let token = selection.begin().expect("begin").expect("in Convert");
+        settle(&selection, token, offer(&["c.mp4", "d.mp4"]), "chosen");
+        let refused = selection.source(1, inspected).expect_err("older selection");
+        assert!(refused.contains("chosen files changed"), "{refused}");
     }
 
     #[test]

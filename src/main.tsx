@@ -81,12 +81,15 @@ function InputPicker({
   const [unreadable, setUnreadable] = useState<string | null>(null);
   // Counts accepted selections, so Convert can tell a new pick from the same names.
   const [selection, setSelection] = useState(0);
+  // The native selection the details describe; Convert starts only from that one.
+  const [generation, setGeneration] = useState<number | null>(null);
   const inspectRun = useRef(0);
 
   /** Reads the newly chosen files with FFprobe. Updates from an older run are ignored. */
   function inspect(count: number) {
     const run = ++inspectRun.current;
     setSelection(run);
+    setGeneration(null);
     setDetails([]);
     setUnreadable(null);
     setInspectStatus(`Reading ${countLabel(count)}…`);
@@ -121,6 +124,8 @@ function InputPicker({
           );
           break;
         case 'started':
+          setGeneration(update.generation);
+          break;
         case 'superseded':
           break;
       }
@@ -237,6 +242,7 @@ function InputPicker({
       <ConvertPanel
         desktop={desktop}
         selection={selection}
+        generation={generation}
         names={names}
         details={details}
         unreadable={unreadable}

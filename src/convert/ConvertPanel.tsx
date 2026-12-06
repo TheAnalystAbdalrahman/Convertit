@@ -20,6 +20,7 @@ function errorText(error: unknown, fallback: string) {
 export function ConvertPanel({
   desktop,
   selection = 0,
+  generation = null,
   names,
   details,
   unreadable = null,
@@ -27,6 +28,9 @@ export function ConvertPanel({
   desktop: boolean;
   /** Changes with every accepted pick or drop, even of files with the same names. */
   selection?: number;
+  /** The native selection the details describe. Start names it, so Rust refuses to apply
+   * these choices to files chosen since. */
+  generation?: number | null;
   names: string[];
   details: (FileDetail | undefined)[];
   /** Why no chosen file can be read, when that is known. */
@@ -61,7 +65,7 @@ export function ConvertPanel({
   const running = job.stage === 'starting' || job.stage === 'converting' || job.stage === 'validating';
 
   async function start() {
-    if (running || reason) return;
+    if (running || reason || generation === null) return;
     const current = ++run.current;
     const name = names[index];
     setNotice('');
@@ -73,7 +77,7 @@ export function ConvertPanel({
     const mine = { run: current, cancel: false };
     pending.current = mine;
     try {
-      await invoke('start_conversion', { index, preset, track: chosenTrack, channel });
+      await invoke('start_conversion', { index, generation, preset, track: chosenTrack, channel });
     } catch (error) {
       if (current !== run.current) return;
       setJob({
@@ -187,7 +191,7 @@ export function ConvertPanel({
           <button
             type="button"
             className="btn"
-            disabled={!desktop || reason !== null}
+            disabled={!desktop || reason !== null || generation === null}
             onClick={() => void start()}
           >
             Convert

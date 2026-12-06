@@ -16,7 +16,7 @@ export interface MediaSummary {
 
 /** Sent by Rust while it inspects the chosen files. Indexes follow the chosen order. */
 export type InspectUpdate =
-  | { kind: 'started'; count: number; engineVersion: string }
+  | { kind: 'started'; count: number; engineVersion: string; generation: number }
   | { kind: 'engineUnavailable'; message: string }
   | { kind: 'file'; index: number; summary: MediaSummary | null; error: string | null }
   | { kind: 'done' }

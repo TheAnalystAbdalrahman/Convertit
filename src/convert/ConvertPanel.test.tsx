@@ -53,7 +53,9 @@ const button = (label: string) =>
 const status = () => container.querySelector('.job-status')?.textContent;
 
 function render(details: (FileDetail | undefined)[] = [twoTracks]) {
-  act(() => root.render(<ConvertPanel desktop names={['clip.mp4']} details={details} />));
+  act(() =>
+    root.render(<ConvertPanel desktop generation={7} names={['clip.mp4']} details={details} />),
+  );
 }
 
 test('the chosen preset and track are checked before Convert is enabled', () => {
@@ -80,6 +82,7 @@ test('a running job shows progress, can be cancelled and reports its ending', as
   await act(async () => button('Convert')!.click());
   assert.deepEqual(invoke.mock.calls[0][1], {
     index: 0,
+    generation: 7,
     preset: 'mp3',
     track: 1,
     channel: invoke.mock.calls[0][1].channel,
@@ -141,18 +144,18 @@ test('the chosen file is sent, and a new selection starts again at its first fil
   invoke.mockResolvedValue(undefined);
   const names = ['a.mp4', 'b.mp4'];
   act(() =>
-    root.render(<ConvertPanel desktop selection={1} names={names} details={[oneTrack, twoTracks]} />),
+    root.render(<ConvertPanel desktop selection={1} generation={1} names={names} details={[oneTrack, twoTracks]} />),
   );
   const [file] = container.querySelectorAll('select');
   choose(file, '1');
   choose(container.querySelectorAll('select')[1], '2');
   await act(async () => button('Convert')!.click());
-  assert.include(invoke.mock.calls[0][1], { index: 1, track: 2 });
+  assert.include(invoke.mock.calls[0][1], { index: 1, generation: 1, track: 2 });
   act(() => sent!({ kind: 'failed', message: 'The folder is read-only.', cleaned: true }));
 
   const next = ['c.mp4', 'd.mp4'];
   act(() =>
-    root.render(<ConvertPanel desktop selection={2} names={next} details={[twoTracks, twoTracks]} />),
+    root.render(<ConvertPanel desktop selection={2} generation={2} names={next} details={[twoTracks, twoTracks]} />),
   );
   assert.strictEqual(container.querySelectorAll('select')[0].value, '0');
   assert.strictEqual(container.querySelectorAll('select')[1].value, '1');
@@ -207,12 +210,12 @@ test('files without audio, or that cannot be read at all, say why Convert is off
 test('a new pick of files with the same names still starts at the first file and track', () => {
   const names = ['clip.mp4', 'clip.mp4'];
   act(() =>
-    root.render(<ConvertPanel desktop selection={1} names={names} details={[twoTracks, twoTracks]} />),
+    root.render(<ConvertPanel desktop selection={1} generation={1} names={names} details={[twoTracks, twoTracks]} />),
   );
   choose(container.querySelectorAll('select')[0], '1');
   choose(container.querySelectorAll('select')[1], '2');
   act(() =>
-    root.render(<ConvertPanel desktop selection={2} names={names} details={[twoTracks, twoTracks]} />),
+    root.render(<ConvertPanel desktop selection={2} generation={2} names={names} details={[twoTracks, twoTracks]} />),
   );
   assert.strictEqual(container.querySelectorAll('select')[0].value, '0');
   assert.strictEqual(container.querySelectorAll('select')[1].value, '1');
@@ -242,4 +245,15 @@ test('an older Start answering late does not let a newer Cancel go out too early
     invoke.mock.calls.map((call) => call[0]),
     ['start_conversion', 'start_conversion', 'cancel_conversion'],
   );
+});
+
+test('Convert waits until it knows which native selection the details describe', async () => {
+  invoke.mockResolvedValue(undefined);
+  act(() => root.render(<ConvertPanel desktop names={['clip.mp4']} details={[twoTracks]} />));
+  assert.ok(button('Convert')?.disabled);
+  act(() =>
+    root.render(<ConvertPanel desktop generation={3} names={['clip.mp4']} details={[twoTracks]} />),
+  );
+  await act(async () => button('Convert')!.click());
+  assert.include(invoke.mock.calls[0][1], { generation: 3 });
 });
