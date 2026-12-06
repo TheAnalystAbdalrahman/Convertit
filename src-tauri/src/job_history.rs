@@ -172,6 +172,15 @@ pub fn ending(end: &JobEnd) -> (JobState, Details) {
                 partial_gone: *cleaned,
             },
         ),
+        // Recorded as done, with no output and the reason it made none.
+        JobEnd::Skipped { message, cleaned } => (
+            JobState::Succeeded,
+            Details {
+                output: None,
+                message: Some(message.clone()),
+                partial_gone: *cleaned,
+            },
+        ),
     }
 }
 

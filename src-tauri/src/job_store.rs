@@ -163,7 +163,7 @@ pub struct Details {
 /// supported, an image format and quality, stored as an object, or a merge of several
 /// files (#30), stored as `"merge"`, or a part cut out of a file (#31), stored as an
 /// object with `part` and `cut`, or pages copied out of a PDF (#26), stored as an object
-/// with `pdfPages`.
+/// with `pdfPages`, or a PDF made smaller (#22), stored as `"pdfOptimize"`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum JobPreset {
@@ -172,6 +172,14 @@ pub enum JobPreset {
     Merge(MergePreset),
     Cut(CutPreset),
     PdfPages(PdfPagesPreset),
+    Optimize(OptimizePreset),
+}
+
+/// A lossless rewrite that makes a PDF smaller (#22), stored as `"pdfOptimize"`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum OptimizePreset {
+    PdfOptimize,
 }
 
 /// Pages copied out of a PDF into a new one.
@@ -790,6 +798,23 @@ mod tests {
                 "{refused}"
             );
         }
+    }
+
+    #[test]
+    fn the_pdf_optimize_preset_round_trips_by_name() {
+        let optimize = JobPreset::Optimize(OptimizePreset::PdfOptimize);
+        assert_eq!(
+            serde_json::to_string(&optimize).unwrap(),
+            r#""pdfOptimize""#
+        );
+        assert_eq!(
+            serde_json::from_str::<JobPreset>(r#""pdfOptimize""#).unwrap(),
+            optimize
+        );
+        for other in [r#""merge""#, r#""mp3""#] {
+            assert_ne!(serde_json::from_str::<JobPreset>(other).unwrap(), optimize);
+        }
+        assert!(serde_json::from_str::<JobPreset>(r#""pdfoptimize""#).is_err());
     }
 
     #[test]

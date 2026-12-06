@@ -396,6 +396,50 @@ pub mod test_pdf {
         objects
     }
 
+    /// A PDF with one page per `(width, rotation)`, each drawing many lines of text from an
+    /// uncompressed content stream, so a lossless rewrite has something to compress.
+    pub fn with_text(pages: &[(u32, u32)]) -> Vec<u8> {
+        let mut objects = page_objects(pages);
+        let font = objects.len() + pages.len() + 1;
+        for (index, page) in objects.iter_mut().skip(2).enumerate() {
+            let contents = 3 + pages.len() + index;
+            *page = page.replace(
+                "/Resources << >>",
+                &format!("/Resources << /Font << /F1 {font} 0 R >> >> /Contents {contents} 0 R"),
+            );
+        }
+        for index in 0..pages.len() {
+            let text: String = (0..150)
+                .map(|line| {
+                    format!(
+                        "BT /F1 9 Tf 10 {} Td (Page {} line {line}: the same words again) Tj ET\n",
+                        10 + line,
+                        index + 1
+                    )
+                })
+                .collect();
+            objects.push(format!(
+                "<< /Length {} >>\nstream\n{text}endstream",
+                text.len()
+            ));
+        }
+        objects.push("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".into());
+        assemble(&objects, true, "")
+    }
+
+    /// A one-page PDF with a signature field, holding a signature when `signed`.
+    pub fn signed(signed: bool) -> Vec<u8> {
+        let value = if signed { " /V 5 0 R" } else { "" };
+        let objects = [
+            "<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [4 0 R] /SigFlags 3 >> >>".into(),
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".into(),
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Resources << >> /Annots [4 0 R] >>".into(),
+            format!("<< /Type /Annot /Subtype /Widget /FT /Sig /T (Signature1) /Rect [0 0 0 0] /P 3 0 R{value} >>"),
+            "<< /Type /Sig /Filter /Adobe.PPKLite /SubFilter /adbe.pkcs7.detached /ByteRange [0 0 0 0] /Contents <00> >>".into(),
+        ];
+        assemble(&objects, true, "")
+    }
+
     fn assemble(objects: &[String], xref: bool, trailer: &str) -> Vec<u8> {
         let mut out = b"%PDF-1.7\n".to_vec();
         let mut offsets = Vec::new();

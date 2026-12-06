@@ -33,8 +33,9 @@ export interface PdfPagesPreset {
 }
 
 /** What a recorded job did: a conversion's preset, `'merge'` for files joined into one, a
- * part cut out of a file, or pages copied out of a PDF. */
-export type JobPreset = Preset | 'merge' | CutPreset | PdfPagesPreset;
+ * part cut out of a file, pages copied out of a PDF, or `'pdfOptimize'` for a PDF made
+ * smaller. */
+export type JobPreset = Preset | 'merge' | CutPreset | PdfPagesPreset | 'pdfOptimize';
 
 export function isCutPreset(preset: JobPreset): preset is CutPreset {
   return typeof preset === 'object' && 'part' in preset;
@@ -90,6 +91,7 @@ export const QUALITIES: { value: ImageQuality; label: string; hint: string }[] =
  * "Pages 1-3". */
 export function presetLabel(preset: JobPreset): string {
   if (preset === 'merge') return 'Merge';
+  if (preset === 'pdfOptimize') return 'Optimize PDF';
   if (isPdfPagesPreset(preset)) {
     const { first, last } = preset.pdfPages;
     if (last === null) return `Pages ${first} to the end`;
@@ -116,12 +118,14 @@ export type ConvertEvent =
   | { kind: 'started'; track: number }
   | { kind: 'merging' }
   | { kind: 'cutting' }
+  | { kind: 'optimizing' }
   | { kind: 'cutAt'; startMs: number; endMs: number }
   | ({ kind: 'progress' } & Progress)
   | { kind: 'validating' }
-  | { kind: 'finished'; name: string; larger?: boolean }
+  | { kind: 'finished'; name: string; larger?: boolean; sizes?: { before: number; after: number } }
   | { kind: 'cancelled'; cleaned: boolean }
-  | { kind: 'failed'; message: string; cleaned: boolean };
+  | { kind: 'failed'; message: string; cleaned: boolean }
+  | { kind: 'skipped'; message: string; cleaned: boolean };
 
 /** `saved` is the output's file name; Rust keeps its path for Show in folder. */
 export type JobState =
@@ -156,6 +160,7 @@ export function advance(state: JobState, event: ConvertEvent): JobState {
     case 'started':
     case 'merging':
     case 'cutting':
+    case 'optimizing':
       // Stays indeterminate until FFmpeg reports how far it got.
       return { stage: 'converting', name, fraction: null };
     case 'progress':
@@ -190,6 +195,17 @@ export function advance(state: JobState, event: ConvertEvent): JobState {
         stage: 'ended',
         name,
         ok: false,
+        saved: null,
+        message: event.cleaned
+          ? event.message
+          : `${event.message} A temporary file could not be removed.`,
+      };
+    case 'skipped':
+      // The file was left as it is on purpose, such as a PDF that would not get smaller.
+      return {
+        stage: 'ended',
+        name,
+        ok: true,
         saved: null,
         message: event.cleaned
           ? event.message
