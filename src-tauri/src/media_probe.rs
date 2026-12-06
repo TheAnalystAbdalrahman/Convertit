@@ -17,7 +17,13 @@ const MAX_CODEC_LEN: usize = 64;
 const MAX_LANGUAGE_LEN: usize = 16;
 const MAX_CONTAINER_LEN: usize = 256;
 
-const SHOW_ENTRIES: &str = "format=format_name,duration:stream=index,codec_type,codec_name,channels,duration:stream_tags=language";
+/// Long enough for any channel layout FFmpeg names, up to 64 channels.
+const MAX_DETAIL_LEN: usize = 512;
+/// Side data longer than this, as compact JSON, is not kept: a stream's display matrix
+/// and HDR metadata take a few hundred bytes.
+const MAX_SIDE_DATA_LEN: usize = 4096;
+
+const SHOW_ENTRIES: &str = "format=format_name,duration:stream=index,codec_type,codec_name,channels,duration,profile,sample_rate,channel_layout,width,height,pix_fmt,sample_aspect_ratio,r_frame_rate,time_base,extradata_size,extradata_hash,color_range,color_space,color_transfer,color_primaries,chroma_location,field_order:stream_tags=language,alpha_mode:stream_disposition=attached_pic:stream_side_data_list";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProbeError {
@@ -62,6 +68,8 @@ pub fn probe_args(input: &Path) -> Result<Vec<OsString>, ProbeError> {
         "file",
         "-print_format",
         "json=compact=1",
+        "-show_data_hash",
+        "SHA256",
         "-show_entries",
         SHOW_ENTRIES,
         "-i",
@@ -98,6 +106,60 @@ pub struct StreamInfo {
     pub language: Option<String>,
     /// The stream's own length, which can differ from the file's.
     pub duration_seconds: Option<f64>,
+    /// What joining files without re-encoding must find equal in each.
+    pub details: StreamDetails,
+}
+
+/// A ratio such as a frame rate (30000/1001) or a time base (1/90000), as FFprobe prints
+/// it, kept unreduced. Zero denominators are never stored.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct Ratio {
+    pub num: u32,
+    pub den: u32,
+}
+
+/// Encoding parameters of a stream. Each is `None` when FFprobe does not report it or
+/// reports something unusable; audio streams have no picture fields and video no sound
+/// fields.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StreamDetails {
+    pub profile: Option<String>,
+    pub sample_rate: Option<u32>,
+    pub channel_layout: Option<String>,
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+    pub pixel_format: Option<String>,
+    pub sample_aspect_ratio: Option<Ratio>,
+    pub frame_rate: Option<Ratio>,
+    pub time_base: Option<Ratio>,
+    /// The size of the codec's setup data (extradata), such as H.264 parameter sets, an
+    /// AAC configuration or Vorbis codebooks; 0 when there is none.
+    pub extradata_size: u32,
+    /// `SHA256:` and the hex digest of the setup data, when there is some and FFprobe
+    /// reports it. Two streams can agree in every other field and still need different
+    /// setup data to decode.
+    pub extradata_hash: Option<String>,
+    /// A cover picture stored as a video stream, rather than moving video.
+    pub attached_picture: bool,
+    /// How a video's colours are to be read: range, matrix, transfer and primaries, as
+    /// FFprobe names them, such as `tv`, `bt709` or `smpte2084`.
+    pub color_range: Option<String>,
+    pub color_space: Option<String>,
+    pub color_transfer: Option<String>,
+    pub color_primaries: Option<String>,
+    pub chroma_location: Option<String>,
+    /// Progressive or which field comes first, for interlaced video.
+    pub field_order: Option<String>,
+    /// The stream's side data, such as a display matrix that rotates or mirrors the
+    /// picture, or HDR mastering metadata, as compact JSON: empty when there is none, and
+    /// `None` when it is too long to keep, so that it cannot be compared.
+    pub side_data: Option<String>,
+    /// WebM's `alpha_mode` tag: `1` when a VP8 or VP9 stream carries transparency.
+    pub alpha_mode: Option<String>,
+    /// Whether FFprobe printed a detail too long to keep. Such a stream's details are
+    /// incomplete, so it cannot be shown to match another.
+    pub truncated: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -131,13 +193,39 @@ struct RawStream {
     codec_name: Option<String>,
     channels: Option<u32>,
     duration: Option<String>,
+    profile: Option<String>,
+    sample_rate: Option<String>,
+    channel_layout: Option<String>,
+    width: Option<u32>,
+    height: Option<u32>,
+    pix_fmt: Option<String>,
+    sample_aspect_ratio: Option<String>,
+    r_frame_rate: Option<String>,
+    time_base: Option<String>,
+    extradata_size: Option<u32>,
+    extradata_hash: Option<String>,
     #[serde(default)]
     tags: RawTags,
+    #[serde(default)]
+    disposition: RawDisposition,
+    color_range: Option<String>,
+    color_space: Option<String>,
+    color_transfer: Option<String>,
+    color_primaries: Option<String>,
+    chroma_location: Option<String>,
+    field_order: Option<String>,
+    side_data_list: Option<serde_json::Value>,
+}
+
+#[derive(Deserialize, Default)]
+struct RawDisposition {
+    attached_pic: Option<u8>,
 }
 
 #[derive(Deserialize, Default)]
 struct RawTags {
     language: Option<String>,
+    alpha_mode: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -172,6 +260,7 @@ pub fn parse_probe_output(stdout: &[u8]) -> Result<MediaInfo, ProbeError> {
                 stream.index
             )));
         }
+        let mut truncated = false;
         streams.push(StreamInfo {
             index: stream.index,
             kind: stream_kind(stream.codec_type.as_deref()),
@@ -180,6 +269,38 @@ pub fn parse_probe_output(stdout: &[u8]) -> Result<MediaInfo, ProbeError> {
             language: bounded(stream.tags.language, MAX_LANGUAGE_LEN)
                 .filter(|language| !language.eq_ignore_ascii_case("und")),
             duration_seconds: stream.duration.as_deref().and_then(parse_duration),
+            details: StreamDetails {
+                profile: detail(stream.profile, &mut truncated),
+                sample_rate: stream
+                    .sample_rate
+                    .and_then(|rate| rate.trim().parse().ok())
+                    .filter(|&rate| rate > 0),
+                channel_layout: detail(stream.channel_layout, &mut truncated),
+                width: stream.width.filter(|&width| width > 0),
+                height: stream.height.filter(|&height| height > 0),
+                pixel_format: detail(stream.pix_fmt, &mut truncated),
+                sample_aspect_ratio: stream.sample_aspect_ratio.as_deref().and_then(parse_ratio),
+                frame_rate: stream.r_frame_rate.as_deref().and_then(parse_ratio),
+                time_base: stream.time_base.as_deref().and_then(parse_ratio),
+                extradata_size: stream.extradata_size.unwrap_or(0),
+                extradata_hash: stream.extradata_hash.filter(|hash| is_sha256(hash)),
+                attached_picture: stream.disposition.attached_pic == Some(1),
+                color_range: detail(stream.color_range, &mut truncated),
+                color_space: detail(stream.color_space, &mut truncated),
+                color_transfer: detail(stream.color_transfer, &mut truncated),
+                color_primaries: detail(stream.color_primaries, &mut truncated),
+                chroma_location: detail(stream.chroma_location, &mut truncated),
+                field_order: detail(stream.field_order, &mut truncated),
+                alpha_mode: detail(stream.tags.alpha_mode, &mut truncated),
+                side_data: match stream.side_data_list {
+                    None => Some(String::new()),
+                    // serde_json orders object keys, so equal side data prints equally.
+                    Some(list) => {
+                        Some(list.to_string()).filter(|json| json.len() <= MAX_SIDE_DATA_LEN)
+                    }
+                },
+                truncated,
+            },
         });
     }
 
@@ -206,6 +327,40 @@ fn bounded(value: Option<String>, max_len: usize) -> Option<String> {
     value
         .map(|value| value.trim().to_string())
         .filter(|value| !value.is_empty() && value.len() <= max_len)
+}
+
+/// A non-empty detail, trimmed. One longer than [`MAX_DETAIL_LEN`] is dropped and noted in
+/// `truncated`, so that it counts as unknown rather than absent.
+fn detail(value: Option<String>, truncated: &mut bool) -> Option<String> {
+    let value = value
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())?;
+    if value.len() > MAX_DETAIL_LEN {
+        *truncated = true;
+        return None;
+    }
+    Some(value)
+}
+
+/// Whether `hash` is FFprobe's `SHA256:` followed by 64 lowercase hex digits.
+fn is_sha256(hash: &str) -> bool {
+    hash.strip_prefix("SHA256:").is_some_and(|digest| {
+        digest.len() == 64
+            && digest
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    })
+}
+
+/// FFprobe prints ratios as `num/den` (`30000/1001`) or, for aspect ratios, `num:den`.
+/// Zero on either side means unknown, as in `0/0` for an audio stream's frame rate.
+fn parse_ratio(value: &str) -> Option<Ratio> {
+    let (num, den) = value.trim().split_once(['/', ':'])?;
+    let ratio = Ratio {
+        num: num.parse().ok()?,
+        den: den.parse().ok()?,
+    };
+    (ratio.num > 0 && ratio.den > 0).then_some(ratio)
 }
 
 /// FFprobe prints duration as a decimal string, or `N/A` when unknown.
@@ -249,6 +404,184 @@ mod tests {
         assert_eq!(info.streams[2].duration_seconds, Some(0.998));
         assert!(info.streams.iter().all(|s| s.language.is_none()));
         assert_eq!(info.streams[0].kind, StreamKind::Video);
+    }
+
+    #[test]
+    fn reads_the_details_a_join_compares() {
+        // The shape the pinned FFprobe prints for an H.264 video and an AAC audio stream.
+        let info = parse_probe_output(
+            br#"{"streams":[
+                {"index":0,"codec_name":"h264","codec_type":"video","profile":"High",
+                 "width":1280,"height":720,"pix_fmt":"yuv420p","sample_aspect_ratio":"1:1",
+                 "r_frame_rate":"30000/1001","time_base":"1/30000"},
+                {"index":1,"codec_name":"aac","codec_type":"audio","profile":"LC",
+                 "sample_rate":"48000","channels":2,"channel_layout":"stereo",
+                 "r_frame_rate":"0/0","time_base":"1/48000"}],
+                "format":{"format_name":"mov,mp4,m4a,3gp,3g2,mj2","duration":"2.0"}}"#,
+        )
+        .unwrap();
+        let video = &info.streams[0].details;
+        assert_eq!(video.profile.as_deref(), Some("High"));
+        assert_eq!((video.width, video.height), (Some(1280), Some(720)));
+        assert_eq!(video.pixel_format.as_deref(), Some("yuv420p"));
+        assert_eq!(video.sample_aspect_ratio, Some(Ratio { num: 1, den: 1 }));
+        assert_eq!(
+            video.frame_rate,
+            Some(Ratio {
+                num: 30000,
+                den: 1001
+            })
+        );
+        assert_eq!(video.time_base, Some(Ratio { num: 1, den: 30000 }));
+        assert_eq!(video.sample_rate, None);
+        let audio = &info.streams[1].details;
+        assert_eq!(audio.sample_rate, Some(48_000));
+        assert_eq!(audio.channel_layout.as_deref(), Some("stereo"));
+        assert_eq!(audio.frame_rate, None, "0/0 is unknown");
+        assert_eq!(
+            audio.time_base,
+            Some(Ratio {
+                num: 1,
+                den: 48_000
+            })
+        );
+        assert_eq!(audio.width, None);
+        assert_eq!(audio.extradata_size, 0);
+        assert_eq!(audio.extradata_hash, None);
+        assert!(!audio.attached_picture);
+    }
+
+    #[test]
+    fn long_details_are_kept_or_marked_unknown() {
+        // 17-channel layouts as FFmpeg names them: 72 bytes, differing in the last name.
+        let named = |last: &str| {
+            format!("17 channels (FL+FR+FC+LFE+BL+BR+FLC+FRC+BC+SL+SR+TC+TFL+TFC+TFR+TBL+{last})")
+        };
+        let output = format!(
+            r#"{{"streams":[
+                {{"index":0,"codec_type":"audio","channel_layout":"{}"}},
+                {{"index":1,"codec_type":"audio","channel_layout":"{}"}},
+                {{"index":2,"codec_type":"video","profile":"{}","tags":{{"alpha_mode":"1"}}}}],
+                "format":{{"format_name":"wav"}}}}"#,
+            named("TBC"),
+            named("TBR"),
+            "x".repeat(MAX_DETAIL_LEN + 1)
+        );
+        let info = parse_probe_output(output.as_bytes()).unwrap();
+        let details: Vec<_> = info.streams.iter().map(|stream| &stream.details).collect();
+        assert_eq!(
+            details[0].channel_layout.as_deref(),
+            Some(named("TBC").as_str())
+        );
+        assert_ne!(details[0].channel_layout, details[1].channel_layout);
+        assert!(!details[0].truncated);
+        assert_eq!(details[2].profile, None);
+        assert!(details[2].truncated);
+        assert_eq!(details[2].alpha_mode.as_deref(), Some("1"));
+    }
+
+    #[test]
+    fn reads_colour_and_side_data() {
+        let output = br#"{"streams":[
+            {"index":0,"codec_type":"video","color_range":"tv","color_space":"bt2020nc",
+             "color_transfer":"smpte2084","color_primaries":"bt2020","chroma_location":"left",
+             "field_order":"progressive","side_data_list":[{"side_data_type":"Display Matrix",
+             "rotation":90,"displaymatrix":"\n00000000: 0 -65536 0\n"}]},
+            {"index":1,"codec_type":"video","side_data_list":[{"rotation":-90,
+             "side_data_type":"Display Matrix"}]},
+            {"index":2,"codec_type":"video"}],
+            "format":{"format_name":"mp4"}}"#;
+        let info = parse_probe_output(output).unwrap();
+        let rotated = &info.streams[0].details;
+        assert_eq!(rotated.color_range.as_deref(), Some("tv"));
+        assert_eq!(rotated.color_space.as_deref(), Some("bt2020nc"));
+        assert_eq!(rotated.color_transfer.as_deref(), Some("smpte2084"));
+        assert_eq!(rotated.color_primaries.as_deref(), Some("bt2020"));
+        assert_eq!(rotated.chroma_location.as_deref(), Some("left"));
+        assert_eq!(rotated.field_order.as_deref(), Some("progressive"));
+        let side_data = rotated.side_data.as_deref().unwrap();
+        assert!(side_data.contains(r#""rotation":90"#), "{side_data}");
+        // Keys are ordered, so the same side data always reads the same.
+        assert!(side_data.find("displaymatrix") < side_data.find("side_data_type"));
+        assert_ne!(info.streams[1].details.side_data, rotated.side_data);
+        assert_eq!(info.streams[2].details.side_data.as_deref(), Some(""));
+        // Side data too long to compare is unknown.
+        let long = format!(
+            r#"{{"streams":[{{"index":0,"codec_type":"video","side_data_list":[{{"x":"{}"}}]}}],
+                "format":{{"format_name":"mp4"}}}}"#,
+            "a".repeat(MAX_SIDE_DATA_LEN)
+        );
+        let info = parse_probe_output(long.as_bytes()).unwrap();
+        assert_eq!(info.streams[0].details.side_data, None);
+    }
+
+    #[test]
+    fn reads_setup_data_and_cover_pictures() {
+        let hash = format!("SHA256:{}", "0123456789abcdef".repeat(4));
+        let output = format!(
+            r#"{{"streams":[
+                {{"index":0,"codec_name":"aac","codec_type":"audio","extradata_size":5,
+                 "extradata_hash":"{hash}","disposition":{{"attached_pic":0}}}},
+                {{"index":1,"codec_name":"mjpeg","codec_type":"video",
+                 "disposition":{{"attached_pic":1}}}},
+                {{"index":2,"codec_name":"h264","codec_type":"video","extradata_size":40,
+                 "extradata_hash":"MD5:0123"}},
+                {{"index":3,"codec_name":"h264","codec_type":"video","extradata_size":40,
+                 "extradata_hash":"SHA256:0123456789ABCDEF"}}],
+                "format":{{"format_name":"mov,mp4,m4a,3gp,3g2,mj2"}}}}"#
+        );
+        let info = parse_probe_output(output.as_bytes()).unwrap();
+        let details: Vec<_> = info.streams.iter().map(|stream| &stream.details).collect();
+        assert_eq!(details[0].extradata_size, 5);
+        assert_eq!(details[0].extradata_hash.as_deref(), Some(hash.as_str()));
+        assert!(!details[0].attached_picture);
+        assert_eq!(
+            (
+                details[1].extradata_size,
+                details[1].extradata_hash.as_deref()
+            ),
+            (0, None)
+        );
+        assert!(details[1].attached_picture);
+        // Setup data whose hash is missing or not a SHA-256 digest is unknown.
+        assert_eq!(
+            (
+                details[2].extradata_size,
+                details[2].extradata_hash.as_deref()
+            ),
+            (40, None)
+        );
+        assert_eq!(details[3].extradata_hash, None);
+    }
+
+    #[test]
+    fn unusable_details_are_left_out() {
+        let info = parse_probe_output(
+            br#"{"streams":[{"index":0,"codec_type":"video","width":0,"height":-1,
+                 "sample_rate":"N/A","r_frame_rate":"30/0","time_base":"x/y",
+                 "sample_aspect_ratio":"0:1","pix_fmt":"  ",
+                 "profile":"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"}],
+                 "format":{"format_name":"mp4"}}"#,
+        );
+        // A negative height is not a u32, so the whole output is malformed.
+        assert!(matches!(info, Err(ProbeError::Malformed(_))));
+        let info = parse_probe_output(
+            br#"{"streams":[{"index":0,"codec_type":"video","width":0,
+                 "sample_rate":"N/A","r_frame_rate":"30/0","time_base":"x/y",
+                 "sample_aspect_ratio":"0:1","pix_fmt":"  "}],
+                 "format":{"format_name":"mp4"}}"#,
+        )
+        .unwrap();
+        // Blank and unusable values are unknown; none of them was too long to keep.
+        assert_eq!(
+            info.streams[0].details,
+            StreamDetails {
+                side_data: Some(String::new()),
+                ..StreamDetails::default()
+            }
+        );
+        assert_eq!(parse_ratio("16:9"), Some(Ratio { num: 16, den: 9 }));
+        assert_eq!(parse_ratio("25"), None);
     }
 
     #[test]
@@ -331,6 +664,7 @@ mod tests {
             args.windows(2)
                 .any(|w| w == ["-protocol_whitelist", "file"])
         );
+        assert!(args.windows(2).any(|w| w == ["-show_data_hash", "SHA256"]));
         assert_eq!(
             probe_args(Path::new("relative.mp4")),
             Err(ProbeError::RelativeInput)
@@ -366,6 +700,24 @@ mod tests {
             let info = info.unwrap();
             assert!(ok, "{name}");
             assert_eq!(info.audio_streams().count(), audio_tracks, "{name}");
+            // Every stream reports the parameters a join compares.
+            for stream in &info.streams {
+                let details = &stream.details;
+                assert!(details.time_base.is_some(), "{name}: {details:?}");
+                match stream.kind {
+                    StreamKind::Audio => {
+                        assert!(details.sample_rate.is_some(), "{name}: {details:?}");
+                        // AAC always has setup data (its AudioSpecificConfig).
+                        assert!(details.extradata_size > 0, "{name}: {details:?}");
+                        assert!(details.extradata_hash.is_some(), "{name}: {details:?}");
+                    }
+                    StreamKind::Video => {
+                        assert!(details.width.is_some() && details.height.is_some());
+                        assert!(details.pixel_format.is_some() && details.frame_rate.is_some());
+                    }
+                    _ => {}
+                }
+            }
             assert!(
                 info.duration_seconds
                     .is_some_and(|d| (0.75..=1.25).contains(&d))
@@ -374,5 +726,152 @@ mod tests {
         let (ok, info) = probe("invalid_not_mp4.mp4");
         assert!(!ok);
         assert_eq!(info, Err(ProbeError::NoContainer));
+
+        // Two FLAC files with the same format, sample rate and channels but different
+        // setup data (FLAC's STREAMINFO holds the length and a checksum of the audio):
+        // only the setup data hash tells them apart.
+        let ffmpeg = Path::new(&ffprobe).with_file_name("ffmpeg.exe");
+        let dir = std::env::temp_dir().join(format!("convertit-probe-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut details = Vec::new();
+        for (name, tone) in [
+            ("a.flac", "sine=f=440:d=0.5"),
+            ("b.flac", "sine=f=880:d=0.7"),
+        ] {
+            let output = dir.join(name);
+            let status = std::process::Command::new(&ffmpeg)
+                .args([
+                    "-v", "error", "-nostdin", "-f", "lavfi", "-i", tone, "-c:a", "flac", "-y",
+                ])
+                .arg(&output)
+                .status()
+                .unwrap();
+            assert!(status.success());
+            let probed = std::process::Command::new(&ffprobe)
+                .args(probe_args(&output).unwrap())
+                .output()
+                .unwrap();
+            let info = parse_probe_output(&probed.stdout).unwrap();
+            details.push(info.streams[0].details.clone());
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        let [first, second] = &details[..] else {
+            unreachable!()
+        };
+        assert!(first.extradata_hash.is_some() && second.extradata_hash.is_some());
+        assert_ne!(first.extradata_hash, second.extradata_hash);
+        let without_hash = |details: &StreamDetails| StreamDetails {
+            extradata_hash: None,
+            ..details.clone()
+        };
+        assert_eq!(without_hash(first), without_hash(second));
+
+        // A rotated copy differs only in its side data; a colour-tagged clip in its colour.
+        let dir = std::env::temp_dir().join(format!("convertit-probe-v-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let run = |args: &[&str]| {
+            let status = std::process::Command::new(&ffmpeg)
+                .args(["-v", "error", "-nostdin"])
+                .args(args)
+                .current_dir(&dir)
+                .status()
+                .unwrap();
+            assert!(status.success(), "{args:?}");
+        };
+        let clip = "testsrc2=s=64x48:d=0.3";
+        run(&[
+            "-f",
+            "lavfi",
+            "-i",
+            clip,
+            "-c:v",
+            "mpeg4",
+            "-y",
+            "plain.mp4",
+        ]);
+        run(&[
+            "-display_rotation",
+            "90",
+            "-i",
+            "plain.mp4",
+            "-c",
+            "copy",
+            "-y",
+            "turned.mp4",
+        ]);
+        run(&[
+            "-f",
+            "lavfi",
+            "-i",
+            clip,
+            "-c:v",
+            "mpeg4",
+            "-color_range",
+            "tv",
+            "-colorspace",
+            "bt2020nc",
+            "-movflags",
+            "+write_colr",
+            "-y",
+            "tagged.mp4",
+        ]);
+        let video = |name: &str| {
+            let probed = std::process::Command::new(&ffprobe)
+                .args(probe_args(&dir.join(name)).unwrap())
+                .output()
+                .unwrap();
+            parse_probe_output(&probed.stdout).unwrap().streams[0]
+                .details
+                .clone()
+        };
+        let (plain, turned, tagged) =
+            (video("plain.mp4"), video("turned.mp4"), video("tagged.mp4"));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            turned
+                .side_data
+                .as_deref()
+                .unwrap()
+                .contains(r#""rotation":90"#)
+        );
+        assert_eq!(plain.side_data.as_deref(), Some(""));
+        let without_side_data = |details: &StreamDetails| StreamDetails {
+            side_data: None,
+            ..details.clone()
+        };
+        assert_eq!(without_side_data(&plain), without_side_data(&turned));
+        assert_eq!(tagged.color_range.as_deref(), Some("tv"));
+        assert_eq!(tagged.color_space.as_deref(), Some("bt2020nc"));
+        assert_ne!(plain.color_space, tagged.color_space);
+
+        // Transparent and opaque VP9 clips: only WebM's alpha_mode tag tells them apart,
+        // and the join check refuses them in either order.
+        let dir = std::env::temp_dir().join(format!("convertit-probe-a-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for (name, format) in [("clear.webm", "yuva420p"), ("solid.webm", "yuv420p")] {
+            let status = std::process::Command::new(&ffmpeg)
+                .args(["-v", "error", "-nostdin", "-f", "lavfi", "-i"])
+                .arg(format!("testsrc2=s=64x48:d=0.2,format={format}"))
+                .args(["-c:v", "libvpx-vp9", "-frames:v", "5", "-y", name])
+                .current_dir(&dir)
+                .status()
+                .unwrap();
+            assert!(status.success(), "{name}");
+        }
+        let info = |name: &str| {
+            let probed = std::process::Command::new(&ffprobe)
+                .args(probe_args(&dir.join(name)).unwrap())
+                .output()
+                .unwrap();
+            parse_probe_output(&probed.stdout).unwrap()
+        };
+        let (clear, solid) = (info("clear.webm"), info("solid.webm"));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(clear.streams[0].details.alpha_mode.as_deref(), Some("1"));
+        assert_eq!(solid.streams[0].details.alpha_mode, None);
+        use crate::media_join::check;
+        assert!(check(&[("clear.webm", &clear), ("solid.webm", &solid)]).is_err());
+        assert!(check(&[("solid.webm", &solid), ("clear.webm", &clear)]).is_err());
+        assert_eq!(check(&[("a.webm", &clear), ("b.webm", &clear)]), Ok(()));
     }
 }
