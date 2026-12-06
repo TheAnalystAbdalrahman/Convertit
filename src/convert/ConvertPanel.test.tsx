@@ -140,7 +140,9 @@ function choose(select: HTMLSelectElement, value: string) {
 test('the chosen file is sent, and a new selection starts again at its first file and track', async () => {
   invoke.mockResolvedValue(undefined);
   const names = ['a.mp4', 'b.mp4'];
-  act(() => root.render(<ConvertPanel desktop names={names} details={[oneTrack, twoTracks]} />));
+  act(() =>
+    root.render(<ConvertPanel desktop selection={1} names={names} details={[oneTrack, twoTracks]} />),
+  );
   const [file] = container.querySelectorAll('select');
   choose(file, '1');
   choose(container.querySelectorAll('select')[1], '2');
@@ -149,7 +151,9 @@ test('the chosen file is sent, and a new selection starts again at its first fil
   act(() => sent!({ kind: 'failed', message: 'The folder is read-only.', cleaned: true }));
 
   const next = ['c.mp4', 'd.mp4'];
-  act(() => root.render(<ConvertPanel desktop names={next} details={[twoTracks, twoTracks]} />));
+  act(() =>
+    root.render(<ConvertPanel desktop selection={2} names={next} details={[twoTracks, twoTracks]} />),
+  );
   assert.strictEqual(container.querySelectorAll('select')[0].value, '0');
   assert.strictEqual(container.querySelectorAll('select')[1].value, '1');
 });
@@ -198,4 +202,44 @@ test('files without audio, or that cannot be read at all, say why Convert is off
   );
   assert.ok(button('Convert')?.disabled);
   assert.include(container.textContent, 'FFprobe is missing.');
+});
+
+test('a new pick of files with the same names still starts at the first file and track', () => {
+  const names = ['clip.mp4', 'clip.mp4'];
+  act(() =>
+    root.render(<ConvertPanel desktop selection={1} names={names} details={[twoTracks, twoTracks]} />),
+  );
+  choose(container.querySelectorAll('select')[0], '1');
+  choose(container.querySelectorAll('select')[1], '2');
+  act(() =>
+    root.render(<ConvertPanel desktop selection={2} names={names} details={[twoTracks, twoTracks]} />),
+  );
+  assert.strictEqual(container.querySelectorAll('select')[0].value, '0');
+  assert.strictEqual(container.querySelectorAll('select')[1].value, '1');
+});
+
+test('an older Start answering late does not let a newer Cancel go out too early', async () => {
+  const answers: (() => void)[] = [];
+  invoke.mockImplementation((command: string) =>
+    command === 'start_conversion'
+      ? new Promise<void>((resolve) => answers.push(resolve))
+      : Promise.resolve(true),
+  );
+  render();
+  // Run A ends on the channel before its Start answers.
+  await act(async () => button('Convert')!.click());
+  act(() => sent!({ kind: 'failed', message: 'The folder is read-only.', cleaned: true }));
+  // Run B starts; then A's Start answers.
+  await act(async () => button('Convert')!.click());
+  await act(async () => answers[0]());
+  act(() => button('Cancel')!.click());
+  assert.deepEqual(
+    invoke.mock.calls.map((call) => call[0]),
+    ['start_conversion', 'start_conversion'],
+  );
+  await act(async () => answers[1]());
+  assert.deepEqual(
+    invoke.mock.calls.map((call) => call[0]),
+    ['start_conversion', 'start_conversion', 'cancel_conversion'],
+  );
 });

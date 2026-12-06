@@ -19,11 +19,14 @@ function errorText(error: unknown, fallback: string) {
 /** Converts one chosen file at a time, with progress, Cancel and Show in folder. */
 export function ConvertPanel({
   desktop,
+  selection = 0,
   names,
   details,
   unreadable = null,
 }: {
   desktop: boolean;
+  /** Changes with every accepted pick or drop, even of files with the same names. */
+  selection?: number;
   names: string[];
   details: (FileDetail | undefined)[];
   /** Why no chosen file can be read, when that is known. */
@@ -37,14 +40,12 @@ export function ConvertPanel({
   const [cancelling, setCancelling] = useState(false);
   const [notice, setNotice] = useState('');
   const run = useRef(0);
-  // Set while start_conversion has not answered: a Cancel then waits for it, because Rust
-  // claims the job only when that call runs.
-  const startPending = useRef(false);
-  const cancelWanted = useRef(false);
+  // The run whose start_conversion has not answered yet. A Cancel then waits for it,
+  // because Rust claims the job only when that call runs.
+  const pending = useRef<{ run: number; cancel: boolean } | null>(null);
 
   // A new selection starts again at its first file and that file's first track. A running
   // job keeps going: the panel is not remounted.
-  const selection = names.join('\n');
   const [shownSelection, setShownSelection] = useState(selection);
   if (selection !== shownSelection) {
     setShownSelection(selection);
@@ -69,8 +70,8 @@ export function ConvertPanel({
     const channel = new Channel<ConvertEvent>((event) => {
       if (current === run.current) setJob((state) => advance(state, event));
     });
-    startPending.current = true;
-    cancelWanted.current = false;
+    const mine = { run: current, cancel: false };
+    pending.current = mine;
     try {
       await invoke('start_conversion', { index, preset, track: chosenTrack, channel });
     } catch (error) {
@@ -84,9 +85,10 @@ export function ConvertPanel({
       });
       return;
     } finally {
-      startPending.current = false;
+      // An older run answering late must not clear a newer run's pending start.
+      if (pending.current === mine) pending.current = null;
     }
-    if (cancelWanted.current && current === run.current) void sendCancel(current);
+    if (mine.cancel && current === run.current) void sendCancel(current);
   }
 
   async function sendCancel(current: number) {
@@ -102,7 +104,7 @@ export function ConvertPanel({
   function cancel() {
     // Acknowledged at once; sent as soon as Rust has the job.
     setCancelling(true);
-    if (startPending.current) cancelWanted.current = true;
+    if (pending.current?.run === run.current) pending.current.cancel = true;
     else void sendCancel(run.current);
   }
 
@@ -118,7 +120,7 @@ export function ConvertPanel({
   if (names.length === 0) return null;
 
   return (
-    <section className="convert-panel" aria-labelledby={`${id}-title`} aria-busy={running}>
+    <section className="convert-panel" aria-labelledby={`${id}-title`}>
       <h3 id={`${id}-title`}>Convert</h3>
       <div className="convert-fields">
         {names.length > 1 && (

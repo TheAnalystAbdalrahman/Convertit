@@ -79,11 +79,14 @@ function InputPicker({
   const [inspectStatus, setInspectStatus] = useState('');
   // Set when no file can be read at all, so Convert says why instead of waiting.
   const [unreadable, setUnreadable] = useState<string | null>(null);
+  // Counts accepted selections, so Convert can tell a new pick from the same names.
+  const [selection, setSelection] = useState(0);
   const inspectRun = useRef(0);
 
   /** Reads the newly chosen files with FFprobe. Updates from an older run are ignored. */
   function inspect(count: number) {
     const run = ++inspectRun.current;
+    setSelection(run);
     setDetails([]);
     setUnreadable(null);
     setInspectStatus(`Reading ${countLabel(count)}…`);
@@ -231,7 +234,13 @@ function InputPicker({
           })}
         </ol>
       )}
-      <ConvertPanel desktop={desktop} names={names} details={details} unreadable={unreadable} />
+      <ConvertPanel
+        desktop={desktop}
+        selection={selection}
+        names={names}
+        details={details}
+        unreadable={unreadable}
+      />
     </section>
   );
 }
