@@ -134,7 +134,7 @@ impl JournalStore {
         file.sync_all()?;
         drop(file);
         // Replacing is fine here: both names belong to this journal.
-        fs::rename(&staging, &path).inspect_err(|_| {
+        replace_durably(&staging, &path).inspect_err(|_| {
             let _ = fs::remove_file(&staging);
         })
     }
@@ -175,6 +175,41 @@ impl JournalStore {
         let bytes = fs::read(self.path(batch)).ok()?;
         serde_json::from_slice(&bytes).ok()
     }
+}
+
+/// Renames `from` over `to` and returns only once the rename is on disk, so a journal is
+/// never newer on disk than the renames it records, even after a power loss.
+#[cfg(windows)]
+fn replace_durably(from: &Path, to: &Path) -> io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
+    };
+    let wide = |path: &Path| -> Vec<u16> {
+        path.as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect()
+    };
+    let (from, to) = (wide(from), wide(to));
+    // SAFETY: both buffers are NUL-terminated and outlive the call.
+    let moved = unsafe {
+        MoveFileExW(
+            from.as_ptr(),
+            to.as_ptr(),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        )
+    };
+    if moved == 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+#[cfg(not(windows))]
+fn replace_durably(from: &Path, to: &Path) -> io::Result<()> {
+    fs::rename(from, to)
 }
 
 /// Called before each step that changes disk. Tests return an error to simulate a crash at
@@ -252,7 +287,13 @@ fn apply_with(
     let all: Vec<&Entry> = journal.entries.iter().collect();
     let moves = move_batch(&all, Side::To, true, Edits::Allowed, hook)?;
     if let Some(problem) = moves.problems.first() {
-        let moved = moves.touched(&all);
+        // Only the files this batch moved go back. Recording which they are first keeps
+        // recovery from moving the others, which another program may have renamed.
+        let mut narrowed = journal.clone();
+        narrowed.entries = moves.touched(&all).into_iter().cloned().collect();
+        hook().map_err(|_| Crashed)?;
+        let _ = store.save(&narrowed);
+        let moved: Vec<&Entry> = narrowed.entries.iter().collect();
         return roll_back(store, &journal.batch, &moved, problem.clone(), hook).map(Err);
     }
     let mut applied = journal.clone();
@@ -701,8 +742,8 @@ fn undo_with(
     }
     let undoing: Vec<&Entry> = journal.entries.iter().filter(|entry| entry.undo).collect();
     let moves = move_batch(&undoing, Side::From, true, Edits::Refused, hook)?;
-    let (problem, moved) = match moves.problems.first() {
-        Some(problem) => (problem.clone(), moves.touched(&undoing)),
+    let problem = match moves.problems.first() {
+        Some(problem) => problem.clone(),
         None => {
             // The undo is done only once the journal says so. If it cannot, the files go back
             // to their new names, where recovery would also put them.
@@ -719,16 +760,22 @@ fn undo_with(
                         skipped: report,
                     }));
                 }
-                Err(error) => (
-                    format!(
-                        "The rename journal could not be updated ({}).",
-                        error.kind()
-                    ),
-                    undoing.clone(),
+                Err(error) => format!(
+                    "The rename journal could not be updated ({}).",
+                    error.kind()
                 ),
             }
         }
     };
+    // Only the files this undo moved go back, and the journal says which first, so that
+    // recovery leaves the others alone too.
+    let mut moved = moves.moved.iter();
+    for entry in journal.entries.iter_mut().filter(|entry| entry.undo) {
+        entry.undo = moved.next().copied().unwrap_or(false);
+    }
+    hook().map_err(|_| Crashed)?;
+    let _ = store.save(&journal);
+    let moved: Vec<&Entry> = journal.entries.iter().filter(|entry| entry.undo).collect();
     let leftovers = move_batch(&moved, Side::To, false, Edits::Allowed, hook)?.problems;
     if !leftovers.is_empty() {
         return Ok(Err(format!(
@@ -839,8 +886,8 @@ fn rename_file(
     use std::os::windows::ffi::OsStrExt;
     use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
     use windows_sys::Win32::Storage::FileSystem::{
-        DELETE, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_SHARE_READ,
-        FILE_SHARE_WRITE,
+        DELETE, FILE_FLAG_OPEN_REPARSE_POINT, FILE_FLAG_WRITE_THROUGH, FILE_READ_ATTRIBUTES,
+        FILE_SHARE_READ, FILE_SHARE_WRITE,
     };
     let root = crate::output_file::open_directory(folder)?;
     let file = OpenOptions::new()
@@ -849,7 +896,8 @@ fn rename_file(
             Edits::Allowed => FILE_SHARE_READ | FILE_SHARE_WRITE,
             Edits::Refused => FILE_SHARE_READ,
         })
-        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        // Write-through makes the rename durable before the next step is journaled.
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_WRITE_THROUGH)
         .open(folder.join(from))?;
     let (volume, id) = crate::output_file::file_identity(&file)?;
     if volume != expected.volume || u128::from_le_bytes(id) != expected.file_id {
@@ -1315,6 +1363,84 @@ mod tests {
         assert_eq!(names, ["B.txt", "c.txt"]);
         assert!(recover(&fixture.store).is_empty());
         assert_eq!(fixture.snapshot().into_keys().collect::<Vec<_>>(), names);
+    }
+
+    /// Renames on the second hook call, before the first file moves, then crashes or locks
+    /// the journal at call `stop`.
+    fn interfere(
+        fixture: &Fixture,
+        renames: &[(&str, &str)],
+        stop: usize,
+        lock: bool,
+    ) -> impl FnMut() -> io::Result<()> {
+        let files = fixture.files.clone();
+        let store = fixture.store.clone();
+        let renames: Vec<(String, String)> = renames
+            .iter()
+            .map(|(from, to)| (from.to_string(), to.to_string()))
+            .collect();
+        let mut held = Vec::new();
+        let mut calls = 0;
+        move || {
+            calls += 1;
+            if calls == 2 {
+                for (from, to) in &renames {
+                    fs::rename(files.join(from), files.join(to)).unwrap();
+                }
+            }
+            if calls == stop {
+                if !lock {
+                    return Err(io::Error::other("simulated crash"));
+                }
+                // Kept open until the hook is dropped.
+                held.extend(lock_journals(&store));
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn recovery_after_a_failed_undo_leaves_files_it_never_reached_alone() {
+        // Call 3 comes before the journal records which files moved; call 4 before it is
+        // marked applied again.
+        for (stop, lock) in [(4, false), (4, true)] {
+            let fixture = Fixture::new(&["a.txt", "c.txt"]);
+            let pairs = [("a.txt", "b.txt"), ("c.txt", "d.txt")];
+            let batch = apply(&fixture.store, &fixture.plan(&pairs)).unwrap().batch;
+            let renames = [("b.txt", "B.txt"), ("d.txt", "c.txt")];
+            let mut hook = interfere(&fixture, &renames, stop, lock);
+            let _ = undo_with(&fixture.store, &batch, &mut hook);
+            drop(hook);
+            let report = recover(&fixture.store);
+            assert!(
+                report.iter().all(|batch| batch.problems.is_empty()),
+                "{report:?}"
+            );
+            let names: Vec<String> = fixture.snapshot().into_keys().collect();
+            assert_eq!(names, ["B.txt", "c.txt"], "stop at {stop}, lock {lock}");
+        }
+    }
+
+    #[test]
+    fn recovery_after_a_failed_apply_leaves_files_it_never_reached_alone() {
+        // Call 3 comes before the journal records which files moved; call 4 before it is
+        // deleted.
+        for (stop, lock) in [(4, false), (4, true)] {
+            let fixture = Fixture::new(&["a.txt", "c.txt"]);
+            let pairs = [("a.txt", "b.txt"), ("c.txt", "d.txt")];
+            let renames = [("a.txt", "A.txt"), ("c.txt", "d.txt")];
+            let mut hook = interfere(&fixture, &renames, stop, lock);
+            let _ = apply_with(&fixture.store, &fixture.plan(&pairs), &mut hook);
+            drop(hook);
+            let report = recover(&fixture.store);
+            assert!(
+                report.iter().all(|batch| batch.problems.is_empty()),
+                "{report:?}"
+            );
+            let names: Vec<String> = fixture.snapshot().into_keys().collect();
+            assert_eq!(names, ["A.txt", "d.txt"], "stop at {stop}, lock {lock}");
+            assert_eq!(fixture.journals(), 0);
+        }
     }
 
     #[test]
