@@ -177,3 +177,22 @@ test('Merge waits until every file in the order has been read', () => {
   click('Leave b.m4a out');
   assert.isFalse(button('Merge')!.disabled);
 });
+
+test('keyboard focus stays in the list when rows move or are left out', () => {
+  render({ names: ['a.m4a', 'b.m4a', 'c.m4a', 'd.m4a'] });
+  const press = (label: string) => {
+    button(label)!.focus();
+    click(label);
+    return document.activeElement?.getAttribute('aria-label') ?? document.activeElement?.textContent;
+  };
+  // Up and Down follow the moved file; at the end of the list, the other direction takes over.
+  assert.equal(press('Move c.m4a up'), 'Move c.m4a up');
+  assert.equal(press('Move c.m4a up'), 'Move c.m4a down');
+  assert.equal(press('Move b.m4a down'), 'Move b.m4a up');
+  // Leave out moves to the next row, or the previous one at the end.
+  assert.equal(press('Leave a.m4a out'), 'Leave d.m4a out');
+  assert.equal(press('Leave b.m4a out'), 'Leave d.m4a out');
+  assert.deepEqual(order(), ['c.m4a', 'd.m4a']);
+  // Using all files again returns focus to the list.
+  assert.equal(press('Use all files again'), 'Merge order, 4 files');
+});

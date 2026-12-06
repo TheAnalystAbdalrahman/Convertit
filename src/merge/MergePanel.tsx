@@ -1,5 +1,5 @@
 import { Channel, invoke } from '@tauri-apps/api/core';
-import { useId, useRef, useState } from 'react';
+import { useId, useLayoutEffect, useRef, useState } from 'react';
 import { describeDetail, type FileDetail } from '../convert/inspection';
 import type { ConvertEvent } from '../convert/job';
 import { initialOrder, leaveOut, mergeAdvance, mergeText, move, type MergeState } from './model';
@@ -44,6 +44,11 @@ export function MergePanel({
   // The files of the last merge started, its selection and, once claimed, its job ID.
   const [run, setRun] = useState<{ selection: number; names: string[]; job: number | null } | null>(null);
   const runs = useRef(0);
+  const list = useRef<HTMLOListElement>(null);
+  const restore = useRef<HTMLButtonElement>(null);
+  // Where keyboard focus goes after a button that moved or removed a row: that row's
+  // button, the next or previous row's Leave out, or "Use all files again".
+  const focusNext = useRef<{ row: number; action: 'up' | 'down' | 'out' } | 'list' | null>(null);
   const running = merge.stage === 'running';
 
   // A new selection is merged in the order chosen. A running merge keeps going.
@@ -54,10 +59,27 @@ export function MergePanel({
     if (!running) setMerge({ stage: 'idle' });
   }
 
-  function reorder(next: number[]) {
+  function reorder(next: number[], focus: typeof focusNext.current = null) {
+    focusNext.current = focus;
     setOrder(next);
     if (merge.stage === 'ended') setMerge({ stage: 'idle' });
   }
+
+  useLayoutEffect(() => {
+    const focus = focusNext.current;
+    focusNext.current = null;
+    if (focus === null) return;
+    if (focus === 'list') {
+      list.current?.focus();
+      return;
+    }
+    const rows = list.current?.querySelectorAll('li') ?? [];
+    const row = rows[Math.min(focus.row, rows.length - 1)];
+    const pick = (action: string) => row?.querySelector<HTMLButtonElement>(`button[data-action="${action}"]`);
+    const other = focus.action === 'up' ? 'down' : focus.action === 'down' ? 'up' : 'out';
+    const target = [pick(focus.action), pick(other), pick('out')].find((button) => button && !button.disabled);
+    (target ?? restore.current)?.focus();
+  }, [order]);
 
   async function start() {
     if (running || generation === null || order.length < 2) return;
@@ -142,7 +164,7 @@ export function MergePanel({
           ))}
         </ol>
       ) : (
-        <ol className="files merge-order" tabIndex={0} aria-label={`Merge order, ${order.length} files`}>
+        <ol ref={list} className="files merge-order" tabIndex={0} aria-label={`Merge order, ${order.length} files`}>
           {order.map((index, at) => {
             const name = names[index];
             const detail = detailOf(index);
@@ -159,8 +181,9 @@ export function MergePanel({
                     type="button"
                     className="btn btn-quiet"
                     disabled={running || at === 0}
+                    data-action="up"
                     aria-label={`Move ${name} up`}
-                    onClick={() => reorder(move(order, at, at - 1))}
+                    onClick={() => reorder(move(order, at, at - 1), { row: at - 1, action: 'up' })}
                   >
                     Up
                   </button>
@@ -168,8 +191,9 @@ export function MergePanel({
                     type="button"
                     className="btn btn-quiet"
                     disabled={running || at === order.length - 1}
+                    data-action="down"
                     aria-label={`Move ${name} down`}
-                    onClick={() => reorder(move(order, at, at + 1))}
+                    onClick={() => reorder(move(order, at, at + 1), { row: at + 1, action: 'down' })}
                   >
                     Down
                   </button>
@@ -177,8 +201,9 @@ export function MergePanel({
                     type="button"
                     className="btn btn-quiet"
                     disabled={running}
+                    data-action="out"
                     aria-label={`Leave ${name} out`}
-                    onClick={() => reorder(leaveOut(order, at))}
+                    onClick={() => reorder(leaveOut(order, at), { row: at, action: 'out' })}
                   >
                     Leave out
                   </button>
@@ -195,7 +220,8 @@ export function MergePanel({
             type="button"
             className="btn btn-quiet"
             disabled={running}
-            onClick={() => reorder(initialOrder(names.length))}
+            ref={restore}
+            onClick={() => reorder(initialOrder(names.length), 'list')}
           >
             Use all files again
           </button>
