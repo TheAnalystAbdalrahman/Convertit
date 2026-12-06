@@ -50,8 +50,11 @@ enum Stage {
     Applying,
     /// Every file has its new name; the batch can be undone.
     Applied,
-    /// An undo may be under way; recovery rolls it back to the new names.
+    /// An undo may be under way. Recovery finishes it when every file already has its old
+    /// name, and otherwise rolls it back to the new names.
     Undoing,
+    /// The undo finished; only the journal is left to delete.
+    Undone,
 }
 
 /// What identifies a file, and what shows it was edited.
@@ -132,7 +135,9 @@ impl JournalStore {
         file.sync_all()?;
         drop(file);
         // Replacing is fine here: both names belong to this journal.
-        fs::rename(&staging, &path)
+        fs::rename(&staging, &path).inspect_err(|_| {
+            let _ = fs::remove_file(&staging);
+        })
     }
 
     fn remove(&self, batch: &str) -> io::Result<()> {
@@ -232,7 +237,7 @@ fn apply_with(
         Ok(entries) => entries,
         Err(message) => return Ok(Err(ApplyError::Changed(message))),
     };
-    let mut journal = Journal {
+    let journal = Journal {
         version: JOURNAL_VERSION,
         batch: id,
         stage: Stage::Applying,
@@ -246,23 +251,22 @@ fn apply_with(
         ))));
     }
     let all: Vec<&Entry> = journal.entries.iter().collect();
-    let problems = move_batch(&all, Side::To, true, hook)?;
+    let problems = move_batch(&all, Side::To, true, Edits::Allowed, hook)?;
     if let Some(problem) = problems.into_iter().next() {
-        let leftovers = move_batch(&all, Side::From, false, hook)?;
-        let restored = leftovers.is_empty();
-        if restored {
-            hook().map_err(|_| Crashed)?;
-            let _ = store.remove(&journal.batch);
-        }
-        return Ok(Err(ApplyError::Failed {
-            message: problem,
-            restored,
-        }));
+        return roll_back(store, &journal.batch, &all, problem, hook).map(Err);
     }
-    journal.stage = Stage::Applied;
+    let mut applied = journal.clone();
+    applied.stage = Stage::Applied;
     hook().map_err(|_| Crashed)?;
-    // The renames are done; if this write fails, recovery rolls them back next start.
-    let _ = store.save(&journal);
+    if let Err(error) = store.save(&applied) {
+        // The journal still says the batch is being applied, so the next start would undo
+        // it. Undo it now instead, while the person is here to be told.
+        let problem = format!(
+            "The rename journal could not be updated ({}).",
+            error.kind()
+        );
+        return roll_back(store, &journal.batch, &all, problem, hook).map(Err);
+    }
     // Only the latest batch can be undone.
     let (journals, _) = store.load_all();
     for old in journals {
@@ -274,6 +278,27 @@ fn apply_with(
         batch: journal.batch,
         renamed: journal.entries.len(),
     }))
+}
+
+/// Puts every file of a failed batch back under its old name.
+fn roll_back(
+    store: &JournalStore,
+    batch: &str,
+    all: &[&Entry],
+    problem: String,
+    hook: Hook,
+) -> Result<ApplyError, Crashed> {
+    let leftovers = move_batch(all, Side::From, false, Edits::Allowed, hook)?;
+    let restored = leftovers.is_empty();
+    if restored {
+        hook().map_err(|_| Crashed)?;
+        // If this fails, recovery finds every file at its old name and only deletes it.
+        let _ = store.remove(batch);
+    }
+    Ok(ApplyError::Failed {
+        message: problem,
+        restored,
+    })
 }
 
 /// Checks the batch against the disk and gives each file a temporary name.
@@ -311,6 +336,16 @@ fn plan_entries(batch_id: &str, batch: &[PlannedRename]) -> Result<Vec<Entry>, S
                 ));
             }
         };
+        if let Some(other) = entries
+            .iter()
+            .find(|other: &&Entry| other.identity.same_file(&identity))
+        {
+            return Err(format!(
+                "\"{}\" and \"{}\" are the same file under two names, which one batch cannot \
+                 rename.",
+                other.from, item.from
+            ));
+        }
         let temp = format!(".convertit-rename-{batch_id}-{index}.tmp");
         if item.folder.join(&temp).symlink_metadata().is_ok() {
             return Err("A temporary name is already taken.".into());
@@ -325,10 +360,15 @@ fn plan_entries(batch_id: &str, batch: &[PlannedRename]) -> Result<Vec<Entry>, S
         });
     }
     // A taken new name is fine only if one of the batch's own files is moving out of it.
-    let ours: Vec<Identity> = entries.iter().map(|entry| entry.identity).collect();
+    let leaving: HashSet<(String, String)> = entries
+        .iter()
+        .map(|entry| (fold_key(&entry.folder), fold_key(&entry.from)))
+        .collect();
     for entry in &entries {
-        match identify(&entry.path(Side::To)) {
-            Ok(Some(found)) if ours.iter().any(|own| own.same_file(&found)) => {}
+        if leaving.contains(&(fold_key(&entry.folder), fold_key(&entry.to))) {
+            continue;
+        }
+        match entry.path(Side::To).symlink_metadata() {
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             _ => {
                 return Err(format!(
@@ -341,6 +381,14 @@ fn plan_entries(batch_id: &str, batch: &[PlannedRename]) -> Result<Vec<Entry>, S
     Ok(entries)
 }
 
+/// Whether a move must refuse a file whose size or last-write time changed since the
+/// journal recorded it. Undo refuses them; rollbacks and recovery move them regardless.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Edits {
+    Allowed,
+    Refused,
+}
+
 /// Moves each entry's file to `dest` in two phases: first to its temporary name, then to
 /// `dest`. Files are found by identity, so an interrupted move resumes correctly. With
 /// `fail_fast`, the first problem stops the move. Returns one message per problem.
@@ -348,6 +396,7 @@ fn move_batch(
     entries: &[&Entry],
     dest: Side,
     fail_fast: bool,
+    edits: Edits,
     hook: Hook,
 ) -> Result<Vec<String>, Crashed> {
     let mut problems = Vec::new();
@@ -372,7 +421,7 @@ fn move_batch(
                 _ => continue,
             };
             hook().map_err(|_| Crashed)?;
-            if let Err(message) = move_entry(entry, at, next) {
+            if let Err(message) = move_entry(entry, at, next, edits) {
                 problems.push(message);
                 if fail_fast {
                     return Ok(problems);
@@ -399,15 +448,17 @@ fn locate(entry: &Entry) -> Result<Side, String> {
     ))
 }
 
-fn move_entry(entry: &Entry, from: Side, to: Side) -> Result<(), String> {
+fn move_entry(entry: &Entry, from: Side, to: Side, edits: Edits) -> Result<(), String> {
     let name = |side| entry.name(side).to_string();
     rename_file(
         Path::new(&entry.folder),
         &name(from),
         &name(to),
         &entry.identity,
+        edits,
     )
     .map_err(|error| match error.kind() {
+        io::ErrorKind::InvalidData => format!("\"{}\" was edited after the rename.", entry.to),
         io::ErrorKind::AlreadyExists => {
             format!("A file named \"{}\" is in the way.", visible(entry, to))
         }
@@ -456,9 +507,13 @@ fn recover_with(store: &JournalStore, hook: Hook) -> Result<Vec<Recovered>, Cras
     for mut journal in journals {
         match journal.stage {
             Stage::Applied => continue,
+            Stage::Undone => {
+                hook().map_err(|_| Crashed)?;
+                let _ = store.remove(&journal.batch);
+            }
             Stage::Applying => {
                 let all: Vec<&Entry> = journal.entries.iter().collect();
-                let problems = move_batch(&all, Side::From, false, hook)?;
+                let problems = move_batch(&all, Side::From, false, Edits::Allowed, hook)?;
                 if problems.is_empty() {
                     hook().map_err(|_| Crashed)?;
                     let _ = store.remove(&journal.batch);
@@ -471,7 +526,17 @@ fn recover_with(store: &JournalStore, hook: Hook) -> Result<Vec<Recovered>, Cras
             Stage::Undoing => {
                 let undoing: Vec<&Entry> =
                     journal.entries.iter().filter(|entry| entry.undo).collect();
-                let problems = move_batch(&undoing, Side::To, false, hook)?;
+                // Every file already has its old name: the undo finished and only the
+                // journal was left behind.
+                if undoing
+                    .iter()
+                    .all(|entry| matches!(locate(entry), Ok(Side::From)))
+                {
+                    hook().map_err(|_| Crashed)?;
+                    let _ = store.remove(&journal.batch);
+                    continue;
+                }
+                let problems = move_batch(&undoing, Side::To, false, Edits::Allowed, hook)?;
                 if problems.is_empty() {
                     journal.stage = Stage::Applied;
                     journal
@@ -531,9 +596,13 @@ fn undo_with(
     };
     let mut skipped = HashMap::new();
     for (index, entry) in journal.entries.iter().enumerate() {
-        let reason = match identify(&entry.path(Side::To)) {
-            Ok(Some(found)) if found == entry.identity => continue,
-            Ok(Some(found)) if found.same_file(&entry.identity) => "was edited after the rename",
+        let reason = match find(&entry.path(Side::To)) {
+            // Lookups ignore case, so `b.txt` also finds a file renamed to `B.txt`.
+            Ok(Some((_, name))) if name != entry.to => "was moved, renamed or deleted",
+            Ok(Some((found, _))) if found == entry.identity => continue,
+            Ok(Some((found, _))) if found.same_file(&entry.identity) => {
+                "was edited after the rename"
+            }
             Ok(Some(_)) => "was replaced by another file",
             _ => "was moved, renamed or deleted",
         };
@@ -542,22 +611,24 @@ fn undo_with(
     // An old name must be free, or held by a file this undo moves away. Skipping one file
     // can block another, so repeat until nothing changes.
     loop {
-        let moving: Vec<Identity> = journal
+        let leaving: HashSet<(String, String)> = journal
             .entries
             .iter()
             .enumerate()
             .filter(|(index, _)| !skipped.contains_key(index))
-            .map(|(_, entry)| entry.identity)
+            .map(|(_, entry)| (fold_key(&entry.folder), fold_key(&entry.to)))
             .collect();
         let blocked: Vec<usize> = journal
             .entries
             .iter()
             .enumerate()
             .filter(|(index, _)| !skipped.contains_key(index))
-            .filter(|(_, entry)| match identify(&entry.path(Side::From)) {
-                Ok(Some(found)) => !moving.iter().any(|own| own.same_file(&found)),
-                Ok(None) => true,
-                Err(error) => error.kind() != io::ErrorKind::NotFound,
+            .filter(|(_, entry)| {
+                !leaving.contains(&(fold_key(&entry.folder), fold_key(&entry.from)))
+                    && !matches!(
+                        entry.path(Side::From).symlink_metadata(),
+                        Err(error) if error.kind() == io::ErrorKind::NotFound
+                    )
             })
             .map(|(index, _)| index)
             .collect();
@@ -601,9 +672,9 @@ fn undo_with(
         )));
     }
     let undoing: Vec<&Entry> = journal.entries.iter().filter(|entry| entry.undo).collect();
-    let problems = move_batch(&undoing, Side::From, true, hook)?;
+    let problems = move_batch(&undoing, Side::From, true, Edits::Refused, hook)?;
     if let Some(problem) = problems.into_iter().next() {
-        let leftovers = move_batch(&undoing, Side::To, false, hook)?;
+        let leftovers = move_batch(&undoing, Side::To, false, Edits::Allowed, hook)?;
         if leftovers.is_empty() {
             journal.stage = Stage::Applied;
             journal
@@ -619,6 +690,11 @@ fn undo_with(
              next starts."
         )));
     }
+    // Marked done first, so that a journal which cannot be deleted is never replayed.
+    let mut undone = journal.clone();
+    undone.stage = Stage::Undone;
+    hook().map_err(|_| Crashed)?;
+    let _ = store.save(&undone);
     hook().map_err(|_| Crashed)?;
     let _ = store.remove(&journal.batch);
     Ok(Ok(UndoReport {
@@ -704,11 +780,19 @@ fn identify(path: &Path) -> io::Result<Option<Identity>> {
 
 /// Renames `from` to `to` inside `folder` through a handle on the file, after checking the
 /// handle is `expected`. The handle shares no delete access, so nobody can rename the file
-/// between the check and the rename, and the rename never replaces an existing name.
+/// between the check and the rename, and the rename never replaces an existing name. With
+/// [`Edits::Refused`] the handle shares no write access either, and an edited file fails with
+/// [`io::ErrorKind::InvalidData`].
 #[cfg(windows)]
-fn rename_file(folder: &Path, from: &str, to: &str, expected: &Identity) -> io::Result<()> {
+fn rename_file(
+    folder: &Path,
+    from: &str,
+    to: &str,
+    expected: &Identity,
+    edits: Edits,
+) -> io::Result<()> {
     use std::os::windows::ffi::OsStrExt;
-    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
     use windows_sys::Win32::Storage::FileSystem::{
         DELETE, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_SHARE_READ,
         FILE_SHARE_WRITE,
@@ -716,12 +800,21 @@ fn rename_file(folder: &Path, from: &str, to: &str, expected: &Identity) -> io::
     let root = crate::output_file::open_directory(folder)?;
     let file = OpenOptions::new()
         .access_mode(DELETE | FILE_READ_ATTRIBUTES)
-        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+        .share_mode(match edits {
+            Edits::Allowed => FILE_SHARE_READ | FILE_SHARE_WRITE,
+            Edits::Refused => FILE_SHARE_READ,
+        })
         .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
         .open(folder.join(from))?;
     let (volume, id) = crate::output_file::file_identity(&file)?;
     if volume != expected.volume || u128::from_le_bytes(id) != expected.file_id {
         return Err(io::Error::other("a different file has this name"));
+    }
+    if edits == Edits::Refused {
+        let metadata = file.metadata()?;
+        if metadata.len() != expected.size || metadata.last_write_time() != expected.modified {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
     }
     let target: Vec<u16> = OsStr::new(to).encode_wide().collect();
     crate::output_file::rename_no_replace(&file, &root, &target)
@@ -733,7 +826,13 @@ fn find(_path: &Path) -> io::Result<Option<(Identity, String)>> {
 }
 
 #[cfg(not(windows))]
-fn rename_file(_folder: &Path, _from: &str, _to: &str, _expected: &Identity) -> io::Result<()> {
+fn rename_file(
+    _folder: &Path,
+    _from: &str,
+    _to: &str,
+    _expected: &Identity,
+    _edits: Edits,
+) -> io::Result<()> {
     Err(io::ErrorKind::Unsupported.into())
 }
 
@@ -925,8 +1024,10 @@ mod tests {
         }
     }
 
+    /// A crash during undo leaves either the applied batch, still undoable, or the finished
+    /// undo with nothing left to replay.
     #[test]
-    fn a_crash_during_undo_leaves_the_batch_undoable() {
+    fn a_crash_during_undo_is_rolled_back_or_finished() {
         let probe = Fixture::new(&NAMES);
         let batch = apply(&probe.store, &probe.plan(&PAIRS)).unwrap().batch;
         let steps = hook_calls(|hook| {
@@ -944,6 +1045,14 @@ mod tests {
                 report.iter().all(|batch| batch.problems.is_empty()),
                 "{at}: {report:?}"
             );
+            if fixture.snapshot() == before {
+                assert!(
+                    at + 3 >= steps,
+                    "undo finished early, at step {at} of {steps}"
+                );
+                assert_eq!(fixture.journals(), 0);
+                continue;
+            }
             assert_eq!(fixture.snapshot(), applied, "crash at step {at}");
             assert_eq!(
                 undoable(&fixture.store).map(|done| done.batch),
@@ -952,6 +1061,188 @@ mod tests {
             undo(&fixture.store, &batch).unwrap();
             assert_eq!(fixture.snapshot(), before);
         }
+    }
+
+    /// Holds every journal open without delete sharing, so it can be neither replaced nor
+    /// deleted until the returned handles close.
+    fn lock_journals(store: &JournalStore) -> Vec<File> {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
+        fs::read_dir(&store.dir)
+            .unwrap()
+            .map(|entry| {
+                OpenOptions::new()
+                    .read(true)
+                    .share_mode(FILE_SHARE_READ)
+                    .open(entry.unwrap().path())
+                    .unwrap()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_journal_that_cannot_be_marked_applied_rolls_the_batch_back() {
+        let probe = Fixture::new(&NAMES);
+        let steps = hook_calls(|hook| {
+            apply_with(&probe.store, &probe.plan(&PAIRS), hook)
+                .unwrap()
+                .unwrap();
+        });
+        let fixture = Fixture::new(&NAMES);
+        let before = fixture.snapshot();
+        let older = apply(&fixture.store, &fixture.plan(&[("f.txt", "f1.txt")])).unwrap();
+        undo(&fixture.store, &older.batch).unwrap();
+        let older = apply(&fixture.store, &fixture.plan(&[("f.txt", "f1.txt")])).unwrap();
+        undo(&fixture.store, &older.batch).unwrap();
+        let kept = apply(&fixture.store, &fixture.plan(&[("a.txt", "a1.txt")])).unwrap();
+        undo(&fixture.store, &kept.batch).unwrap();
+        let kept = apply(&fixture.store, &fixture.plan(&[("a.txt", "a1.txt")])).unwrap();
+        let after_kept = fixture.snapshot();
+        let pairs: Vec<(&str, &str)> = PAIRS
+            .iter()
+            .map(|&(from, to)| match (from, to) {
+                ("a.txt", _) => ("a1.txt", to),
+                (_, "a.txt") => (from, "a2.txt"),
+                pair => pair,
+            })
+            .collect();
+        let mut held = Vec::new();
+        let mut calls = 0;
+        let result = apply_with(&fixture.store, &fixture.plan(&pairs), &mut || {
+            calls += 1;
+            // The last step before the journal is marked applied.
+            if calls == steps {
+                held = lock_journals(&fixture.store);
+            }
+            Ok(())
+        })
+        .unwrap();
+        drop(held);
+        let Err(ApplyError::Failed { message, restored }) = result else {
+            panic!("{result:?}");
+        };
+        assert!(
+            message.contains("journal could not be updated"),
+            "{message}"
+        );
+        assert!(restored);
+        assert_eq!(fixture.snapshot(), after_kept);
+        // The earlier batch can still be undone, and a restart changes nothing.
+        assert_eq!(undoable(&fixture.store), Some(kept.clone()));
+        assert!(
+            recover(&fixture.store)
+                .iter()
+                .all(|batch| batch.problems.is_empty())
+        );
+        assert_eq!(fixture.snapshot(), after_kept);
+        undo(&fixture.store, &kept.batch).unwrap();
+        assert_eq!(fixture.snapshot(), before);
+    }
+
+    #[test]
+    fn a_finished_undo_whose_journal_cannot_be_deleted_is_not_replayed() {
+        let probe = Fixture::new(&NAMES);
+        let batch = apply(&probe.store, &probe.plan(&PAIRS)).unwrap().batch;
+        let steps = hook_calls(|hook| {
+            undo_with(&probe.store, &batch, hook).unwrap().unwrap();
+        });
+        // Locked before the journal is marked undone, and before it is deleted.
+        for lock_at in [steps - 1, steps] {
+            let fixture = Fixture::new(&NAMES);
+            let before = fixture.snapshot();
+            let batch = apply(&fixture.store, &fixture.plan(&PAIRS)).unwrap().batch;
+            let mut held = Vec::new();
+            let mut calls = 0;
+            let report = undo_with(&fixture.store, &batch, &mut || {
+                calls += 1;
+                if calls == lock_at {
+                    held = lock_journals(&fixture.store);
+                }
+                Ok(())
+            })
+            .unwrap()
+            .unwrap();
+            drop(held);
+            assert_eq!(report.restored, PAIRS.len());
+            assert_eq!(fixture.journals(), 1, "lock at {lock_at}");
+            assert_eq!(undoable(&fixture.store), None);
+            let report = recover(&fixture.store);
+            assert!(
+                report.iter().all(|batch| batch.problems.is_empty()),
+                "{report:?}"
+            );
+            assert_eq!(fixture.snapshot(), before, "lock at {lock_at}");
+            assert_eq!(fixture.journals(), 0);
+        }
+    }
+
+    #[test]
+    fn hard_links_cannot_be_renamed_in_one_batch() {
+        let fixture = Fixture::new(&["a.txt", "c.txt"]);
+        fs::hard_link(fixture.files.join("a.txt"), fixture.files.join("b.txt")).unwrap();
+        let before = fixture.snapshot();
+        let Err(ApplyError::Changed(message)) = apply(
+            &fixture.store,
+            &fixture.plan(&[("a.txt", "b.txt"), ("b.txt", "a.txt")]),
+        ) else {
+            panic!("a hard-link swap was applied");
+        };
+        assert!(message.contains("same file under two names"), "{message}");
+        // A link outside the batch holds its name like any other file.
+        let Err(ApplyError::Changed(message)) =
+            apply(&fixture.store, &fixture.plan(&[("c.txt", "b.txt")]))
+        else {
+            panic!("a rename onto a hard link was applied");
+        };
+        assert!(message.contains("\"b.txt\""), "{message}");
+        assert_eq!(fixture.snapshot(), before);
+        assert_eq!(fixture.journals(), 0);
+    }
+
+    #[test]
+    fn undo_skips_a_file_renamed_outside_convertit_by_case_only() {
+        let fixture = Fixture::new(&["a.txt", "c.txt"]);
+        let batch = apply(
+            &fixture.store,
+            &fixture.plan(&[("a.txt", "b.txt"), ("c.txt", "d.txt")]),
+        )
+        .unwrap()
+        .batch;
+        fs::rename(fixture.files.join("b.txt"), fixture.files.join("B.txt")).unwrap();
+        let report = undo(&fixture.store, &batch).unwrap();
+        assert_eq!(report.restored, 1);
+        assert_eq!(report.skipped, ["\"b.txt\" was moved, renamed or deleted."]);
+        let names: Vec<String> = fixture.snapshot().into_keys().collect();
+        assert_eq!(names, ["B.txt", "c.txt"]);
+        assert_eq!(fixture.journals(), 0);
+    }
+
+    #[test]
+    fn a_file_edited_while_undo_runs_keeps_its_new_name() {
+        let fixture = Fixture::new(&["a.txt", "c.txt"]);
+        let pairs = [("a.txt", "b.txt"), ("c.txt", "d.txt")];
+        let batch = apply(&fixture.store, &fixture.plan(&pairs)).unwrap().batch;
+        let applied = fixture.snapshot();
+        let mut calls = 0;
+        let edited = fixture.files.join("b.txt");
+        let result = undo_with(&fixture.store, &batch, &mut || {
+            calls += 1;
+            // After the undo set is chosen and journaled, before the first rename.
+            if calls == 2 {
+                fs::write(&edited, "edited during the undo").unwrap();
+            }
+            Ok(())
+        })
+        .unwrap();
+        let message = result.unwrap_err();
+        assert!(
+            message.contains("\"b.txt\" was edited after the rename"),
+            "{message}"
+        );
+        assert!(message.contains("keep their new names"), "{message}");
+        let names: Vec<&String> = applied.keys().collect();
+        assert_eq!(fixture.snapshot().keys().collect::<Vec<_>>(), names);
+        assert_eq!(undoable(&fixture.store).map(|done| done.batch), Some(batch));
     }
 
     #[test]
