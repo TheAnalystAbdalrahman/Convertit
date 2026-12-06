@@ -567,8 +567,17 @@ fn recoverable<'a>(
         .filter(|entry| match locate(entry) {
             Ok(Side::Temp) => true,
             Ok(side) => second_phase && side == ahead,
-            // Reported only when this batch may have renamed the file.
-            Err(_) => second_phase || entry.path(Side::Temp).symlink_metadata().is_ok(),
+            // Reported, and the journal kept, unless the folder shows that nothing is under
+            // the temporary name: then this batch never renamed the file. A folder that
+            // cannot be read, such as one on a removed drive, settles nothing.
+            Err(_) => {
+                second_phase
+                    || Path::new(&entry.folder).symlink_metadata().is_err()
+                    || !matches!(
+                        entry.path(Side::Temp).symlink_metadata(),
+                        Err(error) if error.kind() == io::ErrorKind::NotFound
+                    )
+            }
         })
         .collect()
 }
@@ -1555,6 +1564,45 @@ mod tests {
         );
         assert!(message.contains("keep their new names"), "{message}");
         assert_eq!(fixture.snapshot(), applied);
+        assert!(
+            recover(&fixture.store)
+                .iter()
+                .all(|batch| batch.problems.is_empty())
+        );
+        assert_eq!(fixture.snapshot(), applied);
+        assert_eq!(undoable(&fixture.store).map(|done| done.batch), Some(batch));
+    }
+
+    #[test]
+    fn recovery_waits_for_a_folder_that_cannot_be_read() {
+        let pairs = [("a.txt", "b.txt"), ("c.txt", "d.txt")];
+        let fixture = Fixture::new(&["a.txt", "c.txt"]);
+        let before = fixture.snapshot();
+        let away = fixture.root.join("away");
+        // Each crash leaves `a.txt`'s file under its temporary name, before the mark.
+        assert!(apply_with(&fixture.store, &fixture.plan(&pairs), &mut crash_at(2)).is_err());
+        fs::rename(&fixture.files, &away).unwrap();
+        let report = recover(&fixture.store);
+        assert_eq!(report.len(), 1);
+        assert!(!report[0].problems.is_empty(), "{report:?}");
+        assert_eq!(fixture.journals(), 1);
+        fs::rename(&away, &fixture.files).unwrap();
+        assert!(
+            recover(&fixture.store)
+                .iter()
+                .all(|batch| batch.problems.is_empty())
+        );
+        assert_eq!(fixture.snapshot(), before);
+        assert_eq!(fixture.journals(), 0);
+
+        let batch = apply(&fixture.store, &fixture.plan(&pairs)).unwrap().batch;
+        let applied = fixture.snapshot();
+        assert!(undo_with(&fixture.store, &batch, &mut crash_at(2)).is_err());
+        fs::rename(&fixture.files, &away).unwrap();
+        let report = recover(&fixture.store);
+        assert!(!report[0].problems.is_empty(), "{report:?}");
+        assert_eq!(undoable(&fixture.store), None);
+        fs::rename(&away, &fixture.files).unwrap();
         assert!(
             recover(&fixture.store)
                 .iter()
