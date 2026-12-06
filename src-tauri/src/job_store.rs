@@ -12,6 +12,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
+use crate::image_convert::ImagePreset;
 use crate::media_convert::Preset;
 use crate::output_file::ReservedOutput;
 use crate::rename_apply::replace_durably;
@@ -157,13 +158,34 @@ pub struct Details {
     pub partial_gone: bool,
 }
 
+/// What a job converts to: an audio preset, stored as its name as before images were
+/// supported, or an image format and quality, stored as an object.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum JobPreset {
+    Media(Preset),
+    Image(ImagePreset),
+}
+
+impl From<Preset> for JobPreset {
+    fn from(preset: Preset) -> Self {
+        Self::Media(preset)
+    }
+}
+
+impl From<ImagePreset> for JobPreset {
+    fn from(preset: ImagePreset) -> Self {
+        Self::Image(preset)
+    }
+}
+
 /// One conversion and what happened to it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct JobRecord {
     pub id: String,
     pub source: Fingerprint,
-    pub preset: Preset,
+    pub preset: JobPreset,
     pub track: Option<u32>,
     pub state: JobState,
     pub created_ms: u64,
@@ -312,9 +334,10 @@ impl JobStore {
     pub fn queue(
         &mut self,
         source: Fingerprint,
-        preset: Preset,
+        preset: impl Into<JobPreset>,
         track: Option<u32>,
     ) -> Result<String, JobError> {
+        let preset = preset.into();
         let now = now_ms();
         let id = (0..)
             .map(|n| format!("{now:013}-{n}"))
@@ -602,6 +625,45 @@ mod tests {
             };
             prop_assert_eq!(reopened.get(&id).unwrap().state, expected);
         }
+    }
+
+    #[test]
+    fn audio_presets_keep_their_stored_form_and_image_presets_are_objects() {
+        use crate::image_convert::{Format, ImagePreset, Quality};
+        let image = JobPreset::Image(ImagePreset {
+            format: Format::Webp,
+            quality: Quality::Small,
+        });
+        for (preset, json) in [
+            (JobPreset::Media(Preset::Mp3), r#""mp3""#),
+            (JobPreset::Media(Preset::M4aCopy), r#""m4aCopy""#),
+            (image, r#"{"format":"webp","quality":"small"}"#),
+        ] {
+            assert_eq!(serde_json::to_string(&preset).unwrap(), json);
+            assert_eq!(serde_json::from_str::<JobPreset>(json).unwrap(), preset);
+        }
+        assert!(serde_json::from_str::<JobPreset>(r#""gif""#).is_err());
+        assert!(serde_json::from_str::<JobPreset>(r#"{"format":"gif","quality":"high"}"#).is_err());
+
+        // A store written before images keeps loading, and image jobs survive a reopen.
+        let dir = Dir::new();
+        let (mut store, _) = dir.store();
+        let audio = store
+            .queue(dir.source("a.mp4", "a"), Preset::Mp3, None)
+            .unwrap();
+        let picture = store.queue(dir.source("b.png", "b"), image, None).unwrap();
+        drop(store);
+        let text = fs::read_to_string(dir.0.join("store").join("jobs.json")).unwrap();
+        assert!(
+            text.contains(r#""preset": "mp3""#) || text.contains(r#""preset":"mp3""#),
+            "{text}"
+        );
+        let (store, _) = dir.store();
+        assert_eq!(
+            store.get(&audio).unwrap().preset,
+            JobPreset::Media(Preset::Mp3)
+        );
+        assert_eq!(store.get(&picture).unwrap().preset, image);
     }
 
     #[test]

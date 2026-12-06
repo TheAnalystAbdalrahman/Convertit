@@ -14,8 +14,6 @@ mod batch;
 mod convert_job;
 mod engine_locator;
 mod engine_process;
-// The image queue and commands use this in the next PR (#20).
-#[cfg_attr(not(test), allow(dead_code))]
 mod image_convert;
 mod job_history;
 mod job_store;
@@ -479,7 +477,7 @@ fn start_conversion(
         slot,
         Plan::New {
             source,
-            preset,
+            preset: preset.into(),
             track,
         },
         channel,
@@ -507,7 +505,7 @@ fn retry_conversion(
 enum Plan {
     New {
         source: PathBuf,
-        preset: media_convert::Preset,
+        preset: job_store::JobPreset,
         track: Option<u32>,
     },
     Retry(String),
@@ -559,24 +557,18 @@ fn convert_one(
     let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let history = app.state::<job_history::JobHistory>();
         let (record, source, preset, track) = record_start(&history, plan)?;
-        let end = match app.state::<media_inspect::EngineCache>().get() {
-            Ok(engine) => convert_job::run_job(
-                &engine,
-                &source,
-                preset,
-                track,
-                cancel,
-                &mut |reserved| {
-                    let partial = job_store::Partial::reserved(reserved);
-                    history.with(|store| store.record_partial(&record, partial))
-                },
-                report,
-            ),
-            Err(message) => convert_job::JobEnd::Failed {
-                message,
-                cleaned: true,
+        let end = run_preset(
+            preset,
+            &source,
+            track,
+            cancel,
+            &mut |reserved| {
+                let partial = job_store::Partial::reserved(reserved);
+                history.with(|store| store.record_partial(&record, partial))
             },
-        };
+            report,
+            &|| app.state::<media_inspect::EngineCache>().get(),
+        );
         // If this cannot be saved, the next launch marks the job interrupted and removes
         // any output it left.
         let (state, details) = job_history::ending(&end);
@@ -593,6 +585,33 @@ fn convert_one(
             message: "The conversion stopped unexpectedly.".into(),
             cleaned: false,
         },
+    }
+}
+
+/// Converts `source` with `preset`: audio with the media engine, which `engine` finds,
+/// and images without it. `track` applies to audio only; images report no progress.
+fn run_preset(
+    preset: job_store::JobPreset,
+    source: &std::path::Path,
+    track: Option<u32>,
+    cancel: &AtomicBool,
+    reserved: &mut dyn FnMut(&output_file::ReservedOutput) -> Result<(), String>,
+    report: &mut dyn FnMut(convert_job::JobUpdate),
+    engine: &dyn Fn() -> Result<engine_locator::Engine, String>,
+) -> convert_job::JobEnd {
+    match preset {
+        job_store::JobPreset::Media(preset) => match engine() {
+            Ok(engine) => {
+                convert_job::run_job(&engine, source, preset, track, cancel, reserved, report)
+            }
+            Err(message) => convert_job::JobEnd::Failed {
+                message,
+                cleaned: true,
+            },
+        },
+        job_store::JobPreset::Image(preset) => {
+            image_convert::run_image_job(source, preset, cancel, reserved)
+        }
     }
 }
 
@@ -649,7 +668,7 @@ fn start_batch(
     window: tauri::WebviewWindow,
     generation: u64,
     items: Vec<BatchItem>,
-    preset: media_convert::Preset,
+    preset: job_store::JobPreset,
     at_once: usize,
     channel: Channel<BatchEvent>,
     selection: tauri::State<'_, InputSelection>,
@@ -784,7 +803,7 @@ fn show_batch_output(
 fn record_start(
     history: &job_history::JobHistory,
     plan: Plan,
-) -> Result<(String, PathBuf, media_convert::Preset, Option<u32>), String> {
+) -> Result<(String, PathBuf, job_store::JobPreset, Option<u32>), String> {
     use job_store::JobState::Running;
     match plan {
         Plan::New {
@@ -1106,6 +1125,58 @@ fn main() -> Result<(), tauri::Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn image_presets_run_without_the_media_engine() {
+        use image_convert::{Format, ImagePreset, Quality};
+        // Reservation wants the canonical drive path, not an 8.3 alias.
+        let base =
+            std::env::temp_dir().join(format!("convertit-main-image-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir(&base).unwrap();
+        let canonical = std::fs::canonicalize(&base).unwrap();
+        let dir = canonical
+            .to_str()
+            .and_then(|s| s.strip_prefix(r"\\?\"))
+            .map(PathBuf::from)
+            .unwrap_or(canonical);
+        let source = dir.join("picture.png");
+        let picture =
+            image::RgbImage::from_fn(16, 16, |x, y| image::Rgb([x as u8 * 16, y as u8 * 16, 80]));
+        picture.save(&source).unwrap();
+        let preset = job_store::JobPreset::Image(ImagePreset {
+            format: Format::Webp,
+            quality: Quality::Balanced,
+        });
+        let end = run_preset(
+            preset,
+            &source,
+            None,
+            &AtomicBool::new(false),
+            &mut |_| Ok(()),
+            &mut |_| panic!("images report no progress"),
+            &|| panic!("images do not need the media engine"),
+        );
+        let convert_job::JobEnd::Finished { output, .. } = end else {
+            panic!("the image did not convert: {end:?}");
+        };
+        assert_eq!(output, dir.join("picture.webp"));
+        let end = run_preset(
+            media_convert::Preset::Mp3.into(),
+            &source,
+            None,
+            &AtomicBool::new(false),
+            &mut |_| Ok(()),
+            &mut |_| {},
+            &|| Err("The media engine is missing.".into()),
+        );
+        assert!(matches!(
+            end,
+            convert_job::JobEnd::Failed { ref message, cleaned: true }
+                if message == "The media engine is missing."
+        ));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn conversion_events_reach_the_page_without_paths() {
