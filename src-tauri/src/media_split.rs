@@ -280,17 +280,65 @@ pub fn actual_start_ms(part: Part, sync: Option<f64>) -> Option<u64> {
     Some(found.min(part.start_ms))
 }
 
+/// How many packets from the start of a cut [`shown_span_args`] reads: enough to find the
+/// earliest one shown, which B-frames can put after the first one stored.
+const HEAD_PACKETS: u32 = 16;
+
+/// How many seconds before the end of a cut [`shown_span_args`] starts reading again, from
+/// the keyframe at or before that time: the last frames shown are stored near the end.
+const TAIL_SECONDS: f64 = 3.0;
+
+/// FFprobe's arguments to print when each packet of `stream` is shown and for how long, in
+/// a cut whose file lasts `length` seconds. Only the first packets and the last seconds are
+/// read, so a long part is not read whole; without a length, every packet is.
+pub fn shown_span_args(
+    output: &Path,
+    stream: u32,
+    length: Option<f64>,
+) -> Result<Vec<OsString>, SplitError> {
+    let stream = stream.to_string();
+    let mut entries = vec!["-select_streams", &stream];
+    let intervals = length
+        .filter(|length| length.is_finite())
+        .map(|length| format!("%+#{HEAD_PACKETS},{:.6}%", (length - TAIL_SECONDS).max(0.0)));
+    if let Some(intervals) = &intervals {
+        entries.extend(["-read_intervals", intervals]);
+    }
+    entries.extend(["-show_entries", "packet=pts_time,duration_time"]);
+    probe_args(output, &entries)
+}
+
+/// How long the packets [`shown_span_args`] printed are shown, in seconds: from the
+/// earliest one shown to where the last one shown ends. A packet without a length counts
+/// as an instant. `None` without a positive span.
+pub fn parse_shown_span(stdout: &[u8]) -> Option<f64> {
+    let text = std::str::from_utf8(stdout).ok()?;
+    let finite = |text: &str| text.trim().parse::<f64>().ok().filter(|n| n.is_finite());
+    let (first, last) = text
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.split(',');
+            let shown = finite(fields.next()?)?;
+            let length = fields.next().and_then(finite).unwrap_or(0.0).max(0.0);
+            Some((shown, shown + length))
+        })
+        .fold(None, |span: Option<(f64, f64)>, (from, to)| match span {
+            Some((first, last)) => Some((first.min(from), last.max(to))),
+            None => Some((from, to)),
+        })?;
+    let span = last - first;
+    (span > 0.0).then_some(span)
+}
+
 /// Where a fast cut that starts at `start_ms` really ends, in milliseconds: the start plus
-/// the length of `output`'s first video stream, or else its first audio stream, which is
-/// what people see or hear. Stream copy cuts by decoding order, so video with B-frames keeps
-/// frames shown after the requested end. Falls back to the file's length; `None` without
-/// either.
-pub fn actual_end_ms(start_ms: u64, output: &MediaInfo) -> Option<u64> {
+/// `shown`, the span [`parse_shown_span`] found in `output`'s first video stream, or else
+/// its first audio stream, which is what people see or hear. Stream copy cuts by decoding
+/// order, so video with B-frames keeps frames shown after the requested end, and a
+/// stream's stored length can leave some of them out. Falls back to the file's length;
+/// `None` without either.
+pub fn actual_end_ms(start_ms: u64, shown: Option<f64>, output: &MediaInfo) -> Option<u64> {
     let positive = |seconds: Option<f64>| seconds.filter(|s| s.is_finite() && *s > 0.0);
-    let shown = sync_stream(output)
-        .and_then(|index| output.streams.iter().find(|stream| stream.index == index))
-        .and_then(|stream| positive(stream.duration_seconds));
-    let length = shown.or(positive(output.duration_seconds))?;
+    let length = positive(shown).or(positive(output.duration_seconds))?;
     Some(start_ms + (length * 1000.0).round() as u64)
 }
 
@@ -693,14 +741,17 @@ mod tests {
         std::fs::create_dir(&dir).unwrap();
         let asked = part(2_500, 4_500);
         // Keyframes every 2 seconds: at 25 frames a second without B-frames, also with the
-        // timeline starting at 10 s, and at 60 frames a second with two B-frames.
-        for (name, rate, gop, b_frames, offset) in [
-            ("plain", "25", "50", "0", "0"),
-            ("offset", "25", "50", "0", "10"),
-            ("b-frames", "60", "120", "2", "0"),
+        // timeline starting at 10 s, and at 60 frames a second with two B-frames, in MPEG-4
+        // and in H.264. The engine encodes H.264 with B-frames only on an NVIDIA graphics
+        // card, so that clip is skipped without one.
+        for (name, codec, rate, gop, b_frames, offset) in [
+            ("plain", "mpeg4", "25", "50", "0", "0"),
+            ("offset", "mpeg4", "25", "50", "0", "10"),
+            ("b-frames", "mpeg4", "60", "120", "2", "0"),
+            ("h264", "h264_nvenc", "60", "120", "2", "0"),
         ] {
             let source = dir.join(format!("clip {name}.mp4"));
-            let status = Command::new(engine.ffmpeg())
+            let made = Command::new(engine.ffmpeg())
                 .args(["-v", "error", "-nostdin", "-f", "lavfi", "-i"])
                 .arg(format!("testsrc=size=160x120:rate={rate}:duration=6"))
                 .args([
@@ -709,12 +760,16 @@ mod tests {
                     "-i",
                     "sine=frequency=440:sample_rate=48000:duration=6",
                 ])
-                .args(["-c:v", "mpeg4", "-g", gop, "-bf", b_frames, "-c:a", "aac"])
+                .args(["-c:v", codec, "-g", gop, "-bf", b_frames, "-c:a", "aac"])
                 .args(["-output_ts_offset", offset, "-f", "mp4"])
                 .arg(&source)
-                .status()
+                .output()
                 .unwrap();
-            assert!(status.success());
+            if !made.status.success() && codec == "h264_nvenc" {
+                eprintln!("skipped {name}: {}", String::from_utf8_lossy(&made.stderr));
+                continue;
+            }
+            assert!(made.status.success(), "{made:?}");
             let start =
                 parse_start_time(&run(&engine.ffprobe(), &start_time_args(&source).unwrap()));
             let args = sync_point_args(&source, 0, asked.start_ms, start).unwrap();
@@ -723,7 +778,7 @@ mod tests {
             // The keyframe at 2 s, give or take the AAC priming the timeline starts with.
             assert!((1_975..=2_025).contains(&from), "{name}: {from}");
 
-            let output = dir.join(format!("part {offset}.mp4"));
+            let output = dir.join(format!("part {name}.mp4"));
             run(
                 &engine.ffmpeg(),
                 &fast_args(asked, &source, &[0, 1], "mp4", &output).unwrap(),
@@ -735,8 +790,12 @@ mod tests {
                 Ok(())
             );
             // The reported end is where the last frame shown ends, measured on its own from
-            // the packets: never before the requested end, and B-frames add a few frames.
-            let end = actual_end_ms(from, &info(&output)).unwrap();
+            // every packet: never before the requested end, and B-frames add a few frames.
+            let cut = info(&output);
+            let stream = sync_stream(&cut).unwrap();
+            let args = shown_span_args(&output, stream, cut.duration_seconds).unwrap();
+            let shown = parse_shown_span(&run(&engine.ffprobe(), &args));
+            let end = actual_end_ms(from, shown, &cut).unwrap();
             let packets = run(
                 &engine.ffprobe(),
                 &probe_args(
@@ -769,7 +828,7 @@ mod tests {
                 "{name}: {end} ms, shown {shown}"
             );
             assert!((4_480..=4_600).contains(&end), "{name}: {end}");
-            if name == "b-frames" {
+            if b_frames != "0" {
                 assert!(end > asked.end_ms, "{name}: {end}");
             }
         }
@@ -785,18 +844,65 @@ mod tests {
         assert_eq!(actual_start_ms(part(0, 1_000), Some(-0.021)), Some(0));
         assert_eq!(actual_start_ms(asked, None), None);
 
-        // The video's length counts, not the audio's or the file's.
-        let mut cut = clip(2.6087);
-        cut.streams[0].duration_seconds = Some(2.55);
-        cut.streams[1].duration_seconds = Some(2.56);
-        assert_eq!(actual_end_ms(2_000, &cut), Some(4_550));
-        let mut song = media(Some(1.0), vec![stream(0, StreamKind::Audio, "aac")]);
-        song.streams[0].duration_seconds = Some(0.9987);
-        assert_eq!(actual_end_ms(1_500, &song), Some(2_499));
-        // Without a stream length, the file's.
-        assert_eq!(actual_end_ms(2_000, &clip(2.5)), Some(4_500));
-        assert_eq!(actual_end_ms(2_000, &clip(f64::NAN)), None);
-        assert_eq!(actual_end_ms(2_000, &media(None, vec![])), None);
+        // The shown span counts, not the file's length.
+        assert_eq!(
+            actual_end_ms(2_000, Some(2.566667), &clip(2.5)),
+            Some(4_567)
+        );
+        // Without one, the file's.
+        assert_eq!(actual_end_ms(2_000, None, &clip(2.5)), Some(4_500));
+        assert_eq!(
+            actual_end_ms(2_000, Some(f64::NAN), &clip(2.5)),
+            Some(4_500)
+        );
+        assert_eq!(actual_end_ms(2_000, None, &clip(f64::NAN)), None);
+        assert_eq!(actual_end_ms(2_000, None, &media(None, vec![])), None);
+    }
+
+    #[test]
+    fn the_shown_span_runs_from_the_earliest_packet_shown_to_the_end_of_the_last() {
+        let output = PathBuf::from(r"C:\In\.convertit-1.tmp");
+        assert_eq!(
+            strings(&shown_span_args(&output, 1, Some(7.5)).unwrap())[5..],
+            [
+                "-select_streams",
+                "1",
+                "-read_intervals",
+                "%+#16,4.500000%",
+                "-show_entries",
+                "packet=pts_time,duration_time",
+                "-of",
+                "csv=p=0",
+                "-i",
+                r"file:C:\In\.convertit-1.tmp"
+            ]
+        );
+        // A short cut is read from its start twice, which changes nothing.
+        assert_eq!(
+            strings(&shown_span_args(&output, 0, Some(1.0)).unwrap())[8],
+            "%+#16,0.000000%"
+        );
+        // Without a length, every packet.
+        assert_eq!(
+            strings(&shown_span_args(&output, 0, None).unwrap())[5..9],
+            [
+                "-select_streams",
+                "0",
+                "-show_entries",
+                "packet=pts_time,duration_time"
+            ]
+        );
+        assert_eq!(
+            shown_span_args(Path::new("part.mp4"), 0, None),
+            Err(SplitError::UnusablePath)
+        );
+
+        // B-frames store a frame before the ones shown ahead of it.
+        let packets = b"0.5,0.25\n0.25,0.25\r\n1.5,N/A\n\nN/A,0.1\n1.0,0.25\n";
+        assert_eq!(parse_shown_span(packets), Some(1.25));
+        for output in [&b""[..], b"N/A,N/A\n", b"1.0,0.0\n", b"nan,1\n", b"\xff,1"] {
+            assert_eq!(parse_shown_span(output), None, "{output:?}");
+        }
     }
 
     #[test]
