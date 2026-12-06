@@ -69,7 +69,7 @@ Compress, Merge and Split don't do anything yet.
 - Rename previews bulk renames: find and replace, prefix, suffix, numbering and case rules, with every new name shown and clashes, invalid names and swaps flagged before anything changes.
 - Convert shows each chosen file's length and its audio and video tracks.
 - Convert turns the audio in an MP4 into MP3, or copies AAC audio into M4A without re-encoding. It shows progress, can cancel, checks the result, and offers Show in folder. The original is never changed, and the new file never replaces an existing one.
-- Rename applies a previewed batch and can undo the last one. Files edited or moved since are skipped, with the reason shown. A rename or undo interrupted by a crash is put right the next time Convertit starts.
+- Rename applies a previewed batch and can undo the last one. If any file changed since the preview, nothing is renamed. Undo skips files that were edited or moved since the rename and says why. A rename or undo interrupted by a crash is put right the next time Convertit starts.
 - Every change to `main` is built and checked on Windows automatically.
 
 ## Download
