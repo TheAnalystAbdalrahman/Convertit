@@ -270,6 +270,69 @@ mod tests {
         PageRange { first, last }
     }
 
+    /// A small deterministic generator, so property checks need no extra crate and fail
+    /// the same way every run.
+    struct Numbers(u64);
+
+    impl Numbers {
+        fn below(&mut self, end: u32) -> u32 {
+            // xorshift64
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            (self.0 % u64::from(end)) as u32
+        }
+    }
+
+    #[test]
+    fn any_range_resolves_inside_the_pdf_or_says_why_not() {
+        let mut numbers = Numbers(0x9E37_79B9_7F4A_7C15);
+        // Each planned name, with the pages it was planned for: two different ranges never
+        // share one.
+        let mut planned = std::collections::HashMap::new();
+        for _ in 0..20_000 {
+            let pages = 1 + numbers.below(50);
+            let first = numbers.below(60);
+            let last = match numbers.below(3) {
+                0 => None,
+                _ => Some(numbers.below(60)),
+            };
+            let range = range(first, last);
+            match resolve(range, pages) {
+                Ok((from, to)) => {
+                    // A resolved range is never empty, reversed or past the end.
+                    assert!(
+                        1 <= from && from <= to && to <= pages,
+                        "{range:?} of {pages}"
+                    );
+                    assert_eq!(from, first);
+                    assert_eq!(to, last.unwrap_or(pages));
+                    let name = part_name("a", from, to);
+                    let expected = if from == to {
+                        format!("a page {from}.pdf")
+                    } else {
+                        format!("a pages {from}-{to}.pdf")
+                    };
+                    assert_eq!(name, expected);
+                    let earlier = planned.insert(name.clone(), (from, to));
+                    assert!(
+                        earlier.is_none_or(|earlier| earlier == (from, to)),
+                        "{name} planned for {earlier:?} and {from}-{to}"
+                    );
+                }
+                Err(RangeError::Zero(_)) => assert!(first == 0 || last == Some(0)),
+                Err(RangeError::Reversed(_)) => {
+                    assert!(first > 0 && last.is_some_and(|last| last > 0 && last < first))
+                }
+                Err(RangeError::PastEnd { page, pages: of }) => {
+                    assert_eq!(of, pages);
+                    assert!(page > pages && (page == first || Some(page) == last));
+                }
+                Err(other) => panic!("{other:?} for one range"),
+            }
+        }
+    }
+
     #[test]
     fn ranges_are_checked_before_and_against_the_page_count() {
         assert_eq!(check_ranges(&[]), Err(RangeError::None));
@@ -357,6 +420,219 @@ mod tests {
             &mut |update| updates.push(update),
         );
         (end, updates)
+    }
+
+    fn leftovers(dir: &Path) -> Vec<String> {
+        fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| name.ends_with(".part"))
+            .collect()
+    }
+
+    #[test]
+    fn real_engine_cancelled_split_keeps_finished_parts_and_leaves_the_source() {
+        let Some(engine) = test_pdf::engine() else {
+            return;
+        };
+        let temp = TempDir::new("split-cancel");
+        let big = temp.0.join("big.pdf");
+        // Copying 80,000 pages keeps qpdf busy for several seconds.
+        fs::write(&big, test_pdf::build(80_000, true)).unwrap();
+        let before = fs::read(&big).unwrap();
+        // A batch as the Split page starts one: a one-page part that finishes, then every
+        // page, cancelled with Cancel all while qpdf is writing it.
+        let ranges = [range(1, Some(1)), range(1, None)];
+        let jobs = convert_job::ActiveJob::default();
+        let slot = jobs.begin(ranges.len()).unwrap();
+        let ends = std::sync::Mutex::new(ranges.map(|_| None::<JobEnd>).to_vec());
+        let ended = AtomicBool::new(false);
+        let cancelled_at = std::sync::Mutex::new(None);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                // Cancels only once qpdf has written part of the whole copy, so it is still
+                // running when the cancel arrives.
+                while !ended.load(Ordering::SeqCst) {
+                    let writing = fs::read_dir(&temp.0).unwrap().any(|entry| {
+                        let entry = entry.unwrap();
+                        entry.file_name().to_string_lossy().ends_with(".part")
+                            && entry.metadata().is_ok_and(|data| data.len() > 0)
+                    });
+                    if writing && ends.lock().unwrap()[0].is_some() {
+                        *cancelled_at.lock().unwrap() = Some(std::time::Instant::now());
+                        assert!(jobs.cancel(slot.id));
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            });
+            crate::batch::run_all(ranges.len(), 1, |item| {
+                let end = run(
+                    &engine,
+                    &big,
+                    ranges[item],
+                    &slot.cancel[item],
+                    &mut |_| Ok(()),
+                    &mut |_| {},
+                );
+                ends.lock().unwrap()[item] = Some(end);
+            });
+            ended.store(true, Ordering::SeqCst);
+        });
+        let finished = std::time::Instant::now();
+        slot.release();
+        let ends = ends.into_inner().unwrap();
+        let Some(JobEnd::Finished { output, .. }) = &ends[0] else {
+            panic!("{:?}", ends[0]);
+        };
+        assert_eq!(ends[1], Some(JobEnd::Cancelled { cleaned: true }));
+        // qpdf was stopped, not waited for.
+        let cancelled_at = cancelled_at.into_inner().unwrap().expect("never cancelled");
+        let stopping = finished.duration_since(cancelled_at);
+        assert!(stopping < Duration::from_secs(5), "{stopping:?}");
+        // The finished part stays, whole; nothing else is left but the source.
+        assert_eq!(pages_of(&engine, output).len(), 1);
+        assert!(leftovers(&temp.0).is_empty());
+        let mut names: Vec<_> = walk(&temp.0);
+        names.sort();
+        let mut expected = vec![big.clone(), output.clone()];
+        expected.sort();
+        assert_eq!(names, expected);
+        assert_eq!(fs::read(&big).unwrap(), before);
+    }
+
+    /// Every file under `dir`, at any depth.
+    fn walk(dir: &Path) -> Vec<PathBuf> {
+        fs::read_dir(dir)
+            .unwrap()
+            .flat_map(|entry| {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    walk(&path)
+                } else {
+                    vec![path]
+                }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn real_engine_gives_every_repeated_range_its_own_file() {
+        let Some(engine) = test_pdf::engine() else {
+            return;
+        };
+        let temp = TempDir::new("split-repeat");
+        let source = temp.0.join("a.pdf");
+        fs::write(&source, test_pdf::sized(&[(201, 0), (202, 0), (203, 0)])).unwrap();
+        // The same range, an equal one written another way, and overlapping ones: no two
+        // outputs share a name, and none replaces another.
+        let ranges = [
+            range(1, Some(2)),
+            range(1, Some(2)),
+            range(2, Some(3)),
+            range(2, None),
+            range(3, Some(3)),
+            range(3, None),
+        ];
+        let mut outputs = Vec::new();
+        for range in ranges {
+            let mut updates = Vec::new();
+            let end = run(
+                &engine,
+                &source,
+                range,
+                &AtomicBool::new(false),
+                &mut |_| Ok(()),
+                &mut |update| updates.push(update),
+            );
+            let JobEnd::Finished { output, .. } = end else {
+                panic!("{range:?}: {end:?}")
+            };
+            outputs.push(output.file_name().unwrap().to_string_lossy().into_owned());
+        }
+        assert_eq!(
+            outputs,
+            [
+                "a pages 1-2.pdf",
+                "a pages 1-2 (1).pdf",
+                "a pages 2-3.pdf",
+                "a pages 2-3 (1).pdf",
+                "a page 3.pdf",
+                "a page 3 (1).pdf",
+            ]
+        );
+        let widths: Vec<_> = outputs
+            .iter()
+            .map(|name| pages_of(&engine, &temp.0.join(name)))
+            .collect();
+        assert_eq!(widths[1], [(201.0, 0), (202.0, 0)]);
+        assert_eq!(widths[3], [(202.0, 0), (203.0, 0)]);
+        assert_eq!(widths[5], [(203.0, 0)]);
+        assert_eq!(fs::read_dir(&temp.0).unwrap().count(), 1 + ranges.len());
+    }
+
+    #[test]
+    fn real_engine_never_gives_two_parts_of_any_batch_one_file() {
+        let Some(engine) = test_pdf::engine() else {
+            return;
+        };
+        let temp = TempDir::new("split-batches");
+        let source = temp.0.join("a.pdf");
+        let widths = [(201, 0), (202, 0), (203, 0), (204, 0)];
+        fs::write(&source, test_pdf::sized(&widths)).unwrap();
+        let mut numbers = Numbers(0x2545_F491_4F6C_DD1D);
+        let mut made = Vec::new();
+        // Random batches into one folder, three parts at a time as the Split page runs
+        // them, so equal and overlapping ranges race for the same names.
+        for _ in 0..6 {
+            let ranges: Vec<_> = (0..2 + numbers.below(4))
+                .map(|_| {
+                    let first = 1 + numbers.below(4);
+                    let last = match numbers.below(3) {
+                        0 => None,
+                        _ => Some(first + numbers.below(5 - first)),
+                    };
+                    range(first, last)
+                })
+                .collect();
+            let ends = std::sync::Mutex::new(
+                (0..ranges.len())
+                    .map(|_| None::<JobEnd>)
+                    .collect::<Vec<_>>(),
+            );
+            crate::batch::run_all(ranges.len(), 3, |item| {
+                let end = run(
+                    &engine,
+                    &source,
+                    ranges[item],
+                    &AtomicBool::new(false),
+                    &mut |_| Ok(()),
+                    &mut |_| {},
+                );
+                ends.lock().unwrap()[item] = Some(end);
+            });
+            for (range, end) in ranges.iter().zip(ends.into_inner().unwrap()) {
+                let Some(JobEnd::Finished { output, .. }) = end else {
+                    panic!("{range:?}: {end:?}")
+                };
+                made.push((*range, output));
+            }
+        }
+        let mut outputs: Vec<_> = made.iter().map(|(_, output)| output.clone()).collect();
+        outputs.sort();
+        outputs.dedup();
+        assert_eq!(outputs.len(), made.len(), "{made:?}");
+        // Every part still holds its own pages: none was replaced by another.
+        for (range, output) in &made {
+            let last = range.last.unwrap_or(4) as usize;
+            let expected: Vec<_> = widths[range.first as usize - 1..last]
+                .iter()
+                .map(|&(width, turn)| (f64::from(width), i64::from(turn)))
+                .collect();
+            assert_eq!(pages_of(&engine, output), expected, "{range:?}");
+        }
+        assert!(leftovers(&temp.0).is_empty());
+        assert_eq!(walk(&temp.0).len(), 1 + made.len());
     }
 
     #[test]
