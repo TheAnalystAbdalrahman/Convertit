@@ -15,12 +15,12 @@ Convert · Compress · Merge · Split · Rename
 
 ## Why
 
-Converting, shrinking and renaming files shouldn't need a subscription, an account or an upload to someone else's server. Convertit is a free desktop app being built to do this everyday file work on your own computer. Today you can turn the audio in MP4, M4A and WAV files into MP3 or M4A (keeping the original audio in M4A needs an AAC track), convert and shrink JPEG, PNG and WebP images, many files at a time, join MP4 and M4A files, or WAV files, into one in the order you choose, and rename many files at once with undo. PDFs and video are still being built. It is the first in a series of free apps, with their source public on GitHub, built to replace software people are used to paying for every month.
+Converting, shrinking and renaming files shouldn't need a subscription, an account or an upload to someone else's server. Convertit is a free desktop app being built to do this everyday file work on your own computer. Today you can turn the audio in MP4, M4A and WAV files into MP3 or M4A (keeping the original audio in M4A needs an AAC track), convert and shrink JPEG, PNG and WebP images, many files at a time, join MP4 and M4A files, or WAV files, into one in the order you choose, cut parts out of them by time, and rename many files at once with undo. PDFs and video are still being built. It is the first in a series of free apps, with their source public on GitHub, built to replace software people are used to paying for every month.
 
 ## Principles
 
 - **Offline.** No account, no upload, no telemetry. Your files never leave your computer.
-- **Safe.** Convert and Merge never change the originals: they save a new file next to them and never replace an existing file. Rename changes only the names of the files you chose, never takes the name of a file outside that batch, and can undo its last batch, leaving alone any file edited or moved since.
+- **Safe.** Convert, Merge and Split never change the originals: they save a new file next to them and never replace an existing file. Rename changes only the names of the files you chose, never takes the name of a file outside that batch, and can undo its last batch, leaving alone any file edited or moved since.
 - **One workflow.** Five tools designed to share the same steps: choose files, preview, run, check the result.
 - **Free, with public source.** No price and no subscription. The source is public on GitHub.
 
@@ -33,16 +33,21 @@ Converting, shrinking and renaming files shouldn't need a subscription, an accou
 
 Audio and images both run in the same list. A mixed selection converts the files that match the chosen format and skips the others, with the reason shown.
 - **Merge.** Choose or drop MP4, M4A or WAV files, set their order, and join them into one file without re-encoding. MP4 and M4A files can be joined with each other; WAV files only with other WAV files. The new file is saved next to the first, named after it with " joined" added, such as `talk joined.m4a`, or `talk joined (1).m4a` if that name is taken. Before anything is written, Convertit checks that the files can be joined: their audio and video tracks must be in the same order, with the same supported formats and settings. If they can't, it says which file differs and how. Only audio and video are kept; subtitles and cover pictures are left out. A merge shows its progress, can be cancelled and offers Show in folder.
-- **Recent conversions.** Convert keeps a list of past conversions and merges, even after a crash, with Retry for one that failed, was cancelled or was interrupted, if its originals are unchanged.
+- **Split.** Choose or drop an MP4, M4A or WAV file and type up to 20 parts by their start and end, such as 1:05 to 2:10.5. Each part is saved as a new file next to the original, named after its times, such as `talk 1m05s-2m10.5s.mp4`. Two kinds of cut:
+  - **Fast** copies the audio and video without re-encoding, so it is quick and keeps the quality. A part can start earlier than asked, because a copy can only start at certain frames (keyframes), and video can end a few frames later. Each part says where it really starts and ends.
+  - **Accurate** starts and ends where asked and keeps only the audio, as MP3, a smaller MP3 or M4A at 128 kbit/s.
+
+  Each part shows its progress, can be cancelled and offers Show in folder. Its result is checked before it is saved.
+- **Recent conversions.** Convert keeps a list of past conversions, merges and cuts, even after a crash, with Retry for one that failed, was cancelled or was interrupted, if its originals are unchanged.
 - **Rename.** Preview every new name, then rename the files and undo the last rename if you change your mind. Undo leaves alone any file edited or moved since.
 
-The Compress and Split sections don't do anything yet. To save space, use the smaller MP3 or the 128 kbit/s M4A for audio, or the small-size quality for images, in Convert.
+The Compress section doesn't do anything yet. To save space, use the smaller MP3 or the 128 kbit/s M4A for audio, or the small-size quality for images, in Convert.
 
 | Feature | Status |
 |---|---|
 | Desktop app with navigation between Convert, Compress, Merge, Split and Rename sections | ✅ Available |
 | Choose MP4, M4A and WAV files and JPEG, PNG and WebP images in Convert (up to 1,000 at once) | ✅ Available |
-| Drag and drop files into Convert and Merge | ✅ Available |
+| Drag and drop files into Convert, Merge and Split | ✅ Available |
 | See details of each chosen MP4, M4A or WAV file (length, audio and video tracks) | ✅ Available |
 | Turn the audio in MP4, M4A and WAV files into MP3, or copy AAC audio into M4A | ✅ Available |
 | Convert many files at once, a few at a time, with a result for each | ✅ Available |
@@ -57,7 +62,7 @@ The Compress and Split sections don't do anything yet. To save space, use the sm
 | Merge, split and slim down PDFs | 📋 Planned |
 | Convert and compress common video formats | 📋 Planned |
 | Merge compatible MP4 and M4A files, or WAV files, in the order you choose, without re-encoding | ✅ Available |
-| Split audio and video | 📋 Planned |
+| Split audio and video by time, with fast and accurate cuts | ✅ Available |
 | Saved presets and watched folders | 📋 Planned |
 | Windows installer | 📋 Planned |
 | macOS and Linux | 📋 Planned |
@@ -82,6 +87,7 @@ The Compress and Split sections don't do anything yet. To save space, use the sm
 - Convert records each conversion. Recent conversions lists them with Retry, which first checks that the original is unchanged, and Clear finished. If Convertit closes before a conversion finishes, the next start marks it as interrupted, along with any that were still waiting. It also removes the unfinished file a conversion left, if that is still the file Convertit made; one it cannot remove yet is tried again at the next start. FFmpeg stops when Convertit does.
 - Convert handles JPEG, PNG and WebP images: choose or drop them, see each one's type and size, and convert them to JPEG, PNG or WebP at high quality, balanced or small size, in the same list, history and Retry as audio. The picture is turned the way it is meant to be shown, and location and other photo details are removed. A colour profile is kept when it still describes the converted picture. Animated WebP and other image types are refused with a reason. Each result is checked before it is saved, and it never replaces an existing file.
 - Merge joins MP4 and M4A files, or WAV files, in the order you choose, into one file next to the first, without re-encoding. It first checks that the files' audio and video tracks are in the same order, with the same supported formats and settings, and if not, it says which file differs and how. A merge shows progress and can be cancelled. Its result is checked before it is saved and never replaces an existing file. Merges are listed in Recent conversions with Retry, which first checks that none of the files changed.
+- Split cuts up to 20 parts out of an MP4, M4A or WAV file, each saved next to it and named after its times. A fast cut copies the audio and video, and each part says where it really starts and ends. An accurate cut starts and ends where asked and re-encodes the audio. Parts run a few at a time, each with progress, Cancel and Show in folder. Each result is checked before it is saved and never replaces an existing file. Cuts are listed in Recent conversions with Retry, which first checks that the file is unchanged.
 - Every change to `main` is built and checked on Windows automatically.
 
 ## Download
@@ -107,7 +113,7 @@ npm run tauri -- dev
 
 Select **Check connection** in the desktop window. The status should report the app name and version returned by Rust.
 
-- **Convert** and **Merge** use FFmpeg. To get the development engine, follow [fixtures/FFMPEG.md](fixtures/FFMPEG.md), then set `CONVERTIT_ENGINE_DIR` to the prepared folder before starting the app. Without it, Convert cannot read newly chosen files, images included, or convert audio, and Merge cannot merge. Retrying an image conversion from the history does not need it.
+- **Convert**, **Merge** and **Split** use FFmpeg. To get the development engine, follow [fixtures/FFMPEG.md](fixtures/FFMPEG.md), then set `CONVERTIT_ENGINE_DIR` to the prepared folder before starting the app. Without it, Convert cannot read newly chosen files, images included, or convert audio, Merge cannot merge, and Split cannot cut. Retrying an image conversion from the history does not need it.
 - **Rename** renames real files. Try it on copies first.
 
 To type-check and bundle the frontend, run `npm run build`. To run the frontend unit and component tests, run `npm test`. To compile the desktop executable with embedded frontend assets, run `npm run tauri -- build --no-bundle`. The executable is `src-tauri/target/release/convertit.exe`.
