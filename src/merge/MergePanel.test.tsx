@@ -57,7 +57,15 @@ const order = () => [...container.querySelectorAll('.merge-order .file-name')].m
 const click = (label: string) => act(() => button(label)!.click());
 const send = (event: ConvertEvent) => act(() => sent!(event));
 
-function render(props: { names?: string[]; selection?: number; generation?: number | null; onEnded?: () => void } = {}) {
+function render(
+  props: {
+    names?: string[];
+    details?: (FileDetail | undefined)[];
+    selection?: number;
+    generation?: number | null;
+    onEnded?: () => void;
+  } = {},
+) {
   const names = props.names ?? NAMES;
   act(() =>
     root.render(
@@ -66,7 +74,7 @@ function render(props: { names?: string[]; selection?: number; generation?: numb
         selection={props.selection ?? 1}
         generation={props.generation === undefined ? 7 : props.generation}
         names={names}
-        details={names.map(() => tone)}
+        details={props.details ?? names.map(() => tone)}
         onEnded={props.onEnded}
       />,
     ),
@@ -94,10 +102,10 @@ test('merges the files in the order set, and can show the result', async () => {
   assert.equal(status(), 'Merging: 50%');
   send({ kind: 'validating' });
   send({ kind: 'finished', name: 'c joined.m4a' });
-  assert.equal(status(), 'Saved c joined.m4a next to the first file.');
+  assert.equal(status(), 'Saved c joined.m4a next to c.m4a.');
   assert.equal(ended.mock.calls.length, 1);
   await act(async () => button('Show in folder')!.click());
-  assert.equal(invoke.mock.calls.at(-1)![0], 'show_conversion_output');
+  assert.deepEqual(invoke.mock.calls.at(-1), ['show_conversion_output', { job: 41 }]);
 
   // Changing the order starts again; a new selection is merged in the order chosen.
   click('Move a.m4a up');
@@ -145,4 +153,27 @@ test('a refused merge shows the reason, and nothing starts before the files are 
   send({ kind: 'failed', message: 'b.m4a cannot be merged with a.m4a without re-encoding.', cleaned: true });
   assert.equal(status(), 'b.m4a cannot be merged with a.m4a without re-encoding.');
   assert.isUndefined(button('Show in folder'));
+});
+
+test('a running merge keeps showing its own files when new ones are chosen', async () => {
+  invoke.mockImplementation(async (command: string) => (command === 'start_merge' ? 5 : undefined));
+  render();
+  click('Move c.m4a up');
+  await act(async () => button('Merge')!.click());
+  render({ selection: 2, names: ['x.mp4', 'y.mp4'] });
+  assert.deepEqual(order(), ['a.m4a', 'c.m4a', 'b.m4a']);
+  assert.isUndefined(button('Move x.mp4 up'));
+  send({ kind: 'finished', name: 'a joined.m4a' });
+  // Once it ends, the new files are listed; the ending still names the merge's files.
+  assert.deepEqual(order(), ['x.mp4', 'y.mp4']);
+  assert.equal(status(), 'Saved a joined.m4a next to a.m4a.');
+  await act(async () => button('Show in folder')!.click());
+  assert.deepEqual(invoke.mock.calls.at(-1), ['show_conversion_output', { job: 5 }]);
+});
+
+test('Merge waits until every file in the order has been read', () => {
+  render({ details: [tone, undefined, tone] });
+  assert.isTrue(button('Merge')!.disabled);
+  click('Leave b.m4a out');
+  assert.isFalse(button('Merge')!.disabled);
 });

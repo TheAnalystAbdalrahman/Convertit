@@ -41,6 +41,8 @@ export function MergePanel({
   const [job, setJob] = useState<number | null>(null);
   const [cancelling, setCancelling] = useState(false);
   const [notice, setNotice] = useState('');
+  // The files of the last merge started, its selection and, once claimed, its job ID.
+  const [run, setRun] = useState<{ selection: number; names: string[]; job: number | null } | null>(null);
   const runs = useRef(0);
   const running = merge.stage === 'running';
 
@@ -60,6 +62,7 @@ export function MergePanel({
   async function start() {
     if (running || generation === null || order.length < 2) return;
     const current = ++runs.current;
+    setRun({ selection, names: order.map((index) => names[index]), job: null });
     setNotice('');
     setJob(null);
     setCancelling(false);
@@ -75,7 +78,10 @@ export function MergePanel({
     try {
       const claimed = await invoke<number>('start_merge', { generation, order, channel });
       // Cancel shows only while the merge runs, so one that already ended ignores this.
-      if (current === runs.current) setJob(claimed);
+      if (current === runs.current) {
+        setJob(claimed);
+        setRun((last) => last && { ...last, job: claimed });
+      }
     } catch (error) {
       if (current !== runs.current) return;
       setMerge({
@@ -99,9 +105,10 @@ export function MergePanel({
   }
 
   async function showOutput() {
+    if (run?.job == null) return;
     setNotice('');
     try {
-      await invoke('show_conversion_output');
+      await invoke('show_conversion_output', { job: run.job });
     } catch (error) {
       setNotice(errorText(error, 'The folder could not be opened.'));
     }
@@ -111,6 +118,13 @@ export function MergePanel({
 
   const detailOf = (index: number) => details[index] ?? (unreadable ? { error: unreadable } : undefined);
   const left = names.length - order.length;
+  // A running merge shows its own files, even after new files are chosen.
+  const shownRun = running && run !== null && run.selection !== selection ? run : null;
+  const ready = order.every((index) => detailOf(index) !== undefined);
+  const status =
+    merge.stage === 'ended' && merge.ok && merge.saved && run
+      ? `Saved ${merge.saved} next to ${run.names[0]}.`
+      : mergeText(merge);
 
   return (
     <section className="convert-panel merge-panel" aria-labelledby={`${id}-title`}>
@@ -119,52 +133,62 @@ export function MergePanel({
         The files are joined in this order into one file next to the first, without re-encoding. MP4,
         M4A and WAV files can be merged when they share the same format and settings.
       </p>
-      <ol className="files merge-order" tabIndex={0} aria-label={`Merge order, ${order.length} files`}>
-        {order.map((index, at) => {
-          const name = names[index];
-          const detail = detailOf(index);
-          return (
-            <li key={index}>
+      {shownRun ? (
+        <ol className="files merge-order" tabIndex={0} aria-label={`Merging ${shownRun.names.length} files`}>
+          {shownRun.names.map((name, at) => (
+            <li key={at}>
               <span className="file-name">{name}</span>
-              {detail && (
-                <span className="file-detail" data-error={'error' in detail || undefined}>
-                  {describeDetail(detail)}
-                </span>
-              )}
-              <span className="merge-moves">
-                <button
-                  type="button"
-                  className="btn btn-quiet"
-                  disabled={running || at === 0}
-                  aria-label={`Move ${name} up`}
-                  onClick={() => reorder(move(order, at, at - 1))}
-                >
-                  Up
-                </button>
-                <button
-                  type="button"
-                  className="btn btn-quiet"
-                  disabled={running || at === order.length - 1}
-                  aria-label={`Move ${name} down`}
-                  onClick={() => reorder(move(order, at, at + 1))}
-                >
-                  Down
-                </button>
-                <button
-                  type="button"
-                  className="btn btn-quiet"
-                  disabled={running}
-                  aria-label={`Leave ${name} out`}
-                  onClick={() => reorder(leaveOut(order, at))}
-                >
-                  Leave out
-                </button>
-              </span>
             </li>
-          );
-        })}
-      </ol>
-      {left > 0 && (
+          ))}
+        </ol>
+      ) : (
+        <ol className="files merge-order" tabIndex={0} aria-label={`Merge order, ${order.length} files`}>
+          {order.map((index, at) => {
+            const name = names[index];
+            const detail = detailOf(index);
+            return (
+              <li key={index}>
+                <span className="file-name">{name}</span>
+                {detail && (
+                  <span className="file-detail" data-error={'error' in detail || undefined}>
+                    {describeDetail(detail)}
+                  </span>
+                )}
+                <span className="merge-moves">
+                  <button
+                    type="button"
+                    className="btn btn-quiet"
+                    disabled={running || at === 0}
+                    aria-label={`Move ${name} up`}
+                    onClick={() => reorder(move(order, at, at - 1))}
+                  >
+                    Up
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-quiet"
+                    disabled={running || at === order.length - 1}
+                    aria-label={`Move ${name} down`}
+                    onClick={() => reorder(move(order, at, at + 1))}
+                  >
+                    Down
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-quiet"
+                    disabled={running}
+                    aria-label={`Leave ${name} out`}
+                    onClick={() => reorder(leaveOut(order, at))}
+                  >
+                    Leave out
+                  </button>
+                </span>
+              </li>
+            );
+          })}
+        </ol>
+      )}
+      {!shownRun && left > 0 && (
         <div className="row">
           <p className="hint">{`${left} of ${names.length} chosen files left out.`}</p>
           <button
@@ -187,7 +211,7 @@ export function MergePanel({
           <button
             type="button"
             className="btn"
-            disabled={!desktop || generation === null || order.length < 2}
+            disabled={!desktop || generation === null || order.length < 2 || !ready}
             onClick={() => void start()}
           >
             Merge
@@ -202,9 +226,9 @@ export function MergePanel({
         </div>
       )}
       <p role="status" className="job-status" data-ok={merge.stage === 'ended' ? merge.ok : undefined}>
-        {running && cancelling ? 'Cancelling…' : mergeText(merge)}
+        {running && cancelling ? 'Cancelling…' : status}
       </p>
-      {merge.stage === 'ended' && merge.saved && (
+      {merge.stage === 'ended' && merge.saved && run?.job != null && (
         <button type="button" className="btn btn-quiet" onClick={() => void showOutput()}>
           Show in folder
         </button>
