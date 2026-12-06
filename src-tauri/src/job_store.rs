@@ -162,7 +162,8 @@ pub struct Details {
 /// What a job converts to: an audio preset, stored as its name as before images were
 /// supported, an image format and quality, stored as an object, or a merge of several
 /// files (#30), stored as `"merge"`, or a part cut out of a file (#31), stored as an
-/// object with `part` and `cut`.
+/// object with `part` and `cut`, or pages copied out of a PDF (#26), stored as an object
+/// with `pdfPages`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum JobPreset {
@@ -170,6 +171,14 @@ pub enum JobPreset {
     Image(ImagePreset),
     Merge(MergePreset),
     Cut(CutPreset),
+    PdfPages(PdfPagesPreset),
+}
+
+/// Pages copied out of a PDF into a new one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PdfPagesPreset {
+    pub pdf_pages: crate::pdf_split::PageRange,
 }
 
 /// One part cut out of a file, and how.
@@ -775,6 +784,40 @@ mod tests {
             r#"{"part":{"startMs":0,"endMs":100},"cut":"fast","format":"png"}"#,
             r#"{"part":{"startMs":0},"cut":"fast"}"#,
             r#"{"part":{"startMs":0,"endMs":100},"cut":"slow"}"#,
+        ] {
+            assert!(
+                serde_json::from_str::<JobPreset>(refused).is_err(),
+                "{refused}"
+            );
+        }
+    }
+
+    #[test]
+    fn pdf_page_presets_round_trip_and_stay_apart_from_other_presets() {
+        use crate::pdf_split::PageRange;
+        let open = JobPreset::PdfPages(PdfPagesPreset {
+            pdf_pages: PageRange {
+                first: 8,
+                last: None,
+            },
+        });
+        let text = serde_json::to_string(&open).unwrap();
+        assert_eq!(text, r#"{"pdfPages":{"first":8,"last":null}}"#);
+        assert_eq!(serde_json::from_str::<JobPreset>(&text).unwrap(), open);
+        assert_eq!(
+            serde_json::from_str::<JobPreset>(r#"{"pdfPages":{"first":1,"last":3}}"#).unwrap(),
+            JobPreset::PdfPages(PdfPagesPreset {
+                pdf_pages: PageRange {
+                    first: 1,
+                    last: Some(3)
+                },
+            })
+        );
+        for refused in [
+            r#"{"pdfPages":{"first":1,"last":3},"cut":"fast"}"#,
+            r#"{"pdfPages":{"first":1,"last":3,"step":2}}"#,
+            r#"{"pdfPages":{"last":3}}"#,
+            r#"{"pdfPages":{"first":-1,"last":3}}"#,
         ] {
             assert!(
                 serde_json::from_str::<JobPreset>(refused).is_err(),

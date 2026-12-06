@@ -29,6 +29,7 @@ mod pdf_engine;
 mod pdf_info;
 mod pdf_merge;
 mod pdf_pages;
+mod pdf_split;
 mod rename_apply;
 mod rename_preview;
 mod rename_session;
@@ -775,6 +776,13 @@ fn run_preset(
                 cleaned: true,
             },
         },
+        job_store::JobPreset::PdfPages(preset) => match pdf_engine() {
+            Ok(qpdf) => pdf_split::run(&qpdf, source, preset.pdf_pages, cancel, reserved, report),
+            Err(message) => convert_job::JobEnd::Failed {
+                message,
+                cleaned: true,
+            },
+        },
         job_store::JobPreset::Merge(_) if inputs::has_pdf_extension(source) => {
             let sources: Vec<PathBuf> = std::iter::once(source.to_path_buf())
                 .chain(also.iter().cloned())
@@ -971,6 +979,53 @@ fn start_split(
     run_batch(window, plans, at_once, channel, &jobs, &outputs)
 }
 
+/// Copies each of `ranges` of the PDF at `index` of selection `generation` into a new PDF
+/// next to it, at most `at_once` at a time, as a batch like [`start_split`]. The ranges are
+/// checked before anything is claimed: 1 to [`pdf_split::MAX_RANGES`] of them, none
+/// starting at page 0 or ending before it starts. Each job then checks its range against
+/// the file's page count. Ranges may overlap.
+#[tauri::command]
+// Tauri passes each command argument separately.
+#[allow(clippy::too_many_arguments)]
+fn start_pdf_split(
+    window: tauri::WebviewWindow,
+    generation: u64,
+    index: usize,
+    ranges: Vec<pdf_split::PageRange>,
+    at_once: usize,
+    channel: Channel<BatchEvent>,
+    selection: tauri::State<'_, InputSelection>,
+    jobs: tauri::State<'_, convert_job::ActiveJob>,
+    outputs: tauri::State<'_, BatchOutputs>,
+) -> Result<u64, String> {
+    if window.label() != MAIN_WINDOW {
+        return Err("Splitting is only available in the main window.".into());
+    }
+    let plans = pdf_split_plans(&selection, generation, index, &ranges)?;
+    run_batch(window, plans, at_once, channel, &jobs, &outputs)
+}
+
+/// One plan for each range of the chosen PDF, in order.
+fn pdf_split_plans(
+    selection: &InputSelection,
+    generation: u64,
+    index: usize,
+    ranges: &[pdf_split::PageRange],
+) -> Result<Vec<(PathBuf, job_store::JobPreset, Option<u32>)>, String> {
+    pdf_split::check_ranges(ranges).map_err(|error| error.to_string())?;
+    let source = selection.source(index, generation)?;
+    if !inputs::has_pdf_extension(&source) {
+        return Err("Only a PDF can be split into pages.".into());
+    }
+    Ok(ranges
+        .iter()
+        .map(|&pdf_pages| {
+            let preset = job_store::JobPreset::PdfPages(job_store::PdfPagesPreset { pdf_pages });
+            (source.clone(), preset, None)
+        })
+        .collect())
+}
+
 /// One plan for each part of the chosen file, in order, after the checks that need no
 /// probe: the file's length is checked by each job.
 fn split_plans(
@@ -1007,7 +1062,10 @@ fn batch_sources(
     if matches!(preset, job_store::JobPreset::Merge(_)) {
         return Err("Files are merged from the Merge page, not converted as a batch.".into());
     }
-    if matches!(preset, job_store::JobPreset::Cut(_)) {
+    if matches!(
+        preset,
+        job_store::JobPreset::Cut(_) | job_store::JobPreset::PdfPages(_)
+    ) {
         return Err("Files are split from the Split page, not converted as a batch.".into());
     }
     if items.is_empty() {
@@ -1425,6 +1483,7 @@ fn main() -> Result<(), tauri::Error> {
             conversion_limits,
             start_batch,
             start_split,
+            start_pdf_split,
             cancel_batch_item,
             show_batch_output,
             cancel_conversion,
@@ -1841,6 +1900,63 @@ mod tests {
                 .unwrap_err()
                 .contains("Split page")
         );
+        let pages = job_store::JobPreset::PdfPages(job_store::PdfPagesPreset {
+            pdf_pages: pdf_split::PageRange {
+                first: 1,
+                last: None,
+            },
+        });
+        assert!(
+            batch_sources(&selection, generation, &items(&[0]), pages)
+                .unwrap_err()
+                .contains("Split page")
+        );
+    }
+
+    #[test]
+    fn a_pdf_split_plans_one_copy_of_the_chosen_pdf_for_each_range() {
+        let selection = in_convert();
+        let token = selection.begin().expect("begin").expect("in Convert");
+        settle(
+            &selection,
+            token,
+            offer(&["a.mp4", "b.pdf", "c.PDF"]),
+            "chosen",
+        );
+        let (_, generation) = selection.snapshot().expect("snapshot");
+        let range = |first, last| pdf_split::PageRange { first, last };
+        // Overlapping and repeated ranges are each their own file.
+        let ranges = [range(3, None), range(1, Some(4)), range(1, Some(4))];
+        let plans = pdf_split_plans(&selection, generation, 1, &ranges).unwrap();
+        let pages =
+            |pdf_pages| job_store::JobPreset::PdfPages(job_store::PdfPagesPreset { pdf_pages });
+        let source = plans[0].0.clone();
+        assert!(source.ends_with("b.pdf"), "{source:?}");
+        assert_eq!(
+            plans,
+            [
+                (source.clone(), pages(ranges[0]), None),
+                (source.clone(), pages(ranges[1]), None),
+                (source, pages(ranges[2]), None),
+            ]
+        );
+        assert!(
+            pdf_split_plans(&selection, generation, 2, &ranges).unwrap()[0]
+                .0
+                .ends_with("c.PDF")
+        );
+
+        let refused = |ranges: &[pdf_split::PageRange], index, generation| {
+            pdf_split_plans(&selection, generation, index, ranges).unwrap_err()
+        };
+        assert!(refused(&[], 1, generation).contains("at least one range"));
+        assert!(refused(&[range(0, None)], 1, generation).contains("counted from 1"));
+        assert!(refused(&[range(5, Some(3))], 1, generation).contains("5-3 ends before"));
+        let many: Vec<_> = (1..=1_001).map(|n| range(n, None)).collect();
+        assert!(refused(&many, 1, generation).contains("at most 1000"));
+        assert!(refused(&ranges, 0, generation).contains("Only a PDF"));
+        assert!(refused(&ranges, 3, generation).contains("no longer chosen"));
+        assert!(refused(&ranges, 1, generation + 1).contains("chosen files changed"));
     }
 
     #[test]

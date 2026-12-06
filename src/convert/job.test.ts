@@ -98,6 +98,9 @@ test('images take image formats, and media files take audio formats', () => {
     'Split 0:00 to 1:02:03.007, accurate, MP3, smaller',
   );
   assert.strictEqual(presetLabel({ format: 'jpeg', quality: 'high' }), 'JPEG, high quality');
+  assert.strictEqual(presetLabel({ pdfPages: { first: 1, last: 3 } }), 'Pages 1-3');
+  assert.strictEqual(presetLabel({ pdfPages: { first: 5, last: 5 } }), 'Page 5');
+  assert.strictEqual(presetLabel({ pdfPages: { first: 8, last: null } }), 'Pages 8 to the end');
 });
 
 test('times read as Rust writes them', () => {
