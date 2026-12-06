@@ -424,13 +424,14 @@ fn to_srgb(image: &mut DynamicImage, gamma: f64) {
 }
 
 /// Whether a JPEG holds everything its headers promise: every segment in full, in every
-/// scan the coded data of every block, and scans that send every coefficient of every
-/// colour component in full, up to the end-of-image marker. The JPEG decoder notices
-/// neither a file cut short, nor a scan whose data stops before its last block, nor scans
-/// that never come; it fills what is missing with grey. libjpeg's encoder refuses scan
-/// scripts that leave anything unsent, so whole files send everything. So the coded data is walked here: each
-/// block's Huffman codes are read, without computing any pixels, and the data must not run
-/// into a marker or the end of the file first. What libjpeg tolerates is tolerated here:
+/// scan the coded data of every block, and for every colour component at least its DC
+/// coefficients, up to the end-of-image marker. The JPEG decoder notices neither a file cut
+/// short, nor a scan whose data stops before its last block, nor a component no scan sends;
+/// it fills what is missing with grey. The DC rule is the one libjpeg's encoder applies to
+/// scan scripts: a sequential file sends every component, and a progressive file may stop
+/// refining early, so one that ends after a whole scan is a valid, coarser image. The coded
+/// data is walked here: each block's Huffman codes are read, without computing any pixels,
+/// and the data must not run into a marker or the end of the file first. What libjpeg tolerates is tolerated here:
 /// bytes after a scan's last block or after the end-of-image marker, and coefficient runs
 /// past the end of a block. Baseline, extended and progressive Huffman JPEGs are walked;
 /// other kinds, which the decoder does not read either, are refused.
@@ -619,9 +620,8 @@ struct JpegComponent {
     /// For progressive frames: which coefficients (1 to 63) of each block are not zero
     /// so far, which decides how many bits a refinement scan holds for the block.
     nonzero: Vec<u64>,
-    /// For each coefficient, the lowest bit sent so far (the scans' point transform):
-    /// 0 once it is sent in full, `u8::MAX` before any scan sends it.
-    sent: [u8; 64],
+    /// Whether a scan has sent the component's DC coefficients.
+    dc_sent: bool,
 }
 
 struct JpegFrame {
@@ -675,7 +675,7 @@ impl JpegFrame {
                     blocks_wide: (width * across).div_ceil(most_across).div_ceil(8),
                     blocks_high: (height * down).div_ceil(most_down).div_ceil(8),
                     nonzero: Vec::new(),
-                    sent: [u8::MAX; 64],
+                    dc_sent: false,
                 }
             })
             .collect();
@@ -687,11 +687,9 @@ impl JpegFrame {
         })
     }
 
-    /// Whether scans have sent every coefficient of every component in full.
+    /// Whether scans have sent the DC coefficients of every component.
     fn complete(&self) -> bool {
-        self.components
-            .iter()
-            .all(|component| component.sent.iter().all(|&bit| bit == 0))
+        self.components.iter().all(|component| component.dc_sent)
     }
 
     /// Reads the coded data of every block of the scan the `segment` header describes.
@@ -731,13 +729,11 @@ impl JpegFrame {
             }
             members.push((index, dc, ac));
         }
-        // What the scan sends, once its data is read; a short scan fails the whole walk.
-        let (first_sent, last_sent, bit) = match pass {
-            ScanPass::Sequential => (0, 63, 0),
-            _ => (start as usize, end as usize, approximation & 0x0F),
-        };
-        for &(index, ..) in &members {
-            self.components[index].sent[first_sent..=last_sent].fill(bit);
+        // Sequential and DC scans send DC; a short scan fails the whole walk anyway.
+        if matches!(pass, ScanPass::Sequential | ScanPass::DcFirst) {
+            for &(index, ..) in &members {
+                self.components[index].dc_sent = true;
+            }
         }
         let &[(first, ..)] = members.as_slice() else {
             // Several components: interleaved, in whole MCUs.
@@ -2106,19 +2102,25 @@ mod tests {
                 assert!(!jpeg_is_complete(&gap), "{name}, scan {number} with a gap");
             }
         }
-        // Files that end, with an end marker, before a whole scan: some coefficients
-        // of some component are never sent.
+        // Files that end, with an end marker, before a whole scan. Without their first
+        // scan, no component's DC is sent: refused. A progressive file that stops after a
+        // later scan is a valid, coarser image, as a progression may stop refining early.
         for (name, whole) in &jpegs {
             let scans: Vec<usize> = (2..whole.len() - 1)
                 .filter(|&at| whole[at - 1] != 0xFF && whole[at] == 0xFF && whole[at + 1] == 0xDA)
                 .collect();
             for (number, &scan) in scans.iter().enumerate() {
-                let mut missing = whole[..scan].to_vec();
-                missing.extend_from_slice(&[0xFF, 0xD9]);
-                assert!(
-                    !jpeg_is_complete(&missing),
-                    "{name} without scan {number} on"
-                );
+                let mut ended = whole[..scan].to_vec();
+                ended.extend_from_slice(&[0xFF, 0xD9]);
+                if number == 0 {
+                    assert!(!jpeg_is_complete(&ended), "{name} without scans");
+                } else {
+                    // Every progressive fixture sends all its DC in its first scan.
+                    assert!(name.starts_with("progressive"), "{name}");
+                    assert!(jpeg_is_complete(&ended), "{name} up to scan {number}");
+                    let coarser = decode(&ended).unwrap();
+                    assert_eq!(coarser.image.width(), 45, "{name}");
+                }
             }
         }
         // Colour components in separate sequential scans, as libjpeg's scan scripts allow.

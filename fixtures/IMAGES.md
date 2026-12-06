@@ -9,12 +9,13 @@ Convertit converts JPEG, PNG and WebP images into any of the three, locally, wit
 files of at most 256 MB and 100 megapixels. The file's contents decide its type, not its
 name. Other images are refused with a reason that names them when they are recognized: GIF,
 BMP, TIFF, AVIF, HEIC and animated WebP. A JPEG that ends early, one with a scan whose
-coded data stops before its last block even though the file's markers line up, or one whose
-scans never send some colour component or coefficient in full, and a WebP
+coded data stops before its last block even though the file's markers line up, or one with
+a colour component that no scan sends, and a WebP
 whose parts claim to be longer than the file, are refused as damaged. The JPEG decoder fills
 such gaps with grey, so Convertit reads each block's Huffman codes itself, for baseline,
 extended and progressive JPEGs, without computing pixels; arithmetic-coded and lossless
-JPEGs are refused. Anything after a WebP's RIFF data is
+JPEGs are refused. A progressive JPEG that ends after a whole scan is converted as the
+coarser image it holds, since a progressive file may stop refining early. Anything after a WebP's RIFF data is
 ignored, and a WebP with animation chunks is refused as animated even when its header
 does not say it is animated. A WebP whose image is not the size its canvas declares, or
 that has no image or more than one, is refused as damaged.
