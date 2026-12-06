@@ -50,16 +50,19 @@ cargo test --manifest-path src-tauri/Cargo.toml --locked audio_presets
 2. It converts the WAV and the corpus file `one_aac.mp4` with MP3, MP3 smaller and M4A 128
    kbit/s. Each result must pass the checks above and decode completely with FFmpeg
    (`-xerror -f null`), as a player would. Each must say "larger" exactly when it takes
-   more bytes than its source.
+   more bytes than its source. Both sizes are measured before the result is published:
+   the source's when the job starts, the result's once it has been checked.
 3. Every result from the WAV must be under a quarter of the WAV's size, and MP3 smaller must
    be smaller than MP3.
-4. The 32 kbit/s M4A is converted to MP3 and must be reported as larger than the original.
+4. The 32 kbit/s M4A is converted to MP3 and must be reported as larger than the original,
+   also when the source is moved away while the result is being checked.
 
 Without the two environment variables the test is skipped, as in CI.
 
 To check by hand in the app:
 
-1. Choose a WAV file and convert it with each choice.
-2. Play each result.
-3. Compare the sizes in File Explorer.
+1. Choose a WAV file and convert it with MP3, MP3 smaller and M4A 128 kbit/s. (M4A,
+   original quality needs an AAC track, which WAV files do not have.)
+2. Choose an MP4 or M4A file with AAC audio and convert it with M4A, original quality.
+3. Play each result, and compare the sizes in File Explorer.
 4. Convert a small M4A to MP3, and expect "It is larger than the original."

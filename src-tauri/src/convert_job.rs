@@ -259,6 +259,8 @@ pub fn run_job(
     if cancelled() {
         return JobEnd::Cancelled { cleaned: true };
     }
+    // Measured now, so a source moved or replaced later cannot change the comparison.
+    let source_len = fs::metadata(source).map(|metadata| metadata.len()).ok();
     let info = match media_inspect::inspect_file_watched(engine, source, &mut CancelWatch(cancel)) {
         Ok(info) => info,
         Err(message) => return stop(message),
@@ -332,16 +334,15 @@ pub fn run_job(
     }
 
     let temp = reserved.temp_path().to_path_buf();
+    // The checked result's size, before publication can be affected by anything else.
+    let larger = matches!(
+        (fs::metadata(&temp).map(|metadata| metadata.len()), source_len),
+        (Ok(made), Some(original)) if made > original
+    );
     let mut planner = OutputPlanner::new(dir, existing_names(dir));
     let candidates = std::iter::from_fn(|| planner.plan(source, preset.extension()).ok());
     match reserved.publish_first_free(candidates) {
-        Ok(output) => {
-            let larger = matches!(
-                (fs::metadata(&output), fs::metadata(source)),
-                (Ok(made), Ok(original)) if made.len() > original.len()
-            );
-            JobEnd::Finished { output, larger }
-        }
+        Ok(output) => JobEnd::Finished { output, larger },
         // A failed publication removes the reserved file when it can prove the file is its
         // own; after these two errors it cannot, so the file stays.
         Err(error) => JobEnd::Failed {
@@ -795,6 +796,28 @@ mod tests {
             size(&small)
         );
         assert!(plays(&engine, &output));
+
+        // The comparison is with the source as it was converted: moving it away while the
+        // result is checked changes nothing.
+        let moved = tmp.0.join("moved.m4a");
+        let end = run_job(
+            &engine,
+            &small,
+            Preset::Mp3,
+            None,
+            &idle,
+            &mut |_| Ok(()),
+            &mut |update| {
+                if update == JobUpdate::Validating {
+                    fs::rename(&small, &moved).unwrap();
+                }
+            },
+        );
+        assert!(
+            matches!(end, JobEnd::Finished { larger: true, .. }),
+            "{end:?}"
+        );
+        assert!(moved.exists());
     }
 
     #[test]
