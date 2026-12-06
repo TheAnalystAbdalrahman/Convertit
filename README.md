@@ -15,31 +15,36 @@ Convert · Compress · Merge · Split · Rename
 
 ## Why
 
-Converting, shrinking and renaming files shouldn't need a subscription, an account or an upload to someone else's server. Convertit is a free desktop app being built to do this everyday file work on your own computer. Today you can choose or drop media files in Convert and preview a bulk rename; converting and the other file operations are still being built. It is the first in a series of free, open-source apps built to replace software people are used to paying for every month.
+Converting, shrinking and renaming files shouldn't need a subscription, an account or an upload to someone else's server. Convertit is a free desktop app being built to do this everyday file work on your own computer. Today you can turn the audio in an MP4 into an MP3 or M4A file, and rename many files at once with undo. Images, PDFs, video and large batches are still being built. It is the first in a series of free, open-source apps built to replace software people are used to paying for every month.
 
 ## Principles
 
 - **Offline.** No account, no upload, no telemetry. Your files never leave your computer.
-- **Safe.** Design goal: originals are never overwritten and new files get new names. This is not yet implemented, because the app does not write files yet.
+- **Safe.** Originals are never changed. Converted files get new names and never replace an existing file, and a rename never takes the name of a file that is already there.
 - **One workflow.** Five tools designed to share the same steps: choose files, preview, run, check the result.
 - **Free and open.** No price and no subscription. The source is public on GitHub.
 
 ## Status
 
-**Version 0.1.0 · in development.** The desktop app opens with its Convert, Compress, Merge, Split and Rename sections. In Convert you can choose or drop media files. In Rename you can build rename rules and preview every new name, with clashes and invalid names flagged. No section changes or saves files yet.
+**Version 0.1.0 · in development.** The desktop app opens with its Convert, Compress, Merge, Split and Rename sections.
+
+- **Convert.** Choose or drop media files and see each one's length and tracks. Then turn its audio into MP3, or copy AAC audio into M4A, with progress, Cancel and Show in folder.
+- **Rename.** Preview every new name, then rename the files and undo the last rename if you change your mind.
+
+Compress, Merge and Split don't do anything yet.
 
 | Feature | Status |
 |---|---|
 | Desktop app with navigation between Convert, Compress, Merge, Split and Rename sections | ✅ Available |
 | Choose MP4, M4A and WAV files in Convert (up to 1,000 at once) | ✅ Available |
 | Drag and drop files into Convert | ✅ Available |
-| See details of each media file (length, audio and video tracks) | 🚧 In progress |
-| Turn the audio in an MP4 into MP3 or M4A | 🚧 In progress |
-| New files never replace existing ones | 🚧 In progress |
+| See details of each media file (length, audio and video tracks) | ✅ Available |
+| Turn the audio in an MP4 into MP3, or copy its AAC audio into M4A | ✅ Available |
+| Progress, Cancel and Show in folder for a conversion | ✅ Available |
+| New files never replace existing ones | ✅ Available |
 | Preview a bulk rename and spot name clashes before anything changes | ✅ Available |
-| Apply and undo bulk renames | 📋 Planned |
-| Progress and cancel for running jobs | 📋 Planned |
-| Large batches with per-file results, resumed after a crash | 📋 Planned |
+| Apply a bulk rename and undo it, even after a crash | ✅ Available |
+| Large batches with per-file results, resumed after a crash | 🚧 In progress |
 | Convert and compress JPEG, PNG and WebP images | 📋 Planned |
 | Merge, split and slim down PDFs | 📋 Planned |
 | Compress audio with simple quality presets | 📋 Planned |
@@ -51,9 +56,9 @@ Converting, shrinking and renaming files shouldn't need a subscription, an accou
 
 ## What's next
 
-1. **See what your files are.** Each chosen file will show its length and whatever audio or video tracks it has.
-2. **Your first real conversion.** You will be able to turn the audio in an MP4 into an MP3 or M4A, with progress, a Cancel button, your original left untouched and no existing file replaced.
-3. **Rename for real, with undo.** You will be able to apply a previewed bulk rename and undo it if you change your mind.
+1. **Whole batches.** You will be able to queue many files, see a result for each one, and pick up where you left off after a crash.
+2. **Images.** You will be able to convert and compress JPEG, PNG and WebP images.
+3. **PDFs.** You will be able to merge PDFs in the order you choose and split them into page ranges.
 
 ## Changelog
 
@@ -62,6 +67,9 @@ Converting, shrinking and renaming files shouldn't need a subscription, an accou
 - The desktop app opens with navigation between five sections: Convert, Compress, Merge, Split and Rename. No section changes or saves files yet.
 - Convert lets you choose MP4, M4A and WAV files with the Windows file dialog, or drop them onto the window.
 - Rename previews bulk renames: find and replace, prefix, suffix, numbering and case rules, with every new name shown and clashes, invalid names and swaps flagged before anything changes.
+- Convert shows each chosen file's length and its audio and video tracks.
+- Convert turns the audio in an MP4 into MP3, or copies AAC audio into M4A without re-encoding. It shows progress, can cancel, checks the result, and offers Show in folder. The original is never changed, and the new file never replaces an existing one.
+- Rename applies a previewed batch and can undo the last one. Files edited or moved since are skipped, with the reason shown. A rename or undo interrupted by a crash is put right the next time Convertit starts.
 - Every change to `main` is built and checked on Windows automatically.
 
 ## Download
@@ -85,7 +93,10 @@ npm ci
 npm run tauri -- dev
 ```
 
-Select **Check connection** in the desktop window. The status should report the app name and version returned by Rust. In **Convert**, select **Choose files** or drop MP4, M4A or WAV files onto the window; their names are listed, and nothing is changed. In **Rename**, choose any files and add rules to preview their new names; nothing is renamed yet.
+Select **Check connection** in the desktop window. The status should report the app name and version returned by Rust.
+
+- **Convert** reads and converts files with FFmpeg. To get the development engine, follow [fixtures/FFMPEG.md](fixtures/FFMPEG.md), then set `CONVERTIT_ENGINE_DIR` to the prepared folder before starting the app. Without it, Convert cannot read or convert files.
+- **Rename** renames real files. Try it on copies first.
 
 To type-check and bundle the frontend, run `npm run build`. To run the frontend unit and component tests, run `npm test`. To compile the desktop executable with embedded frontend assets, run `npm run tauri -- build --no-bundle`. The executable is `src-tauri/target/release/convertit.exe`.
 
