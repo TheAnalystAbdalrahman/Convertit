@@ -73,6 +73,16 @@ jobs:
             exit 1
           fi
 
+      - name: Check third-party licences
+        # See docs/licensing.md. Fails if a shipped crate or npm package has a licence not on the allowed list.
+        run: |
+          python --version
+          python -m unittest discover -s scripts -p 'test_licence_inventory.py'
+          if ! python scripts/licence_inventory.py --check >/dev/null; then
+            echo '::error::A shipped dependency has a missing or unapproved licence. See docs/licensing.md.'
+            exit 1
+          fi
+
       - name: Install npm dependencies
         run: npm ci
 
