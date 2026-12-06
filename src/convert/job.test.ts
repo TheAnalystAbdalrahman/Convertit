@@ -57,3 +57,16 @@ test('cancelled and failed endings say whether cleanup worked', () => {
     'Disk full. A temporary file could not be removed.',
   );
 });
+
+test('the smaller presets take any audio, and a larger result says so', () => {
+  const opus = file([{ index: 1, codec: 'opus' }]);
+  assert.strictEqual(blocker(opus, 'mp3Small', 1), null);
+  assert.strictEqual(blocker(opus, 'm4aSmall', 1), null);
+  assert.match(blocker(opus, 'm4aCopy', 1) ?? '', /not AAC/);
+  const running: JobState = { stage: 'validating', name: 'a.m4a', fraction: 1 };
+  const ended = advance(running, { kind: 'finished', name: 'a.mp3', larger: true });
+  assert.strictEqual(
+    ended.stage === 'ended' && ended.message,
+    'Saved a.mp3 next to the original. It is larger than the original.',
+  );
+});

@@ -406,15 +406,25 @@ async fn inspect_inputs(
     rename_all_fields = "camelCase"
 )]
 enum ConvertEnd {
-    Finished { name: String },
-    Cancelled { cleaned: bool },
-    Failed { message: String, cleaned: bool },
+    /// `larger`: the converted file takes more space than the original.
+    Finished {
+        name: String,
+        larger: bool,
+    },
+    Cancelled {
+        cleaned: bool,
+    },
+    Failed {
+        message: String,
+        cleaned: bool,
+    },
 }
 
 impl From<&convert_job::JobEnd> for ConvertEnd {
     fn from(end: &convert_job::JobEnd) -> Self {
         match end {
-            convert_job::JobEnd::Finished { output } => Self::Finished {
+            convert_job::JobEnd::Finished { output, larger } => Self::Finished {
+                larger: *larger,
                 name: output
                     .file_name()
                     .map(|name| name.to_string_lossy().into_owned())
@@ -515,7 +525,7 @@ fn spawn_job(
             let end = convert_one(&app, plan, &slot.cancel[0], &mut |update| {
                 let _ = channel.send(ConvertEvent::Update(update));
             });
-            if let convert_job::JobEnd::Finished { output } = &end
+            if let convert_job::JobEnd::Finished { output, .. } = &end
                 && let Ok(mut last) = app.state::<LastOutput>().0.lock()
             {
                 *last = Some(output.clone());
@@ -671,7 +681,7 @@ fn start_batch(
                     send(ConvertEvent::Update(update));
                 });
                 let counted = match &end {
-                    convert_job::JobEnd::Finished { output } => {
+                    convert_job::JobEnd::Finished { output, .. } => {
                         if let Ok(mut latest) = app.state::<BatchOutputs>().0.lock()
                             && latest.0 == id
                         {
@@ -1099,10 +1109,11 @@ mod tests {
         let json = |event: ConvertEvent| serde_json::to_value(event).unwrap();
         let finished = convert_job::JobEnd::Finished {
             output: PathBuf::from(r"C:\Music\ü 音.mp3"),
+            larger: true,
         };
         assert_eq!(
             json(ConvertEvent::End((&finished).into())),
-            serde_json::json!({"kind": "finished", "name": "ü 音.mp3"})
+            serde_json::json!({"kind": "finished", "name": "ü 音.mp3", "larger": true})
         );
         assert_eq!(
             json(ConvertEvent::End(ConvertEnd::Cancelled { cleaned: true })),
@@ -1325,6 +1336,7 @@ mod tests {
     fn batch_events_name_the_item_and_never_a_path() {
         let finished = convert_job::JobEnd::Finished {
             output: PathBuf::from(r"C:\Music\a.mp3"),
+            larger: false,
         };
         let event = BatchEvent::Item {
             item: 4,
@@ -1332,7 +1344,7 @@ mod tests {
         };
         assert_eq!(
             serde_json::to_value(event).unwrap(),
-            serde_json::json!({"kind": "item", "item": 4, "event": {"kind": "finished", "name": "a.mp3"}})
+            serde_json::json!({"kind": "item", "item": 4, "event": {"kind": "finished", "name": "a.mp3", "larger": false}})
         );
         let done = BatchEvent::Done {
             succeeded: 2,

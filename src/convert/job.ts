@@ -1,7 +1,7 @@
 /** Convert job model: what can be converted, and how a running job reads on the page. */
 import type { FileDetail } from './inspection';
 
-export type Preset = 'mp3' | 'm4aCopy';
+export type Preset = 'mp3' | 'm4aCopy' | 'mp3Small' | 'm4aSmall';
 
 export const PRESETS: { value: Preset; label: string; hint: string }[] = [
   { value: 'mp3', label: 'MP3', hint: 'Plays everywhere. Re-encoded at high quality.' },
@@ -9,6 +9,12 @@ export const PRESETS: { value: Preset; label: string; hint: string }[] = [
     value: 'm4aCopy',
     label: 'M4A, original quality',
     hint: 'Copies an AAC track without re-encoding.',
+  },
+  { value: 'mp3Small', label: 'MP3, smaller', hint: 'About 115 kbit/s. Fine for speech and casual listening.' },
+  {
+    value: 'm4aSmall',
+    label: 'M4A, 128 kbit/s',
+    hint: 'Re-encoded to AAC at a fixed 128 kbit/s.',
   },
 ];
 
@@ -23,7 +29,7 @@ export type ConvertEvent =
   | { kind: 'started'; track: number }
   | ({ kind: 'progress' } & Progress)
   | { kind: 'validating' }
-  | { kind: 'finished'; name: string }
+  | { kind: 'finished'; name: string; larger?: boolean }
   | { kind: 'cancelled'; cleaned: boolean }
   | { kind: 'failed'; message: string; cleaned: boolean };
 
@@ -65,7 +71,9 @@ export function advance(state: JobState, event: ConvertEvent): JobState {
         name,
         ok: true,
         saved: event.name,
-        message: `Saved ${event.name} next to the original.`,
+        message: event.larger
+          ? `Saved ${event.name} next to the original. It is larger than the original.`
+          : `Saved ${event.name} next to the original.`,
       };
     case 'cancelled':
       return {
