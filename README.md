@@ -16,12 +16,12 @@ Convert · Compress · Merge · Split · Rename
 
 ## Why
 
-Converting, shrinking and renaming files shouldn't need a subscription, an account or an upload to someone else's server. Convertit is a free desktop app being built to do this everyday file work on your own computer. Today you can turn the audio in MP4, M4A and WAV files into MP3 or M4A (keeping the original audio in M4A needs an AAC track), convert and shrink JPEG, PNG and WebP images, many files at a time, join MP4 and M4A files, or WAV files, into one in the order you choose, cut parts out of them by time, merge PDFs in the order you choose, and rename many files at once with undo. Splitting and slimming down PDFs, and video, are still being built. It is the first in a series of free, open-source apps built to replace software people are used to paying for every month.
+Converting, shrinking and renaming files shouldn't need a subscription, an account or an upload to someone else's server. Convertit is a free desktop app being built to do this everyday file work on your own computer. Today you can turn the audio in MP4, M4A and WAV files into MP3 or M4A (keeping the original audio in M4A needs an AAC track), convert and shrink JPEG, PNG and WebP images, many files at a time, join MP4 and M4A files, or WAV files, into one in the order you choose, cut parts out of them by time, merge, split and slim down PDFs, and rename many files at once with undo. Video is still being built. It is the first in a series of free, open-source apps built to replace software people are used to paying for every month.
 
 ## Principles
 
 - **Offline.** No account, no upload, no telemetry. Your files never leave your computer.
-- **Safe.** Convert, Merge and Split never change the originals: they save a new file next to them and never replace an existing file. Rename changes only the names of the files you chose, never takes the name of a file outside that batch, and can undo its last batch, leaving alone any file edited or moved since.
+- **Safe.** Convert, Compress, Merge and Split never change the originals: they save a new file next to them and never replace an existing file. Rename changes only the names of the files you chose, never takes the name of a file outside that batch, and can undo its last batch, leaving alone any file edited or moved since.
 - **One workflow.** Five tools designed to share the same steps: choose files, preview, run, check the result.
 - **Free and open source.** No price and no subscription. The source is public on GitHub under the MIT licence.
 
@@ -34,22 +34,24 @@ Converting, shrinking and renaming files shouldn't need a subscription, an accou
 
 Audio and images both run in the same list. A mixed selection converts the files that match the chosen format and skips the others, with the reason shown.
 - **Merge.** Choose or drop MP4, M4A or WAV files, set their order, and join them into one file without re-encoding. MP4 and M4A files can be joined with each other; WAV files only with other WAV files. The new file is saved next to the first, named after it with " joined" added, such as `talk joined.m4a`, or `talk joined (1).m4a` if that name is taken. Before anything is written, Convertit checks that the files can be joined: their audio and video tracks must be in the same order, with the same supported formats and settings. If they can't, it says which file differs and how. Only audio and video are kept; subtitles and cover pictures are left out. A merge shows its progress, can be cancelled and offers Show in folder.
-- **PDFs.** Choose or drop PDFs and see each one's page count. In Merge, set their order and join them into one PDF next to the first, named like `report joined.pdf`. The page shows how many pages the merged PDF will have. A file with minor damage is repaired as it is read, and the page says so. Password-protected files, files too damaged to read and files that are not PDFs are refused by name before anything is written. PDFs cannot be merged with audio or video. The result is checked to have exactly the expected pages before it is saved, and a merge can be cancelled. Convert and Split do not take PDFs yet.
+- **PDFs.** Choose or drop PDFs and see each one's page count. In Merge, set their order and join them into one PDF next to the first, named like `report joined.pdf`. For each PDF, leave Pages blank for every page, or type pages and ranges such as 1-3, 5, or 9-7 for backwards. The page shows how many pages the merged PDF will have. A file with minor damage is repaired as it is read, and the page says so. Password-protected files, files too damaged to read and files that are not PDFs are refused by name before anything is written. PDFs cannot be merged with audio or video. The result is checked to have exactly the expected pages before it is saved, and a merge can be cancelled. Convert does not take PDFs.
+- **Split a PDF.** Choose or drop a PDF in Split and type pages and ranges, such as 1-3, 5 or 8- for page 8 to the end, or choose Every page. Each range is saved as a new PDF next to the original, named after its pages, such as `report pages 1-3.pdf` or `report page 5.pdf`. Ranges may overlap, and a repeated range gets its own file, such as `report page 5 (1).pdf`. A split makes at most 1,000 PDFs, so Every page works for PDFs of up to 1,000 pages. The ranges run a few at a time, each with progress, Cancel and Show in folder. Each new PDF is checked to have exactly its pages before it is saved.
+- **Compress.** Choose or drop PDFs in Compress to make them smaller without changing what their pages show: images and fonts are kept as they are, and the file around them is packed tighter. A smaller copy is saved next to each PDF, such as `report optimized.pdf`, and each file shows its size before and after. Signed, encrypted and damaged PDFs, and any that would not get smaller, are left as they are, with the reason. Each copy is checked to have the same pages before it is saved. The PDFs run a few at a time, each with Cancel and Show in folder.
 - **Split.** Choose or drop an MP4, M4A or WAV file and type up to 20 parts by their start and end, such as 1:05 to 2:10.5. Each part is saved as a new file next to the original, named after its times, such as `talk 1m05s-2m10.5s.mp4`. Two kinds of cut:
   - **Fast** copies the audio and video without re-encoding, so it is quick and keeps the quality. A part can start earlier than asked, because a copy can only start at certain frames (keyframes), and video can end a few frames later. Each part says where it really starts and ends.
   - **Accurate** starts and ends where asked and keeps only the audio, as MP3, a smaller MP3 or M4A at 128 kbit/s.
 
   Each part shows its progress, can be cancelled and offers Show in folder. Its result is checked before it is saved.
-- **Recent conversions.** Convert keeps a list of past conversions, merges and cuts, even after a crash, with Retry for one that failed, was cancelled or was interrupted, if its originals are unchanged.
+- **Recent conversions.** Convert keeps a list of past conversions, merges, cuts, PDF splits and compressed PDFs, even after a crash, with Retry for one that failed, was cancelled or was interrupted, if its originals are unchanged.
 - **Rename.** Preview every new name, then rename the files and undo the last rename if you change your mind. Undo leaves alone any file edited or moved since.
 
-The Compress section doesn't do anything yet. To save space, use the smaller MP3 or the 128 kbit/s M4A for audio, or the small-size quality for images, in Convert.
+Compress takes only PDFs so far. To save space with audio or images, use the smaller MP3 or the 128 kbit/s M4A for audio, or the small-size quality for images, in Convert.
 
 | Feature | Status |
 |---|---|
 | Desktop app with navigation between Convert, Compress, Merge, Split and Rename sections | ✅ Available |
 | Choose MP4, M4A and WAV files and JPEG, PNG and WebP images in Convert (up to 1,000 at once) | ✅ Available |
-| Drag and drop files into Convert, Merge and Split | ✅ Available |
+| Drag and drop files into Convert, Compress, Merge and Split | ✅ Available |
 | See details of each chosen MP4, M4A or WAV file (length, audio and video tracks) | ✅ Available |
 | Turn the audio in MP4, M4A and WAV files into MP3, or copy AAC audio into M4A | ✅ Available |
 | Convert many files at once, a few at a time, with a result for each | ✅ Available |
@@ -63,7 +65,9 @@ The Compress section doesn't do anything yet. To save space, use the smaller MP3
 | Convert and compress JPEG, PNG and WebP images | ✅ Available |
 | See the page count of each chosen PDF | ✅ Available |
 | Merge PDFs in the order you choose | ✅ Available |
-| Choose pages to merge, split and slim down PDFs | 📋 Planned |
+| Choose the pages of each PDF to merge | ✅ Available |
+| Split a PDF into new PDFs by page ranges, or one per page | ✅ Available |
+| Make PDFs smaller without changing what their pages show | ✅ Available |
 | Convert and compress common video formats | 📋 Planned |
 | Merge compatible MP4 and M4A files, or WAV files, in the order you choose, without re-encoding | ✅ Available |
 | Split audio and video by time, with fast and accurate cuts | ✅ Available |
@@ -73,8 +77,9 @@ The Compress section doesn't do anything yet. To save space, use the smaller MP3
 
 ## What's next
 
-1. **PDFs.** You will be able to choose which pages of each PDF to merge, split PDFs into page ranges, and slim them down.
-2. **Video.** You will be able to convert and shrink common video files.
+1. **Video.** You will be able to convert and shrink common video files.
+2. **Presets.** You will be able to save the settings you use and run them again.
+3. **Installer.** A Windows installer, so trying Convertit won't need a development setup.
 
 ## Changelog
 
@@ -92,7 +97,10 @@ The Compress section doesn't do anything yet. To save space, use the smaller MP3
 - Convert handles JPEG, PNG and WebP images: choose or drop them, see each one's type and size, and convert them to JPEG, PNG or WebP at high quality, balanced or small size, in the same list, history and Retry as audio. The picture is turned the way it is meant to be shown, and location and other photo details are removed. A colour profile is kept when it still describes the converted picture. Animated WebP and other image types are refused with a reason. Each result is checked before it is saved, and it never replaces an existing file.
 - Merge joins MP4 and M4A files, or WAV files, in the order you choose, into one file next to the first, without re-encoding. It first checks that the files' audio and video tracks are in the same order, with the same supported formats and settings, and if not, it says which file differs and how. A merge shows progress and can be cancelled. Its result is checked before it is saved and never replaces an existing file. Merges are listed in Recent conversions with Retry, which first checks that none of the files changed.
 - Split cuts up to 20 parts out of an MP4, M4A or WAV file, each saved next to it and named after its times. A fast cut copies the audio and video, and each part says where it really starts and ends. An accurate cut starts and ends where asked and re-encodes the audio. Parts run a few at a time, each with progress, Cancel and Show in folder. Each result is checked before it is saved and never replaces an existing file. Cuts are listed in Recent conversions with Retry, which first checks that the file is unchanged.
-- PDFs can be chosen or dropped on any page, and each one shows its page count. Convert and Split say they do not take PDFs. Merge joins PDFs in the order you choose into one PDF next to the first, without changing them. A file with minor damage is repaired as it is read. Password-protected files, files too damaged to read and files that are not PDFs are refused by name before anything is written. The merged file is checked to have exactly the expected pages before it is saved. It never replaces an existing file, and a merge can be cancelled. PDF merges are listed in Recent conversions with Retry. PDFs are read and merged with qpdf, which runs on your computer.
+- PDFs can be chosen or dropped in Convert, Compress, Merge and Split, and each one shows its page count. Convert says it does not take PDFs. Merge joins PDFs in the order you choose into one PDF next to the first, without changing them. A file with minor damage is repaired as it is read. Password-protected files, files too damaged to read and files that are not PDFs are refused by name before anything is written. The merged file is checked to have exactly the expected pages before it is saved. It never replaces an existing file, and a merge can be cancelled. PDF merges are listed in Recent conversions with Retry. PDFs are read and merged with qpdf, which runs on your computer.
+- Merge takes the pages to use from each PDF: every page, or pages and ranges such as 1-3, 5, or 9-7 for backwards.
+- Split splits a PDF into new PDFs by page ranges, or one per page, next to the original and named after their pages. Each is checked to have exactly its pages and never replaces an existing file. PDF splits are listed in Recent conversions with Retry.
+- Compress makes PDFs smaller without changing what their pages show, and shows each file's size before and after. Only a smaller copy is kept. Signed, encrypted and damaged PDFs, and any that would not get smaller, are left as they are, with the reason.
 - Every change to `main` is built and checked on Windows automatically.
 
 ## Download
@@ -119,7 +127,7 @@ npm run tauri -- dev
 Select **Check connection** in the desktop window. The status should report the app name and version returned by Rust.
 
 - **Convert**, **Merge** and **Split** use FFmpeg. To get the development engine, follow [fixtures/FFMPEG.md](fixtures/FFMPEG.md), then set `CONVERTIT_ENGINE_DIR` to the prepared folder before starting the app. Without it, Convert cannot read newly chosen files, images included, or convert audio, Merge cannot merge, and Split cannot cut. Retrying an image conversion from the history does not need it.
-- **PDFs** use qpdf. To get the development engine, follow [fixtures/QPDF.md](fixtures/QPDF.md), then set `CONVERTIT_PDF_ENGINE_DIR` to the prepared folder before starting the app. Without it, chosen PDFs show that the PDF engine is missing, and Merge cannot merge PDFs.
+- **PDFs** use qpdf. To get the development engine, follow [fixtures/QPDF.md](fixtures/QPDF.md), then set `CONVERTIT_PDF_ENGINE_DIR` to the prepared folder before starting the app. Without it, chosen PDFs show that the PDF engine is missing, and Merge, Split and Compress cannot work on PDFs.
 - **Rename** renames real files. Try it on copies first.
 
 To type-check and bundle the frontend, run `npm run build`. To run the frontend unit and component tests, run `npm test`. To compile the desktop executable with embedded frontend assets, run `npm run tauri -- build --no-bundle`. The executable is `src-tauri/target/release/convertit.exe`.
