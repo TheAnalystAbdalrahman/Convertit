@@ -53,7 +53,8 @@ export function advance(state: JobState, event: ConvertEvent): JobState {
   const { name } = state;
   switch (event.kind) {
     case 'started':
-      return { stage: 'converting', name, fraction: 0 };
+      // Stays indeterminate until FFmpeg reports how far it got.
+      return { stage: 'converting', name, fraction: null };
     case 'progress':
       return { stage: 'converting', name, fraction: event.fraction };
     case 'validating':

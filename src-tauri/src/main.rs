@@ -501,7 +501,9 @@ fn explorer_target(path: &std::path::Path) -> Option<String> {
     let bytes = plain.as_bytes();
     let drive =
         bytes.len() > 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes[2] == b'\\';
-    (drive && !plain.contains('"')).then(|| plain.to_string())
+    // A quote would end Explorer's quoted argument early; a trailing backslash would escape
+    // the closing quote.
+    (drive && !plain.contains('"') && !plain.ends_with('\\')).then(|| plain.to_string())
 }
 
 #[cfg(not(windows))]
@@ -724,6 +726,9 @@ mod tests {
         assert_eq!(target(r"\\server\share\a.mp3"), None);
         assert_eq!(target(r"\\?\UNC\server\share\a.mp3"), None);
         assert_eq!(target("relative.mp3"), None);
+        assert_eq!(target(r#"C:\a"b\song.mp3"#), None);
+        assert_eq!(target(r"C:\"), None);
+        assert_eq!(target(r"C:\music\"), None);
     }
 
     fn in_convert() -> InputSelection {

@@ -77,12 +77,15 @@ function InputPicker({
   );
   const [details, setDetails] = useState<(FileDetail | undefined)[]>([]);
   const [inspectStatus, setInspectStatus] = useState('');
+  // Set when no file can be read at all, so Convert says why instead of waiting.
+  const [unreadable, setUnreadable] = useState<string | null>(null);
   const inspectRun = useRef(0);
 
   /** Reads the newly chosen files with FFprobe. Updates from an older run are ignored. */
   function inspect(count: number) {
     const run = ++inspectRun.current;
     setDetails([]);
+    setUnreadable(null);
     setInspectStatus(`Reading ${countLabel(count)}…`);
     let read = 0;
     let failed = 0;
@@ -91,6 +94,7 @@ function InputPicker({
       switch (update.kind) {
         case 'engineUnavailable':
           setInspectStatus(`Files could not be read. ${update.message}`);
+          setUnreadable(update.message);
           break;
         case 'file': {
           read += 1;
@@ -120,7 +124,9 @@ function InputPicker({
     });
     invoke('inspect_inputs', { channel }).catch((error) => {
       if (run === inspectRun.current) {
-        setInspectStatus(typeof error === 'string' ? error : 'Files could not be read.');
+        const message = typeof error === 'string' ? error : 'Files could not be read.';
+        setInspectStatus(message);
+        setUnreadable(message);
       }
     });
   }
@@ -225,7 +231,7 @@ function InputPicker({
           })}
         </ol>
       )}
-      <ConvertPanel desktop={desktop} names={names} details={details} />
+      <ConvertPanel desktop={desktop} names={names} details={details} unreadable={unreadable} />
     </section>
   );
 }

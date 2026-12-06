@@ -74,10 +74,8 @@ test('the chosen preset and track are checked before Convert is enabled', () => 
 });
 
 test('a running job shows progress, can be cancelled and reports its ending', async () => {
-  let finish: () => void = () => {};
-  invoke.mockImplementation((command: string) =>
-    command === 'start_conversion' ? new Promise<void>((resolve) => (finish = resolve)) : Promise.resolve(true),
-  );
+  // Rust answers Start as soon as it has claimed the job; the job then reports on the channel.
+  invoke.mockResolvedValue(true);
   render();
   await act(async () => button('Convert')!.click());
   assert.deepEqual(invoke.mock.calls[0][1], {
@@ -95,7 +93,6 @@ test('a running job shows progress, can be cancelled and reports its ending', as
   assert.strictEqual(invoke.mock.calls[1][0], 'cancel_conversion');
   assert.strictEqual(status(), 'Cancelling…');
   act(() => sent!({ kind: 'cancelled', cleaned: true }));
-  await act(async () => finish());
   assert.strictEqual(status(), 'Conversion cancelled. No output was kept.');
   assert.strictEqual(button('Show in folder'), undefined);
   assert.ok(button('Convert'));
@@ -122,4 +119,83 @@ test('files that are still being read cannot be converted', () => {
   render([undefined]);
   assert.ok(button('Convert')?.disabled);
   assert.include(container.textContent, 'Wait until this file has been read.');
+});
+
+const oneTrack: FileDetail = {
+  summary: {
+    container: 'mov',
+    durationSeconds: null,
+    hasVideo: true,
+    audio: [{ index: 1, codec: 'aac', channels: 2, language: null }],
+  },
+};
+
+function choose(select: HTMLSelectElement, value: string) {
+  act(() => {
+    select.value = value;
+    select.dispatchEvent(new Event('change', { bubbles: true }));
+  });
+}
+
+test('the chosen file is sent, and a new selection starts again at its first file and track', async () => {
+  invoke.mockResolvedValue(undefined);
+  const names = ['a.mp4', 'b.mp4'];
+  act(() => root.render(<ConvertPanel desktop names={names} details={[oneTrack, twoTracks]} />));
+  const [file] = container.querySelectorAll('select');
+  choose(file, '1');
+  choose(container.querySelectorAll('select')[1], '2');
+  await act(async () => button('Convert')!.click());
+  assert.include(invoke.mock.calls[0][1], { index: 1, track: 2 });
+  act(() => sent!({ kind: 'failed', message: 'The folder is read-only.', cleaned: true }));
+
+  const next = ['c.mp4', 'd.mp4'];
+  act(() => root.render(<ConvertPanel desktop names={next} details={[twoTracks, twoTracks]} />));
+  assert.strictEqual(container.querySelectorAll('select')[0].value, '0');
+  assert.strictEqual(container.querySelectorAll('select')[1].value, '1');
+});
+
+test('a Cancel clicked before Rust answers Start is sent once it has', async () => {
+  let answer: () => void = () => {};
+  invoke.mockImplementation((command: string) =>
+    command === 'start_conversion' ? new Promise<void>((resolve) => (answer = resolve)) : Promise.resolve(true),
+  );
+  render();
+  act(() => button('Convert')!.click());
+  act(() => button('Cancel')!.click());
+  assert.strictEqual(status(), 'Cancelling…');
+  assert.deepEqual(
+    invoke.mock.calls.map((call) => call[0]),
+    ['start_conversion'],
+  );
+  await act(async () => answer());
+  assert.deepEqual(
+    invoke.mock.calls.map((call) => call[0]),
+    ['start_conversion', 'cancel_conversion'],
+  );
+});
+
+test('an unknown length shows an indeterminate bar, and a failure says why', async () => {
+  invoke.mockResolvedValue(undefined);
+  render([oneTrack]);
+  await act(async () => button('Convert')!.click());
+  act(() => sent!({ kind: 'started', track: 1 }));
+  assert.isFalse(container.querySelector('progress')!.hasAttribute('value'));
+  assert.strictEqual(status(), 'Converting clip.mp4…');
+  act(() => sent!({ kind: 'failed', message: 'The folder is read-only.', cleaned: true }));
+  assert.strictEqual(status(), 'The folder is read-only.');
+  assert.strictEqual(button('Show in folder'), undefined);
+});
+
+test('files without audio, or that cannot be read at all, say why Convert is off', () => {
+  const silent: FileDetail = { summary: { ...oneTrack.summary, audio: [] } };
+  render([silent]);
+  assert.ok(button('Convert')?.disabled);
+  assert.include(container.textContent, 'no audio track');
+  act(() =>
+    root.render(
+      <ConvertPanel desktop names={['x.mp4']} details={[]} unreadable="FFprobe is missing." />,
+    ),
+  );
+  assert.ok(button('Convert')?.disabled);
+  assert.include(container.textContent, 'FFprobe is missing.');
 });

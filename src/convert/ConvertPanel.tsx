@@ -21,10 +21,13 @@ export function ConvertPanel({
   desktop,
   names,
   details,
+  unreadable = null,
 }: {
   desktop: boolean;
   names: string[];
   details: (FileDetail | undefined)[];
+  /** Why no chosen file can be read, when that is known. */
+  unreadable?: string | null;
 }) {
   const id = useId();
   const [fileIndex, setFileIndex] = useState(0);
@@ -34,9 +37,23 @@ export function ConvertPanel({
   const [cancelling, setCancelling] = useState(false);
   const [notice, setNotice] = useState('');
   const run = useRef(0);
+  // Set while start_conversion has not answered: a Cancel then waits for it, because Rust
+  // claims the job only when that call runs.
+  const startPending = useRef(false);
+  const cancelWanted = useRef(false);
+
+  // A new selection starts again at its first file and that file's first track. A running
+  // job keeps going: the panel is not remounted.
+  const selection = names.join('\n');
+  const [shownSelection, setShownSelection] = useState(selection);
+  if (selection !== shownSelection) {
+    setShownSelection(selection);
+    setFileIndex(0);
+    setTrack(null);
+  }
 
   const index = fileIndex < names.length ? fileIndex : 0;
-  const detail = details[index];
+  const detail = details[index] ?? (unreadable ? { error: unreadable } : undefined);
   const tracks = detail && 'summary' in detail ? detail.summary.audio : [];
   const chosenTrack = tracks.some((item) => item.index === track) ? track : (tracks[0]?.index ?? null);
   const reason = blocker(detail, preset, chosenTrack);
@@ -52,6 +69,8 @@ export function ConvertPanel({
     const channel = new Channel<ConvertEvent>((event) => {
       if (current === run.current) setJob((state) => advance(state, event));
     });
+    startPending.current = true;
+    cancelWanted.current = false;
     try {
       await invoke('start_conversion', { index, preset, track: chosenTrack, channel });
     } catch (error) {
@@ -63,20 +82,32 @@ export function ConvertPanel({
         saved: null,
         message: errorText(error, 'The conversion could not start.'),
       });
+      return;
+    } finally {
+      startPending.current = false;
     }
+    if (cancelWanted.current && current === run.current) void sendCancel(current);
   }
 
-  async function cancel() {
-    setCancelling(true);
+  async function sendCancel(current: number) {
     try {
       await invoke<boolean>('cancel_conversion');
     } catch (error) {
+      if (current !== run.current) return;
       setCancelling(false);
       setNotice(errorText(error, 'The conversion could not be cancelled.'));
     }
   }
 
+  function cancel() {
+    // Acknowledged at once; sent as soon as Rust has the job.
+    setCancelling(true);
+    if (startPending.current) cancelWanted.current = true;
+    else void sendCancel(run.current);
+  }
+
   async function showOutput() {
+    setNotice('');
     try {
       await invoke('show_conversion_output');
     } catch (error) {
@@ -147,7 +178,7 @@ export function ConvertPanel({
 
       <div className="row">
         {running ? (
-          <button type="button" className="btn" disabled={cancelling} onClick={() => void cancel()}>
+          <button type="button" className="btn" disabled={cancelling} onClick={cancel}>
             {cancelling ? 'Cancelling…' : 'Cancel'}
           </button>
         ) : (
@@ -180,7 +211,9 @@ export function ConvertPanel({
           Show in folder
         </button>
       )}
-      {notice && <p className="warning">{notice}</p>}
+      <p role="alert" className="warning" hidden={!notice}>
+        {notice}
+      </p>
     </section>
   );
 }
