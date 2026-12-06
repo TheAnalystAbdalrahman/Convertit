@@ -15,12 +15,12 @@ Convert · Compress · Merge · Split · Rename
 
 ## Why
 
-Converting, shrinking and renaming files shouldn't need a subscription, an account or an upload to someone else's server. Convertit is a free desktop app being built to do this everyday file work on your own computer. Today you can turn the audio in an MP4 into an MP3 or M4A file, and rename many files at once with undo. Images, PDFs, video and large batches are still being built. It is the first in a series of free, open-source apps built to replace software people are used to paying for every month.
+Converting, shrinking and renaming files shouldn't need a subscription, an account or an upload to someone else's server. Convertit is a free desktop app being built to do this everyday file work on your own computer. Today you can turn the audio in an MP4 into an MP3 or M4A file, and rename many files at once with undo. Images, PDFs, video and large batches are still being built. It is the first in a series of free apps, with their source public on GitHub, built to replace software people are used to paying for every month.
 
 ## Principles
 
 - **Offline.** No account, no upload, no telemetry. Your files never leave your computer.
-- **Safe.** Convert never changes the original: it saves a new file next to it and never replaces an existing file. Rename changes only the names of the files you chose, never takes the name of a file outside that batch, and can undo its last batch.
+- **Safe.** Convert never changes the original: it saves a new file next to it and never replaces an existing file. Rename changes only the names of the files you chose, never takes the name of a file outside that batch, and can undo its last batch, leaving alone any file edited or moved since.
 - **One workflow.** Five tools designed to share the same steps: choose files, preview, run, check the result.
 - **Free and open.** No price and no subscription. The source is public on GitHub.
 
@@ -29,7 +29,7 @@ Converting, shrinking and renaming files shouldn't need a subscription, an accou
 **Version 0.1.0 · in development.** The desktop app opens with its Convert, Compress, Merge, Split and Rename sections.
 
 - **Convert.** Choose or drop MP4, M4A or WAV files and see each one's length and tracks. Then turn its audio into MP3, or copy AAC audio into M4A, with progress, Cancel and Show in folder.
-- **Rename.** Preview every new name, then rename the files and undo the last rename if you change your mind.
+- **Rename.** Preview every new name, then rename the files and undo the last rename if you change your mind. Undo leaves alone any file edited or moved since.
 
 Compress, Merge and Split don't do anything yet.
 
