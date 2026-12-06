@@ -118,19 +118,17 @@ function contrastProblems(text: string, classLists: string[][] = []): string[] {
     const decorative = rule.selectors.every((selector) => selector.includes('::'));
     const foreground = colourOf(rule, 'color');
     const background = [...colourOf(rule, 'background'), ...colourOf(rule, 'background-color')];
-    for (const name of ['outline', 'outline-color']) {
-      const value = rule.declarations.get(name)?.toLowerCase();
-      if (value === undefined) continue;
-      const given = colourOf(rule, name);
-      given.forEach((each) => outlines.push([each, where]));
-      // A style with no colour draws the outline in the text colour.
-      const styled =
-        name === 'outline' && /\b(solid|dashed|dotted|double|groove|ridge|inset|outset|auto)\b/.test(value);
-      const system = coloursIn(value, properties).includes(null);
-      if (styled && given.length === 0 && !system) {
-        currentOutlines.push([foreground, where]);
-      }
-    }
+    const outlineValues = ['outline', 'outline-color']
+      .map((name) => rule.declarations.get(name))
+      .filter((value) => value !== undefined);
+    const given = [...colourOf(rule, 'outline'), ...colourOf(rule, 'outline-color')];
+    given.forEach((each) => outlines.push([each, where]));
+    // A style with no colour, in the shorthand or in outline-style, draws the outline in the text
+    // colour.
+    const style = `${rule.declarations.get('outline') ?? ''} ${rule.declarations.get('outline-style') ?? ''}`;
+    const styled = /\b(solid|dashed|dotted|double|groove|ridge|inset|outset|auto)\b/i.test(style);
+    const system = outlineValues.some((value) => coloursIn(value, properties).includes(null));
+    if (styled && given.length === 0 && !system) currentOutlines.push([foreground, where]);
     if (decorative) continue;
     // What the root sets, everything inherits.
     const inherited = rule.selectors.some((selector) => [':root', 'html', 'body'].includes(selector));
@@ -165,13 +163,16 @@ function contrastProblems(text: string, classLists: string[][] = []): string[] {
       const applied = matching
         .filter((match) => match.state === '' || match.state === state)
         .sort((a, b) => a.specificity - b.specificity || a.rule.order - b.rule.order);
-      const last = (names: string[]) =>
-        applied.reduce<string[] | null>((found, { rule }) => {
+      // The colours the winning declaration gives; a transparent background shows what is behind.
+      const last = (names: string[], behind: Set<string>) =>
+        applied.reduce<Iterable<string> | null>((found, { rule }) => {
           const given = names.flatMap((name) => (rule.declarations.has(name) ? colourOf(rule, name) : []));
-          return given.length > 0 ? given : found;
+          if (given.length > 0) return given;
+          const clear = names.some((name) => /\btransparent\b/i.test(rule.declarations.get(name) ?? ''));
+          return clear ? behind : found;
         }, null);
-      const front = last(['color']);
-      const back = last(['background', 'background-color']);
+      const front = last(['color'], texts);
+      const back = last(['background', 'background-color'], backgrounds);
       if (front === null && back === null) continue;
       const where = `.${list.join('.')}${state}`;
       for (const each of front ?? texts) for (const behind of back ?? backgrounds) pairs.push([each, behind, where]);
@@ -192,16 +193,14 @@ function contrastProblems(text: string, classLists: string[][] = []): string[] {
 
 const ROOT = ':root { --ink: #000; --sky: #dceeff; --blue: #4da2ff; color: var(--ink); background: var(--sky); }';
 
-/** The class lists the components render with more than one class, such as `btn btn-quiet`. */
+/** The class lists the components render, such as `btn` and `btn btn-quiet`. */
 const CLASS_LISTS = [
   ...new Set(
     Object.values(import.meta.glob<string>('./**/*.tsx', { query: '?raw', import: 'default', eager: true })).flatMap(
       (source) => [...source.matchAll(/className="([^"]+)"/g)].map(([, names]) => names.trim()),
     ),
   ),
-]
-  .map((names) => names.split(/\s+/))
-  .filter((names) => names.length > 1);
+].map((names) => names.split(/\s+/));
 
 test('the stylesheet meets WCAG AA contrast for text and focus rings', () => {
   const rules = rulesOf(css);
@@ -226,9 +225,23 @@ test('classes rendered together are checked with the colours that win the cascad
     ),
     ['.btn.btn-quiet:disabled: text #999999 on #e9e9e9 is 2.35:1, below 4.5:1'],
   );
+  // A state of a single class is checked too: white text on a hover that turns white.
+  assert.deepEqual(contrastProblems(`${buttons} .btn:hover { background: #fff; }`, [['btn']]), [
+    '.btn:hover: text #ffffff on #ffffff is 1.00:1, below 4.5:1',
+  ]);
+  // A transparent background shows what is behind, so white text is checked against the page.
+  assert.deepEqual(contrastProblems(`${buttons} .btn-quiet { background: transparent; }`, [['btn', 'btn-quiet']]), [
+    '.btn.btn-quiet: text #ffffff on #dceeff is 1.19:1, below 4.5:1',
+  ]);
 });
 
 test('an outline in the text colour is checked in that colour', () => {
+  assert.deepEqual(
+    contrastProblems(
+      `${ROOT} .zone:focus { color: #4da2ff; background: #000; outline-style: solid; outline-width: 3px; }`,
+    ),
+    ['.zone:focus: outline #4da2ff on #dceeff is 2.23:1, below 3:1'],
+  );
   assert.deepEqual(contrastProblems(`${ROOT} .pill { color: #4da2ff; background: #000; outline: 3px solid; }`), [
     '.pill: outline #4da2ff on #dceeff is 2.23:1, below 3:1',
   ]);
