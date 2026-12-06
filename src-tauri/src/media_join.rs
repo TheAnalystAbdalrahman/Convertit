@@ -1,0 +1,482 @@
+//! Tells whether media files can be joined end to end without re-encoding (#30).
+//!
+//! Everything here is pure. Files can be joined by stream copy only when each has the same
+//! audio and video streams, in the same order, with the same encoding parameters: codec,
+//! profile, sample rate, channels, picture size and format, frame rate, time base and the
+//! codec's setup data (extradata). Only codecs that these parameters describe fully are
+//! joined: for others, such as ADPCM codecs whose coded sample size follows the bit rate,
+//! equal parameters do not mean one decoder setup reads every file. Anything else is
+//! explained before work starts; nothing is re-encoded. Subtitles, data streams and cover
+//! pictures are left out.
+
+use std::fmt;
+
+use crate::media_probe::{MediaInfo, Ratio, StreamInfo, StreamKind};
+
+/// The most files one join takes.
+pub const MAX_JOIN_FILES: usize = 100;
+
+/// Audio codecs, by FFprobe name, whose streams the compared parameters describe fully:
+/// their setup data holds the rest (AAC, ALAC, Opus), each frame describes itself (MP3,
+/// AC-3, E-AC-3), or the codec name fixes the sample format (PCM).
+const JOINABLE_AUDIO: &[&str] = &[
+    "aac",
+    "alac",
+    "opus",
+    "mp3",
+    "ac3",
+    "eac3",
+    "pcm_u8",
+    "pcm_s16le",
+    "pcm_s16be",
+    "pcm_s24le",
+    "pcm_s24be",
+    "pcm_s32le",
+    "pcm_s32be",
+    "pcm_f32le",
+    "pcm_f32be",
+    "pcm_f64le",
+    "pcm_f64be",
+];
+
+/// Video codecs whose setup data (parameter sets or decoder configuration) and compared
+/// parameters describe their streams fully.
+const JOINABLE_VIDEO: &[&str] = &["h264", "hevc", "av1", "vp9", "mpeg4"];
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum JoinError {
+    TooFew,
+    TooMany,
+    /// The file has neither audio nor video to join.
+    NothingToJoin {
+        file: String,
+    },
+    /// `file` has a stream in a codec, `codec`, that is not joined without re-encoding.
+    Unsupported {
+        file: String,
+        kind: &'static str,
+        codec: String,
+    },
+    /// `file` differs from the first file, `first`, in `what`.
+    Mismatch {
+        file: String,
+        first: String,
+        what: String,
+    },
+}
+
+impl fmt::Display for JoinError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::TooFew => f.write_str("Choose at least two files to merge."),
+            Self::TooMany => write!(f, "Up to {MAX_JOIN_FILES} files can be merged at once."),
+            Self::NothingToJoin { file } => {
+                write!(f, "{file} has no audio or video to merge.")
+            }
+            Self::Unsupported { file, kind, codec } => write!(
+                f,
+                "{file} cannot be merged without re-encoding: Convertit does not merge {codec} {kind}."
+            ),
+            Self::Mismatch { file, first, what } => write!(
+                f,
+                "{file} cannot be merged with {first} without re-encoding: {what}"
+            ),
+        }
+    }
+}
+
+/// The streams a join copies, in order: audio and video, without cover pictures.
+pub fn joined_streams(info: &MediaInfo) -> Vec<&StreamInfo> {
+    info.streams
+        .iter()
+        .filter(|stream| match stream.kind {
+            StreamKind::Audio => true,
+            StreamKind::Video => !stream.details.attached_picture,
+            _ => false,
+        })
+        .collect()
+}
+
+fn kind_name(kind: StreamKind) -> &'static str {
+    match kind {
+        StreamKind::Video => "video",
+        _ => "audio",
+    }
+}
+
+fn layout(streams: &[&StreamInfo]) -> String {
+    let count = |kind| streams.iter().filter(|stream| stream.kind == kind).count();
+    let part = |n: usize, one: &str| match n {
+        0 => format!("no {one}"),
+        1 => format!("1 {one} track"),
+        n => format!("{n} {one} tracks"),
+    };
+    format!(
+        "{} and {}",
+        part(count(StreamKind::Video), "video"),
+        part(count(StreamKind::Audio), "audio")
+    )
+}
+
+fn ratio(value: Option<Ratio>) -> String {
+    value.map_or_else(|| "unknown".into(), |r| format!("{}/{}", r.num, r.den))
+}
+
+fn text(value: Option<&str>) -> String {
+    value.unwrap_or("unknown").to_string()
+}
+
+fn number(value: Option<u32>) -> String {
+    value.map_or_else(|| "unknown".into(), |n| n.to_string())
+}
+
+/// The first way `stream` differs from `first`, as "its X is A, not B.".
+fn difference(stream: &StreamInfo, first: &StreamInfo) -> Option<String> {
+    let kind = kind_name(first.kind);
+    let (a, b) = (&stream.details, &first.details);
+    let differs = |what: &str, found: String, expected: String| {
+        (found != expected).then(|| format!("its {kind} {what} is {found}, not {expected}."))
+    };
+    let upper = |codec: Option<&str>| text(codec).to_uppercase();
+    differs(
+        "format",
+        upper(stream.codec.as_deref()),
+        upper(first.codec.as_deref()),
+    )
+    .or_else(|| {
+        differs(
+            "profile",
+            text(a.profile.as_deref()),
+            text(b.profile.as_deref()),
+        )
+    })
+    .or_else(|| {
+        differs(
+            "sample rate",
+            format!("{} Hz", number(a.sample_rate)),
+            format!("{} Hz", number(b.sample_rate)),
+        )
+    })
+    .or_else(|| {
+        differs(
+            "channel count",
+            number(stream.channels),
+            number(first.channels),
+        )
+    })
+    .or_else(|| {
+        differs(
+            "channel layout",
+            text(a.channel_layout.as_deref()),
+            text(b.channel_layout.as_deref()),
+        )
+    })
+    .or_else(|| {
+        differs(
+            "picture size",
+            format!("{}×{}", number(a.width), number(a.height)),
+            format!("{}×{}", number(b.width), number(b.height)),
+        )
+    })
+    .or_else(|| {
+        differs(
+            "pixel format",
+            text(a.pixel_format.as_deref()),
+            text(b.pixel_format.as_deref()),
+        )
+    })
+    .or_else(|| {
+        differs(
+            "pixel shape",
+            ratio(a.sample_aspect_ratio),
+            ratio(b.sample_aspect_ratio),
+        )
+    })
+    .or_else(|| differs("frame rate", ratio(a.frame_rate), ratio(b.frame_rate)))
+    .or_else(|| differs("time base", ratio(a.time_base), ratio(b.time_base)))
+    .or_else(|| {
+        // Setup data whose hash is unknown cannot be shown to match.
+        let unknown = a.extradata_size > 0 && a.extradata_hash.is_none();
+        (unknown || a.extradata_size != b.extradata_size || a.extradata_hash != b.extradata_hash)
+            .then(|| format!("its {kind} was encoded with different settings."))
+    })
+}
+
+/// Whether the `files` (name and FFprobe details, in join order) can be joined by stream
+/// copy, and if not, why, naming the first file that differs.
+pub fn check(files: &[(&str, &MediaInfo)]) -> Result<(), JoinError> {
+    if files.len() < 2 {
+        return Err(JoinError::TooFew);
+    }
+    if files.len() > MAX_JOIN_FILES {
+        return Err(JoinError::TooMany);
+    }
+    let (first_name, first_info) = files[0];
+    let first = joined_streams(first_info);
+    for (name, info) in files {
+        let streams = joined_streams(info);
+        if streams.is_empty() {
+            return Err(JoinError::NothingToJoin {
+                file: (*name).into(),
+            });
+        }
+        for stream in streams {
+            let codec = stream.codec.as_deref().unwrap_or("unknown");
+            let joinable = match stream.kind {
+                StreamKind::Video => JOINABLE_VIDEO,
+                _ => JOINABLE_AUDIO,
+            };
+            if !joinable.contains(&codec) {
+                return Err(JoinError::Unsupported {
+                    file: (*name).into(),
+                    kind: kind_name(stream.kind),
+                    codec: codec.to_uppercase(),
+                });
+            }
+        }
+    }
+    for (name, info) in &files[1..] {
+        let streams = joined_streams(info);
+        let mismatch = |what: String| JoinError::Mismatch {
+            file: (*name).into(),
+            first: first_name.into(),
+            what,
+        };
+        let kinds = |streams: &[&StreamInfo]| streams.iter().map(|s| s.kind).collect::<Vec<_>>();
+        if kinds(&streams) != kinds(&first) {
+            return Err(mismatch(format!(
+                "it has {}, not {}.",
+                layout(&streams),
+                layout(&first)
+            )));
+        }
+        for (stream, expected) in streams.iter().zip(&first) {
+            if let Some(what) = difference(stream, expected) {
+                return Err(mismatch(what));
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::media_probe::StreamDetails;
+
+    fn audio(codec: &str, rate: u32, channels: u32) -> StreamInfo {
+        StreamInfo {
+            index: 0,
+            kind: StreamKind::Audio,
+            codec: Some(codec.into()),
+            channels: Some(channels),
+            language: None,
+            duration_seconds: None,
+            details: StreamDetails {
+                profile: Some("LC".into()),
+                sample_rate: Some(rate),
+                channel_layout: Some(if channels == 1 { "mono" } else { "stereo" }.into()),
+                time_base: Some(Ratio { num: 1, den: rate }),
+                extradata_size: 5,
+                extradata_hash: Some(format!("SHA256:{codec}{rate}{channels}")),
+                ..StreamDetails::default()
+            },
+        }
+    }
+
+    fn video(width: u32, height: u32) -> StreamInfo {
+        StreamInfo {
+            index: 0,
+            kind: StreamKind::Video,
+            codec: Some("h264".into()),
+            channels: None,
+            language: None,
+            duration_seconds: None,
+            details: StreamDetails {
+                profile: Some("High".into()),
+                width: Some(width),
+                height: Some(height),
+                pixel_format: Some("yuv420p".into()),
+                sample_aspect_ratio: Some(Ratio { num: 1, den: 1 }),
+                frame_rate: Some(Ratio { num: 30, den: 1 }),
+                time_base: Some(Ratio {
+                    num: 1,
+                    den: 15_360,
+                }),
+                extradata_size: 40,
+                extradata_hash: Some(format!("SHA256:h264{width}")),
+                ..StreamDetails::default()
+            },
+        }
+    }
+
+    fn media(seconds: f64, streams: Vec<StreamInfo>) -> MediaInfo {
+        let streams = streams
+            .into_iter()
+            .enumerate()
+            .map(|(index, stream)| StreamInfo {
+                index: index as u32,
+                ..stream
+            })
+            .collect();
+        MediaInfo {
+            container: "mov,mp4,m4a,3gp,3g2,mj2".into(),
+            duration_seconds: Some(seconds),
+            streams,
+        }
+    }
+
+    #[test]
+    fn matching_files_can_be_joined() {
+        let a = media(10.0, vec![video(1280, 720), audio("aac", 48_000, 2)]);
+        let b = media(5.0, vec![video(1280, 720), audio("aac", 48_000, 2)]);
+        assert_eq!(
+            check(&[("a.mp4", &a), ("b.mp4", &b), ("c.mp4", &a)]),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn each_difference_is_named() {
+        let first = media(1.0, vec![video(1280, 720), audio("aac", 48_000, 2)]);
+        let join = |other: &MediaInfo| check(&[("first.mp4", &first), ("other.mp4", other)]);
+        let reason = |other: MediaInfo| join(&other).unwrap_err().to_string();
+        let changed = |change: &dyn Fn(&mut StreamInfo), at: usize| {
+            let mut other = first.clone();
+            change(&mut other.streams[at]);
+            reason(other)
+        };
+        assert_eq!(
+            reason(media(1.0, vec![audio("aac", 48_000, 2)])),
+            "other.mp4 cannot be merged with first.mp4 without re-encoding: it has no video and \
+             1 audio track, not 1 video track and 1 audio track."
+        );
+        assert!(
+            changed(&|s| s.codec = Some("mp3".into()), 1)
+                .ends_with("its audio format is MP3, not AAC.")
+        );
+        assert!(
+            changed(&|s| s.details.sample_rate = Some(44_100), 1)
+                .ends_with("sample rate is 44100 Hz, not 48000 Hz.")
+        );
+        assert!(changed(&|s| s.channels = Some(1), 1).ends_with("channel count is 1, not 2."));
+        assert!(
+            changed(&|s| s.details.width = Some(1920), 0)
+                .ends_with("picture size is 1920×720, not 1280×720.")
+        );
+        assert!(
+            changed(&|s| s.details.pixel_format = Some("yuv444p".into()), 0)
+                .contains("pixel format")
+        );
+        assert!(
+            changed(
+                &|s| s.details.frame_rate = Some(Ratio { num: 25, den: 1 }),
+                0
+            )
+            .ends_with("frame rate is 25/1, not 30/1.")
+        );
+        assert!(
+            changed(
+                &|s| s.details.time_base = Some(Ratio {
+                    num: 1,
+                    den: 90_000
+                }),
+                0
+            )
+            .contains("time base")
+        );
+        assert!(
+            changed(&|s| s.details.profile = Some("Main".into()), 0)
+                .contains("profile is Main, not High")
+        );
+        assert!(
+            changed(
+                &|s| s.details.extradata_hash = Some("SHA256:other".into()),
+                0
+            )
+            .ends_with("its video was encoded with different settings.")
+        );
+        assert!(
+            changed(&|s| s.details.extradata_size = 6, 1)
+                .ends_with("its audio was encoded with different settings.")
+        );
+        // Setup data whose hash is unknown cannot be shown to match, even on both sides.
+        let mut unknown = first.clone();
+        unknown.streams[1].details.extradata_hash = None;
+        assert!(check(&[("a.mp4", &unknown), ("b.mp4", &unknown)]).is_err());
+        // Streams without setup data, such as PCM in WAV, match.
+        let pcm = |rate| {
+            let mut stream = audio("pcm_s16le", rate, 2);
+            stream.details.extradata_size = 0;
+            stream.details.extradata_hash = None;
+            media(1.0, vec![stream])
+        };
+        assert_eq!(
+            check(&[("a.wav", &pcm(44_100)), ("b.wav", &pcm(44_100))]),
+            Ok(())
+        );
+        assert!(check(&[("a.wav", &pcm(44_100)), ("b.wav", &pcm(48_000))]).is_err());
+    }
+
+    #[test]
+    fn only_codecs_the_parameters_describe_are_joined() {
+        // Two G.726 streams can agree in every parameter and differ in their coded sample
+        // size, which follows the bit rate FFprobe does not compare.
+        let g726 = media(1.0, vec![audio("adpcm_g726", 8_000, 1)]);
+        assert_eq!(
+            check(&[("first.wav", &g726), ("second.wav", &g726)])
+                .unwrap_err()
+                .to_string(),
+            "first.wav cannot be merged without re-encoding: Convertit does not merge \
+             ADPCM_G726 audio."
+        );
+        let mut mjpeg = video(640, 480);
+        mjpeg.codec = Some("mjpeg".into());
+        let motion = media(1.0, vec![mjpeg]);
+        let a = media(1.0, vec![video(640, 480)]);
+        assert_eq!(
+            check(&[("a.mp4", &a), ("b.mp4", &motion)]),
+            Err(JoinError::Unsupported {
+                file: "b.mp4".into(),
+                kind: "video",
+                codec: "MJPEG".into()
+            })
+        );
+        let mut nameless = audio("aac", 48_000, 2);
+        nameless.codec = None;
+        let nameless = media(1.0, vec![nameless]);
+        assert!(check(&[("a.m4a", &nameless), ("b.m4a", &nameless)]).is_err());
+        for codec in ["aac", "mp3", "alac", "pcm_s16le", "pcm_f32le"] {
+            let file = media(1.0, vec![audio(codec, 48_000, 2)]);
+            assert_eq!(check(&[("a", &file), ("b", &file)]), Ok(()), "{codec}");
+        }
+    }
+
+    #[test]
+    fn cover_pictures_subtitles_and_data_are_left_out() {
+        let mut cover = video(600, 600);
+        cover.codec = Some("mjpeg".into());
+        cover.details.attached_picture = true;
+        let mut subtitle = audio("mov_text", 0, 0);
+        subtitle.kind = StreamKind::Subtitle;
+        let a = media(3.0, vec![audio("aac", 44_100, 2), cover]);
+        let b = media(3.0, vec![subtitle, audio("aac", 44_100, 2)]);
+        assert_eq!(joined_streams(&a).len(), 1);
+        assert_eq!(check(&[("a.m4a", &a), ("b.m4a", &b)]), Ok(()));
+    }
+
+    #[test]
+    fn too_few_too_many_and_empty_files_are_refused() {
+        let a = media(1.0, vec![audio("aac", 48_000, 2)]);
+        assert_eq!(check(&[("a.m4a", &a)]), Err(JoinError::TooFew));
+        let many: Vec<_> = (0..=MAX_JOIN_FILES).map(|_| ("a.m4a", &a)).collect();
+        assert_eq!(check(&many), Err(JoinError::TooMany));
+        let empty = media(1.0, vec![]);
+        assert_eq!(
+            check(&[("a.m4a", &a), ("empty.m4a", &empty)]),
+            Err(JoinError::NothingToJoin {
+                file: "empty.m4a".into()
+            })
+        );
+    }
+}

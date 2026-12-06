@@ -18,7 +18,10 @@ mod image_convert;
 mod job_history;
 mod job_store;
 mod media_convert;
+// The merge job (#30) uses it next.
 mod media_inspect;
+#[allow(dead_code)]
+mod media_join;
 mod media_probe;
 mod output_file;
 mod output_path;
