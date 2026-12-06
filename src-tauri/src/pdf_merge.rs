@@ -32,6 +32,26 @@ use crate::pdf_engine::PdfEngine;
 use crate::pdf_info::{self, PdfError};
 use crate::pdf_pages::PageSelection;
 
+/// Windows refuses to start a program whose command line holds more than 32,767 UTF-16
+/// units, its terminating null included. Page lists typed page by page can reach that.
+const MAX_COMMAND_LINE: usize = 32_767;
+
+/// Refused when the command line would be too long to start qpdf.
+const TOO_LONG: &str = "The page lists are too long to pass to the PDF engine. Use ranges such as 1-20 instead of listing pages one by one, or merge fewer files at a time.";
+
+/// An upper bound on the length, in UTF-16 units, of the command line Rust builds to run
+/// `program` with `args`: each part in quotes and followed by a space, with the terminating
+/// null. Nothing in these parts needs escaping: none holds a quote (see
+/// [`pdf_info::engine_path`]) or ends in a backslash.
+fn command_line_len(program: &Path, args: &[OsString]) -> usize {
+    use std::os::windows::ffi::OsStrExt;
+    std::iter::once(program.as_os_str())
+        .chain(args.iter().map(OsString::as_os_str))
+        .map(|part| part.encode_wide().count() + 3)
+        .sum::<usize>()
+        + 1
+}
+
 /// Merging copies pages without rendering them; even very large files finish well within
 /// this. stdout stays empty, and qpdf's warnings are short.
 const MERGE_LIMITS: Limits = Limits {
@@ -160,6 +180,9 @@ pub fn run(
         Ok(args) => args,
         Err(error) => return convert_job::discard(reserved, cancel, error.to_string()),
     };
+    if command_line_len(&qpdf.qpdf(), &args) > MAX_COMMAND_LINE {
+        return convert_job::discard(reserved, cancel, TOO_LONG.into());
+    }
 
     report(JobUpdate::Merging);
     let run = engine_process::run_engine_watched(
@@ -306,6 +329,45 @@ mod tests {
             &mut |update| updates.push(update),
         );
         (end, updates)
+    }
+
+    #[test]
+    fn command_lines_are_measured_with_quotes_and_spaces() {
+        let args: Vec<OsString> = vec!["--range=1".into(), "ü".into()];
+        // 8, 9 and 1 units, each with quotes and a space, then a null.
+        assert_eq!(
+            command_line_len(Path::new(r"C:\q.exe"), &args),
+            11 + 12 + 4 + 1
+        );
+    }
+
+    #[test]
+    fn real_engine_refuses_a_command_line_windows_cannot_start() {
+        let Some(engine) = test_pdf::engine() else {
+            return;
+        };
+        let temp = TempDir::new("merge-long");
+        let one = temp.0.join("one.pdf");
+        fs::write(&one, test_pdf::build(1, true)).unwrap();
+        // Valid selections, 999 bytes each, but over 34,000 units together.
+        let ones = vec!["1,".repeat(499) + "1"; 34];
+        let pages: Vec<&str> = ones.iter().map(String::as_str).collect();
+        let (end, updates) = merge_pages(
+            &engine,
+            &vec![one.clone(); 34],
+            &pages,
+            &AtomicBool::new(false),
+        );
+        assert_eq!(
+            end,
+            JobEnd::Failed {
+                message: TOO_LONG.into(),
+                cleaned: true
+            }
+        );
+        assert!(updates.is_empty());
+        assert!(leftovers(&temp.0).is_empty());
+        assert_eq!(fs::read_dir(&temp.0).unwrap().count(), 1);
     }
 
     #[test]
