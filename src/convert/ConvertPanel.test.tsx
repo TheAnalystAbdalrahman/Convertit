@@ -336,11 +336,44 @@ test('a thousand files render only the rows in view', async () => {
   assert.isAtMost(shown().length, 20);
   assert.strictEqual(shown()[0].getAttribute('aria-setsize'), '1000');
   act(() => {
-    list.scrollTop = 999 * 52;
+    list.scrollTop = 999 * 64;
     list.dispatchEvent(new Event('scroll'));
   });
   assert.isAtMost(shown().length, 20);
   assert.strictEqual(shown().at(-1)?.getAttribute('aria-posinset'), '1000');
   item({ kind: 'finished', name: 'clip 999.mp3' }, 999);
   assert.include(shown().at(-1)?.textContent, 'Saved clip 999.mp3');
+});
+
+test('before converting, files that will be skipped are listed with the reason', () => {
+  const opus: FileDetail = {
+    summary: { ...oneTrack.summary, audio: [{ index: 1, codec: 'opus', channels: 2, language: null }] },
+  };
+  const names = ['talk.mp4', 'song.mp4'];
+  act(() => root.render(<ConvertPanel desktop generation={1} names={names} details={[opus, opus]} />));
+  // Every file can become MP3: nothing to explain.
+  assert.strictEqual(container.querySelector('.virtual-list'), null);
+  act(() => container.querySelector<HTMLInputElement>('input[value="m4aCopy"]')!.click());
+  assert.ok(button('Convert')?.disabled);
+  const list = container.querySelector('.virtual-list')!;
+  assert.strictEqual(list.getAttribute('aria-label'), 'Files to convert');
+  const details = [...list.querySelectorAll('.file-detail')];
+  assert.strictEqual(details.length, 2);
+  assert.include(details[0].textContent, 'not AAC');
+  assert.strictEqual(details[0].getAttribute('title'), details[0].textContent);
+  assert.strictEqual(list.querySelectorAll('button').length, 0, 'nothing to cancel or show yet');
+});
+
+test('a finished batch stays until the choices change', async () => {
+  answer({ start_batch: () => 1 });
+  const names = ['a.mp4', 'quiet.mp4'];
+  act(() => root.render(<ConvertPanel desktop generation={1} names={names} details={[oneTrack, silent]} />));
+  assert.include(container.querySelector('.virtual-list li')?.textContent, 'Will be converted');
+  await act(async () => button('Convert')!.click());
+  item({ kind: 'finished', name: 'a.mp3' });
+  done();
+  assert.include(container.querySelector('.virtual-list li')?.textContent, 'Saved a.mp3');
+  act(() => container.querySelector<HTMLInputElement>('input[value="m4aCopy"]')!.click());
+  assert.include(container.querySelector('.virtual-list li')?.textContent, 'Will be converted');
+  assert.strictEqual(status(), '');
 });

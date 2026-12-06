@@ -519,11 +519,20 @@ button {
   border-bottom: 1px solid rgb(0 0 0 / 12%);
 }
 
-.queue-row .file-name,
-.queue-row .file-detail {
+.queue-row .file-name {
   overflow: hidden;
   white-space: nowrap;
   text-overflow: ellipsis;
+}
+
+/* Two lines fit most reasons; the full text is in the title and the job history. */
+.queue-row .file-detail {
+  display: -webkit-box;
+  overflow: hidden;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  line-clamp: 2;
+  line-height: 1.2;
 }
 
 .queue-row > button {

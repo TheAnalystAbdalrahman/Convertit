@@ -6,7 +6,7 @@ import { blocker, PRESETS, type Preset } from './job';
 import { applyEvent, type BatchEvent, batchStatus, isActive, planBatch, type Row, rowStatus } from './queue';
 import { VirtualList } from './VirtualList';
 
-const ROW_HEIGHT = 52;
+const ROW_HEIGHT = 64;
 const LIST_HEIGHT = ROW_HEIGHT * 6;
 
 interface Limits {
@@ -87,6 +87,7 @@ export function ConvertPanel({
     setShownSelection(selection);
     setFileIndex(0);
     setTracks(new Map());
+    if (batch?.done) setBatch(null);
   }
 
   const detailOf = (index: number) => details[index] ?? (unreadable ? { error: unreadable } : undefined);
@@ -195,20 +196,33 @@ export function ConvertPanel({
   const reason = names.length === 1 ? blocker(detailOf(0), preset, trackOf(0)) : null;
   const skipped = names.length - ready;
 
+  // Before a batch runs, several files that are not all convertible show what will be
+  // skipped and why. A finished batch stays until the choices change.
+  const preview = !batch && names.length > 1 && skipped > 0;
+  const shown = batch?.rows ?? (preview ? plan.rows : null);
+
   function renderRow(at: number) {
-    const row = batch!.rows[at];
-    const item = row.item;
+    const row = shown![at];
+    const item = batch ? row.item : null;
+    const text =
+      item !== null && stopping.has(item) && isActive(row)
+        ? 'Cancelling…'
+        : !batch && row.state.stage === 'waiting'
+          ? 'Will be converted'
+          : rowStatus(row);
     return (
       <div className="queue-row" data-outcome={row.outcome ?? undefined}>
-        <span className="file-name">{row.name}</span>
-        <span className="file-detail">
-          {item !== null && stopping.has(item) && isActive(row) ? 'Cancelling…' : rowStatus(row)}
+        <span className="file-name" title={row.name}>
+          {row.name}
+        </span>
+        <span className="file-detail" title={text}>
+          {text}
         </span>
         {item !== null && isActive(row) && (
           <button
             type="button"
             className="btn btn-quiet"
-            disabled={batch!.job === null || stopping.has(item) || cancelling}
+            disabled={batch?.job == null || stopping.has(item) || cancelling}
             aria-label={`Cancel ${row.name}`}
             onClick={() => void cancelItem(item)}
           >
@@ -258,7 +272,10 @@ export function ConvertPanel({
                 name={`${id}-preset`}
                 value={item.value}
                 checked={preset === item.value}
-                onChange={() => setPreset(item.value)}
+                onChange={() => {
+                  setPreset(item.value);
+                  if (batch?.done) setBatch(null);
+                }}
               />
               <span>
                 {item.label}
@@ -273,7 +290,10 @@ export function ConvertPanel({
             <select
               value={chosenTrack ?? ''}
               disabled={running}
-              onChange={(event) => setTracks((picked) => new Map(picked).set(index, Number(event.target.value)))}
+              onChange={(event) => {
+                setTracks((picked) => new Map(picked).set(index, Number(event.target.value)));
+                if (batch?.done) setBatch(null);
+              }}
             >
               {fileTracks.map((item, i) => (
                 <option key={item.index} value={item.index}>
@@ -340,12 +360,12 @@ export function ConvertPanel({
       >
         {batch ? (running && cancelling ? 'Cancelling…' : batchStatus(batch.rows, batch.done)) : ''}
       </p>
-      {batch && batch.rows.length > 1 && (
+      {shown && shown.length > 1 && (
         <VirtualList
-          count={batch.rows.length}
+          count={shown.length}
           rowHeight={ROW_HEIGHT}
           height={LIST_HEIGHT}
-          label="Conversion queue"
+          label={batch ? 'Conversion queue' : 'Files to convert'}
           renderRow={renderRow}
         />
       )}
