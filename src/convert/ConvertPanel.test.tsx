@@ -4,13 +4,14 @@ import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, assert, beforeEach, test, vi } from 'vitest';
 import type { FileDetail } from './inspection';
 import type { ConvertEvent } from './job';
+import type { BatchEvent } from './queue';
 
 const invoke = vi.fn();
-let sent: ((event: ConvertEvent) => void) | null = null;
+let sent: ((event: BatchEvent) => void) | null = null;
 vi.mock('@tauri-apps/api/core', () => ({
   invoke: (...args: unknown[]) => invoke(...args),
   Channel: class {
-    constructor(handler: (event: ConvertEvent) => void) {
+    constructor(handler: (event: BatchEvent) => void) {
       sent = handler;
     }
   },
@@ -28,6 +29,7 @@ beforeEach(() => {
   document.body.append(container);
   root = createRoot(container);
   invoke.mockReset();
+  invoke.mockResolvedValue(undefined);
   sent = null;
 });
 
@@ -48,83 +50,6 @@ const twoTracks: FileDetail = {
   },
 };
 
-const button = (label: string) =>
-  [...container.querySelectorAll('button')].find((item) => item.textContent === label);
-const status = () => container.querySelector('.job-status')?.textContent;
-
-function render(details: (FileDetail | undefined)[] = [twoTracks]) {
-  act(() =>
-    root.render(<ConvertPanel desktop generation={7} names={['clip.mp4']} details={details} />),
-  );
-}
-
-test('the chosen preset and track are checked before Convert is enabled', () => {
-  render();
-  const select = container.querySelector<HTMLSelectElement>('select')!;
-  assert.include(select.textContent, 'Track 2: OPUS 5.1');
-  act(() => {
-    select.value = '2';
-    select.dispatchEvent(new Event('change', { bubbles: true }));
-  });
-  const m4a = container.querySelector<HTMLInputElement>('input[value="m4aCopy"]')!;
-  act(() => m4a.click());
-  assert.ok(button('Convert')?.disabled);
-  assert.include(container.textContent, 'not AAC');
-  const mp3 = container.querySelector<HTMLInputElement>('input[value="mp3"]')!;
-  act(() => mp3.click());
-  assert.notOk(button('Convert')?.disabled);
-});
-
-test('a running job shows progress, can be cancelled and reports its ending', async () => {
-  // Rust answers Start as soon as it has claimed the job; the job then reports on the channel.
-  invoke.mockResolvedValue(7);
-  render();
-  await act(async () => button('Convert')!.click());
-  assert.deepEqual(invoke.mock.calls[0][1], {
-    index: 0,
-    generation: 7,
-    preset: 'mp3',
-    track: 1,
-    channel: invoke.mock.calls[0][1].channel,
-  });
-  act(() => sent!({ kind: 'started', track: 1 }));
-  act(() => sent!({ kind: 'progress', outSeconds: 5, fraction: 0.5, done: false }));
-  assert.strictEqual(status(), 'Converting clip.mp4: 50%');
-  assert.strictEqual(container.querySelector('progress')?.getAttribute('value'), '0.5');
-
-  await act(async () => button('Cancel')!.click());
-  assert.strictEqual(invoke.mock.calls[1][0], 'cancel_conversion');
-  assert.deepEqual(invoke.mock.calls[1][1], { job: 7 });
-  assert.strictEqual(status(), 'Cancelling…');
-  act(() => sent!({ kind: 'cancelled', cleaned: true }));
-  assert.strictEqual(status(), 'Conversion cancelled. No output was kept.');
-  assert.strictEqual(button('Show in folder'), undefined);
-  assert.ok(button('Convert'));
-});
-
-test('a finished job offers Show in folder', async () => {
-  invoke.mockResolvedValue(undefined);
-  render();
-  await act(async () => button('Convert')!.click());
-  act(() => sent!({ kind: 'finished', name: 'clip.mp3' }));
-  assert.strictEqual(status(), 'Saved clip.mp3 next to the original.');
-  await act(async () => button('Show in folder')!.click());
-  assert.strictEqual(invoke.mock.calls.at(-1)?.[0], 'show_conversion_output');
-});
-
-test('a start that Rust refuses ends with its message', async () => {
-  invoke.mockRejectedValue('A conversion is already running.');
-  render();
-  await act(async () => button('Convert')!.click());
-  assert.strictEqual(status(), 'A conversion is already running.');
-});
-
-test('files that are still being read cannot be converted', () => {
-  render([undefined]);
-  assert.ok(button('Convert')?.disabled);
-  assert.include(container.textContent, 'Wait until this file has been read.');
-});
-
 const oneTrack: FileDetail = {
   summary: {
     container: 'mov',
@@ -134,6 +59,27 @@ const oneTrack: FileDetail = {
   },
 };
 
+const silent: FileDetail = { summary: { ...oneTrack.summary, audio: [] } };
+
+const button = (label: string) =>
+  [...container.querySelectorAll('button')].find((item) => item.textContent === label);
+const status = () => container.querySelector('.job-status')?.textContent;
+const commands = () => invoke.mock.calls.map((call) => call[0]).filter((name) => name !== 'conversion_limits');
+const callOf = (name: string) => invoke.mock.calls.find((call) => call[0] === name);
+
+/** Answers each command with `answers[command]`, or `undefined`. */
+function answer(answers: Record<string, (args: Record<string, unknown>) => unknown>) {
+  invoke.mockImplementation(async (command: string, args: Record<string, unknown>) => answers[command]?.(args));
+}
+
+/** An event of item `item` of the running batch. */
+const item = (event: ConvertEvent, at = 0) => act(() => sent!({ kind: 'item', item: at, event }));
+const done = () => act(() => sent!({ kind: 'done', succeeded: 0, failed: 0, cancelled: 0 }));
+
+function render(details: (FileDetail | undefined)[] = [twoTracks]) {
+  act(() => root.render(<ConvertPanel desktop generation={7} names={['clip.mp4']} details={details} />));
+}
+
 function choose(select: HTMLSelectElement, value: string) {
   act(() => {
     select.value = value;
@@ -141,8 +87,79 @@ function choose(select: HTMLSelectElement, value: string) {
   });
 }
 
-test('the chosen file is sent, and a new selection starts again at its first file and track', async () => {
-  invoke.mockResolvedValue(undefined);
+test('the chosen preset and track are checked before Convert is enabled', () => {
+  render();
+  const select = container.querySelector<HTMLSelectElement>('select')!;
+  assert.include(select.textContent, 'Track 2: OPUS 5.1');
+  choose(select, '2');
+  const m4a = container.querySelector<HTMLInputElement>('input[value="m4aCopy"]')!;
+  act(() => m4a.click());
+  assert.ok(button('Convert')?.disabled);
+  assert.include(container.textContent, 'not AAC');
+  const mp3 = container.querySelector<HTMLInputElement>('input[value="mp3"]')!;
+  act(() => mp3.click());
+  assert.notOk(button('Convert')?.disabled);
+});
+
+test('one file runs as a batch of one, shows progress, can be cancelled and reports its ending', async () => {
+  answer({ start_batch: () => 7, cancel_conversion: () => true });
+  render();
+  await act(async () => button('Convert')!.click());
+  const [, args] = callOf('start_batch')!;
+  assert.deepEqual(args, {
+    generation: 7,
+    items: [{ index: 0, track: 1 }],
+    preset: 'mp3',
+    atOnce: 1,
+    channel: args.channel,
+  });
+  item({ kind: 'started', track: 1 });
+  item({ kind: 'progress', outSeconds: 5, fraction: 0.5, done: false });
+  assert.strictEqual(status(), 'Converting clip.mp4: 50%');
+  assert.strictEqual(container.querySelector('progress')?.getAttribute('value'), '0.5');
+  assert.strictEqual(container.querySelector('.virtual-list'), null, 'one file has no queue');
+
+  await act(async () => button('Cancel')!.click());
+  assert.deepEqual(callOf('cancel_conversion')![1], { job: 7 });
+  assert.strictEqual(status(), 'Cancelling…');
+  item({ kind: 'cancelled', cleaned: true });
+  done();
+  assert.strictEqual(status(), 'Conversion cancelled. No output was kept.');
+  assert.strictEqual(button('Show in folder'), undefined);
+  assert.ok(button('Convert'));
+});
+
+test('a finished file offers Show in folder, and the ending is reported', async () => {
+  answer({ start_batch: () => 3 });
+  const ended = vi.fn();
+  act(() =>
+    root.render(<ConvertPanel desktop generation={7} names={['clip.mp4']} details={[twoTracks]} onEnded={ended} />),
+  );
+  await act(async () => button('Convert')!.click());
+  item({ kind: 'finished', name: 'clip.mp3' });
+  done();
+  assert.strictEqual(status(), 'Saved clip.mp3 next to the original.');
+  assert.strictEqual(ended.mock.calls.length, 1);
+  await act(async () => button('Show in folder')!.click());
+  assert.deepEqual(invoke.mock.calls.at(-1), ['show_batch_output', { job: 3, item: 0 }]);
+});
+
+test('a start that Rust refuses says why', async () => {
+  invoke.mockRejectedValue('A conversion is already running.');
+  render();
+  await act(async () => button('Convert')!.click());
+  assert.strictEqual(container.querySelector('[role="alert"]')?.textContent, 'A conversion is already running.');
+  assert.ok(button('Convert'));
+});
+
+test('files that are still being read cannot be converted', () => {
+  render([undefined]);
+  assert.ok(button('Convert')?.disabled);
+  assert.include(container.textContent, 'Wait until this file has been read.');
+});
+
+test('each file keeps its own track, and a new selection starts again at its first file and track', async () => {
+  answer({ start_batch: () => 1 });
   const names = ['a.mp4', 'b.mp4'];
   act(() =>
     root.render(<ConvertPanel desktop selection={1} generation={1} names={names} details={[oneTrack, twoTracks]} />),
@@ -151,8 +168,13 @@ test('the chosen file is sent, and a new selection starts again at its first fil
   choose(file, '1');
   choose(container.querySelectorAll('select')[1], '2');
   await act(async () => button('Convert')!.click());
-  assert.include(invoke.mock.calls[0][1], { index: 1, generation: 1, track: 2 });
-  act(() => sent!({ kind: 'failed', message: 'The folder is read-only.', cleaned: true }));
+  assert.deepEqual(callOf('start_batch')![1].items, [
+    { index: 0, track: 1 },
+    { index: 1, track: 2 },
+  ]);
+  item({ kind: 'failed', message: 'The folder is read-only.', cleaned: true }, 0);
+  item({ kind: 'failed', message: 'The folder is read-only.', cleaned: true }, 1);
+  done();
 
   const next = ['c.mp4', 'd.mp4'];
   act(() =>
@@ -163,49 +185,37 @@ test('the chosen file is sent, and a new selection starts again at its first fil
 });
 
 test('a Cancel clicked before Rust answers Start is sent once it has', async () => {
-  let answer: () => void = () => {};
+  let reply: () => void = () => {};
   invoke.mockImplementation((command: string) =>
-    command === 'start_conversion'
-      ? new Promise<number>((resolve) => (answer = () => resolve(1)))
-      : Promise.resolve(true),
+    command === 'start_batch' ? new Promise<number>((resolve) => (reply = () => resolve(1))) : Promise.resolve(true),
   );
   render();
   act(() => button('Convert')!.click());
   act(() => button('Cancel')!.click());
   assert.strictEqual(status(), 'Cancelling…');
-  assert.deepEqual(
-    invoke.mock.calls.map((call) => call[0]),
-    ['start_conversion'],
-  );
-  await act(async () => answer());
-  assert.deepEqual(
-    invoke.mock.calls.map((call) => call[0]),
-    ['start_conversion', 'cancel_conversion'],
-  );
+  assert.deepEqual(commands(), ['start_batch']);
+  await act(async () => reply());
+  assert.deepEqual(commands(), ['start_batch', 'cancel_conversion']);
 });
 
 test('an unknown length shows an indeterminate bar, and a failure says why', async () => {
-  invoke.mockResolvedValue(undefined);
+  answer({ start_batch: () => 1 });
   render([oneTrack]);
   await act(async () => button('Convert')!.click());
-  act(() => sent!({ kind: 'started', track: 1 }));
+  item({ kind: 'started', track: 1 });
   assert.isFalse(container.querySelector('progress')!.hasAttribute('value'));
   assert.strictEqual(status(), 'Converting clip.mp4…');
-  act(() => sent!({ kind: 'failed', message: 'The folder is read-only.', cleaned: true }));
+  item({ kind: 'failed', message: 'The folder is read-only.', cleaned: true });
+  done();
   assert.strictEqual(status(), 'The folder is read-only.');
   assert.strictEqual(button('Show in folder'), undefined);
 });
 
 test('files without audio, or that cannot be read at all, say why Convert is off', () => {
-  const silent: FileDetail = { summary: { ...oneTrack.summary, audio: [] } };
   render([silent]);
   assert.ok(button('Convert')?.disabled);
   assert.include(container.textContent, 'no audio track');
-  act(() =>
-    root.render(
-      <ConvertPanel desktop names={['x.mp4']} details={[]} unreadable="FFprobe is missing." />,
-    ),
-  );
+  act(() => root.render(<ConvertPanel desktop names={['x.mp4']} details={[]} unreadable="FFprobe is missing." />));
   assert.ok(button('Convert')?.disabled);
   assert.include(container.textContent, 'FFprobe is missing.');
 });
@@ -225,52 +235,44 @@ test('a new pick of files with the same names still starts at the first file and
 });
 
 test('an older Start answering late does not let a newer Cancel go out too early', async () => {
-  const answers: (() => void)[] = [];
+  const replies: (() => void)[] = [];
   invoke.mockImplementation((command: string) =>
-    command === 'start_conversion'
-      ? new Promise<number>((resolve) => answers.push(() => resolve(answers.length)))
+    command === 'start_batch'
+      ? new Promise<number>((resolve) => replies.push(() => resolve(replies.length)))
       : Promise.resolve(true),
   );
   render();
   // Run A ends on the channel before its Start answers.
   await act(async () => button('Convert')!.click());
-  act(() => sent!({ kind: 'failed', message: 'The folder is read-only.', cleaned: true }));
+  item({ kind: 'failed', message: 'The folder is read-only.', cleaned: true });
+  done();
   // Run B starts; then A's Start answers.
   await act(async () => button('Convert')!.click());
-  await act(async () => answers[0]());
+  await act(async () => replies[0]());
   act(() => button('Cancel')!.click());
-  assert.deepEqual(
-    invoke.mock.calls.map((call) => call[0]),
-    ['start_conversion', 'start_conversion'],
-  );
-  await act(async () => answers[1]());
-  assert.deepEqual(
-    invoke.mock.calls.map((call) => call[0]),
-    ['start_conversion', 'start_conversion', 'cancel_conversion'],
-  );
+  assert.deepEqual(commands(), ['start_batch', 'start_batch']);
+  await act(async () => replies[1]());
+  assert.deepEqual(commands(), ['start_batch', 'start_batch', 'cancel_conversion']);
 });
 
 test('Convert waits until it knows which native selection the details describe', async () => {
-  invoke.mockResolvedValue(undefined);
+  answer({ start_batch: () => 1 });
   act(() => root.render(<ConvertPanel desktop names={['clip.mp4']} details={[twoTracks]} />));
   assert.ok(button('Convert')?.disabled);
-  act(() =>
-    root.render(<ConvertPanel desktop generation={3} names={['clip.mp4']} details={[twoTracks]} />),
-  );
+  act(() => root.render(<ConvertPanel desktop generation={3} names={['clip.mp4']} details={[twoTracks]} />));
   await act(async () => button('Convert')!.click());
-  assert.include(invoke.mock.calls[0][1], { generation: 3 });
+  assert.include(callOf('start_batch')![1], { generation: 3 });
 });
 
-test('a Cancel names its own job, so a late one cannot stop the next', async () => {
+test('a Cancel names its own batch, so a late one cannot stop the next', async () => {
   let job = 0;
-  invoke.mockImplementation(async (command: string) =>
-    command === 'start_conversion' ? ++job : false,
-  );
+  invoke.mockImplementation(async (command: string) => (command === 'start_batch' ? ++job : false));
   render();
   await act(async () => button('Convert')!.click());
   await act(async () => button('Cancel')!.click());
-  // Job 1 ends before its Cancel arrives; job 2 starts.
-  act(() => sent!({ kind: 'finished', name: 'clip.mp3' }));
+  // Batch 1 ends before its Cancel arrives; batch 2 starts.
+  item({ kind: 'finished', name: 'clip.mp3' });
+  done();
   await act(async () => button('Convert')!.click());
   const cancels = invoke.mock.calls.filter((call) => call[0] === 'cancel_conversion');
   assert.deepEqual(
@@ -279,4 +281,66 @@ test('a Cancel names its own job, so a late one cannot stop the next', async () 
   );
   await act(async () => button('Cancel')!.click());
   assert.deepEqual(invoke.mock.calls.at(-1), ['cancel_conversion', { job: 2 }]);
+});
+
+test('a batch skips what it cannot convert, runs the rest a few at a time and sums up', async () => {
+  answer({ conversion_limits: () => ({ default: 2, max: 4 }), start_batch: () => 9, cancel_batch_item: () => true });
+  const names = ['a.mp4', 'quiet.mp4', 'b.mp4', 'c.mp4'];
+  await act(async () =>
+    root.render(<ConvertPanel desktop generation={5} names={names} details={[oneTrack, silent, oneTrack, oneTrack]} />),
+  );
+  assert.include(container.textContent, '3 of 4 files will be converted');
+  const atOnce = [...container.querySelectorAll('select')].at(-1)!;
+  assert.strictEqual(atOnce.value, '2');
+  assert.include(atOnce.textContent, '2 (recommended)');
+  choose(atOnce, '3');
+  await act(async () => button('Convert')!.click());
+  const [, args] = callOf('start_batch')!;
+  assert.deepEqual(args.items, [
+    { index: 0, track: 1 },
+    { index: 2, track: 1 },
+    { index: 3, track: 1 },
+  ]);
+  assert.strictEqual(args.atOnce, 3);
+
+  const rows = () => [...container.querySelectorAll('.virtual-list li')].map((row) => row.textContent);
+  assert.deepEqual(rows(), [
+    'a.mp4WaitingCancel',
+    'quiet.mp4Skipped: This file has no audio track to convert.',
+    'b.mp4WaitingCancel',
+    'c.mp4WaitingCancel',
+  ]);
+  item({ kind: 'progress', outSeconds: 1, fraction: 0.25, done: false }, 0);
+  item({ kind: 'finished', name: 'a.mp3' }, 0);
+  item({ kind: 'failed', message: 'The folder is read-only.', cleaned: true }, 2);
+  assert.strictEqual(status(), 'Converting 3 files: 2 done.');
+  await act(async () => container.querySelector<HTMLButtonElement>('[aria-label="Cancel b.mp4"]')!.click());
+  assert.deepEqual(callOf('cancel_batch_item')![1], { job: 9, item: 1 });
+  assert.include(rows()[2], 'Cancelling…');
+  item({ kind: 'cancelled', cleaned: true }, 1);
+  done();
+  assert.strictEqual(status(), 'Done: 1 converted, 1 failed, 1 cancelled, 1 skipped.');
+  await act(async () => container.querySelector<HTMLButtonElement>('[aria-label="Show a.mp4 in folder"]')!.click());
+  assert.deepEqual(invoke.mock.calls.at(-1), ['show_batch_output', { job: 9, item: 0 }]);
+});
+
+test('a thousand files render only the rows in view', async () => {
+  answer({ start_batch: () => 1 });
+  const names = Array.from({ length: 1000 }, (_, i) => `clip ${i}.mp4`);
+  act(() =>
+    root.render(<ConvertPanel desktop generation={1} names={names} details={names.map(() => oneTrack)} />),
+  );
+  await act(async () => button('Convert')!.click());
+  const list = container.querySelector<HTMLDivElement>('.virtual-list')!;
+  const shown = () => [...list.querySelectorAll('li')];
+  assert.isAtMost(shown().length, 20);
+  assert.strictEqual(shown()[0].getAttribute('aria-setsize'), '1000');
+  act(() => {
+    list.scrollTop = 999 * 52;
+    list.dispatchEvent(new Event('scroll'));
+  });
+  assert.isAtMost(shown().length, 20);
+  assert.strictEqual(shown().at(-1)?.getAttribute('aria-posinset'), '1000');
+  item({ kind: 'finished', name: 'clip 999.mp3' }, 999);
+  assert.include(shown().at(-1)?.textContent, 'Saved clip 999.mp3');
 });
