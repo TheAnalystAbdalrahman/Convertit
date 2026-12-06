@@ -1184,7 +1184,71 @@ pub fn inspect(path: &Path) -> Result<ImageSummary, ImageError> {
         let (width, height, orientation) = jpeg_header(BufReader::new(file))?;
         return shown(format, width, height, orientation);
     }
-    summarize(BufReader::new(file), format)
+    // The decoder would also unpack metadata such as an ICC profile.
+    let (width, height, orientation) = png_header(BufReader::new(file))?;
+    shown(format, width, height, orientation)
+}
+
+/// The most EXIF a PNG's header may hold: far more than cameras write.
+const MAX_PNG_EXIF: u32 = 1 << 20;
+
+/// The size and EXIF orientation a PNG declares, read from the chunks before its image
+/// data. Only IHDR and eXIf (at most [`MAX_PNG_EXIF`]) are read; every other chunk, such
+/// as a compressed ICC profile, is skipped unread, and reading stops at the first IDAT.
+/// As for JPEG, the last eXIf decides the orientation.
+fn png_header(
+    mut reader: impl Read + Seek,
+) -> Result<(u32, u32, image::metadata::Orientation), ImageError> {
+    use image::metadata::Orientation;
+    let unreadable = |_| ImageError::Unreadable;
+    let mut signature = [0; 8];
+    reader.read_exact(&mut signature).map_err(unreadable)?;
+    if signature != *b"\x89PNG\r\n\x1a\n" {
+        return Err(ImageError::Unreadable);
+    }
+    let mut size = None;
+    let mut orientation = Orientation::NoTransforms;
+    loop {
+        let mut head = [0; 8];
+        reader.read_exact(&mut head).map_err(unreadable)?;
+        let [l0, l1, l2, l3, t0, t1, t2, t3] = head;
+        let length = u32::from_be_bytes([l0, l1, l2, l3]);
+        let tag = [t0, t1, t2, t3];
+        if length > i32::MAX as u32 || (size.is_none() && tag != *b"IHDR") {
+            return Err(ImageError::Unreadable);
+        }
+        let body = match &tag {
+            b"IDAT" => break,
+            b"IEND" => return Err(ImageError::Unreadable),
+            b"IHDR" if size.is_some() || length != 13 => return Err(ImageError::Unreadable),
+            b"eXIf" if length > MAX_PNG_EXIF => return Err(ImageError::Unreadable),
+            b"IHDR" | b"eXIf" => {
+                let mut body = vec![0; length as usize];
+                reader.read_exact(&mut body).map_err(unreadable)?;
+                body
+            }
+            _ => {
+                reader
+                    .seek_relative(i64::from(length))
+                    .map_err(unreadable)?;
+                Vec::new()
+            }
+        };
+        if &tag == b"IHDR" {
+            let width = u32::from_be_bytes([body[0], body[1], body[2], body[3]]);
+            let height = u32::from_be_bytes([body[4], body[5], body[6], body[7]]);
+            if width == 0 || height == 0 {
+                return Err(ImageError::Unreadable);
+            }
+            size = Some((width, height));
+        } else if &tag == b"eXIf" {
+            orientation = Orientation::from_exif_chunk(&body).unwrap_or(Orientation::NoTransforms);
+        }
+        // The chunk's CRC.
+        reader.seek_relative(4).map_err(unreadable)?;
+    }
+    let (width, height) = size.ok_or(ImageError::Unreadable)?;
+    Ok((width, height, orientation))
 }
 
 /// The size and EXIF orientation a JPEG declares, read from its header segments alone.
@@ -2209,6 +2273,55 @@ mod tests {
                 "{name}"
             );
         }
+        // A PNG's size and orientation come from its chunks before the image data. A large
+        // ICC profile is skipped unread, and nothing from the first IDAT on is read.
+        let png = encoded(&DynamicImage::ImageRgb8(photo(4, 2)), Format::Png);
+        // Big-endian TIFF with one entry: orientation (0x0112), SHORT, 6.
+        let exif = [
+            b'M', b'M', 0, 42, 0, 0, 0, 8, 0, 1, 0x01, 0x12, 0, 3, 0, 0, 0, 1, 0, 6, 0, 0, 0, 0, 0,
+            0,
+        ];
+        let rotated = with_chunk(&png, b"eXIf", &exif);
+        assert_eq!(
+            png_header(Cursor::new(&rotated)).unwrap(),
+            (4, 2, image::metadata::Orientation::Rotate90)
+        );
+        for bytes in [&png, &rotated] {
+            let (width, height, orientation) = png_header(Cursor::new(bytes)).unwrap();
+            assert_eq!(
+                shown(Format::Png, width, height, orientation),
+                summarize(Cursor::new(bytes), Format::Png)
+            );
+        }
+        let profile = [&b"big\0\0"[..], &vec![0x78; 4 << 20]].concat();
+        let large = with_chunk(&rotated, b"iCCP", &profile);
+        let data = large.windows(4).position(|tag| tag == b"IDAT").unwrap() + 4;
+        let mut reader = Cursor::new(&large);
+        assert_eq!(png_header(&mut reader).unwrap().0, 4);
+        assert_eq!(reader.position(), data as u64);
+        let header_only = write("header.png", &large[..data]);
+        assert_eq!(inspect(&header_only).unwrap().height, 4);
+        let mut stretched = png.clone();
+        stretched[16..20].copy_from_slice(&20_000_u32.to_be_bytes());
+        stretched[20..24].copy_from_slice(&20_000_u32.to_be_bytes());
+        assert_eq!(
+            shown_png(&stretched),
+            Err(ImageError::TooLarge {
+                width: 20_000,
+                height: 20_000
+            })
+        );
+        let mut no_header = png.clone();
+        no_header[12..16].copy_from_slice(b"IHDX");
+        let long_exif = with_chunk(&png, b"eXIf", &vec![0; MAX_PNG_EXIF as usize + 1]);
+        for broken in [
+            &no_header,
+            &long_exif,
+            &png[..20].to_vec(),
+            &png[8..].to_vec(),
+        ] {
+            assert_eq!(png_header(Cursor::new(broken)), Err(ImageError::Unreadable));
+        }
         // Lossless JPEGs are refused, as conversion refuses them.
         let mut lossless = bytes.clone();
         let frame = lossless
@@ -2225,6 +2338,7 @@ mod tests {
             tmp.names(),
             [
                 "header.jpg",
+                "header.png",
                 "huge.webp",
                 "moving.webp",
                 "named.webp",
@@ -2233,6 +2347,12 @@ mod tests {
                 "turned.jpg"
             ]
         );
+    }
+
+    /// What inspection shows for the PNG `bytes`.
+    fn shown_png(bytes: &[u8]) -> Result<ImageSummary, ImageError> {
+        let (width, height, orientation) = png_header(Cursor::new(bytes))?;
+        shown(Format::Png, width, height, orientation)
     }
 
     /// The CRC-32 PNG chunks carry.
