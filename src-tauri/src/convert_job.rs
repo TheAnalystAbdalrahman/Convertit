@@ -69,19 +69,19 @@ pub enum JobEnd {
     },
 }
 
-/// Shared state of the one conversion that may run at a time.
+/// Shared state of the one conversion, or batch of conversions, that may run at a time.
 #[derive(Debug, Default)]
 struct SlotState {
-    /// The running job's cancel flag; `None` when no job runs.
-    cancel: Option<Arc<AtomicBool>>,
+    /// The running job's cancel flags, one for each of its items; `None` when no job runs.
+    cancel: Option<Vec<Arc<AtomicBool>>>,
     /// The ID of the latest job; a cancel names the job it is meant for.
     job: u64,
     /// The window asked to close during the job: close it once the job has cleaned up.
     close_after: bool,
 }
 
-/// The one conversion that may run at a time, its cancel flag, and whether the window
-/// waits to close. One lock covers all three, so a close request and a job ending cannot
+/// The one conversion or batch that may run at a time, its cancel flags, and whether the
+/// window waits to close. One lock covers all three, so a close request and a job ending cannot
 /// interleave.
 #[derive(Debug, Default)]
 pub struct ActiveJob(Arc<Mutex<SlotState>>);
@@ -91,15 +91,19 @@ pub struct ActiveJob(Arc<Mutex<SlotState>>);
 #[derive(Debug)]
 pub struct JobSlot {
     state: Arc<Mutex<SlotState>>,
-    pub cancel: Arc<AtomicBool>,
+    /// One flag for each item, in order. Cancelling the job sets them all.
+    pub cancel: Vec<Arc<AtomicBool>>,
     /// This job's ID, for [`ActiveJob::cancel`].
     pub id: u64,
     released: bool,
 }
 
 impl ActiveJob {
-    /// Claims the slot, or fails if a conversion is already running.
-    pub fn begin(&self) -> Result<JobSlot, &'static str> {
+    /// Claims the slot for a job of `items` conversions, or fails if one is already running.
+    pub fn begin(&self, items: usize) -> Result<JobSlot, &'static str> {
+        if items == 0 {
+            return Err("Choose at least one file to convert.");
+        }
         let mut state = self
             .0
             .lock()
@@ -107,8 +111,10 @@ impl ActiveJob {
         if state.cancel.is_some() {
             return Err("A conversion is already running.");
         }
-        let cancel = Arc::new(AtomicBool::new(false));
-        state.cancel = Some(Arc::clone(&cancel));
+        let cancel: Vec<_> = (0..items)
+            .map(|_| Arc::new(AtomicBool::new(false)))
+            .collect();
+        state.cancel = Some(cancel.clone());
         state.close_after = false;
         state.job = state.job.wrapping_add(1);
         Ok(JobSlot {
@@ -123,6 +129,21 @@ impl ActiveJob {
     /// that arrives after its job ended never stops the next one.
     pub fn cancel(&self, id: u64) -> bool {
         self.stop(Some(id), false)
+    }
+
+    /// Asks item `item` of job `id` to stop, leaving the job's other items running. Returns
+    /// `false` when the job is no longer running or has no such item.
+    pub fn cancel_item(&self, id: u64, item: usize) -> bool {
+        let Ok(state) = self.0.lock() else {
+            return false;
+        };
+        match &state.cancel {
+            Some(flags) if state.job == id => flags.get(item).is_some_and(|flag| {
+                flag.store(true, Ordering::SeqCst);
+                true
+            }),
+            _ => false,
+        }
     }
 
     /// Asks the running job, whichever it is, to stop and the window to close once the
@@ -141,7 +162,9 @@ impl ActiveJob {
         let Some(cancel) = state.cancel.as_ref() else {
             return false;
         };
-        cancel.store(true, Ordering::SeqCst);
+        for flag in cancel {
+            flag.store(true, Ordering::SeqCst);
+        }
         state.close_after |= close;
         true
     }
@@ -387,41 +410,63 @@ mod tests {
     fn one_job_runs_at_a_time_and_cancel_reaches_it() {
         let job = ActiveJob::default();
         assert!(!job.cancel(1), "nothing to cancel");
-        let slot = job.begin().unwrap();
+        let slot = job.begin(1).unwrap();
         let first = slot.id;
-        assert!(job.begin().is_err());
+        assert!(job.begin(1).is_err());
         assert!(job.cancel(first));
-        assert!(slot.cancel.load(Ordering::SeqCst));
+        assert!(slot.cancel[0].load(Ordering::SeqCst));
         drop(slot);
         assert!(
             !job.cancel(first),
             "cancelling after completion does nothing"
         );
-        let slot = job.begin().unwrap();
+        let slot = job.begin(1).unwrap();
         // A cancel meant for the first job arrives late: the second keeps running.
         assert!(!job.cancel(first));
         assert!(
-            !slot.cancel.load(Ordering::SeqCst),
+            !slot.cancel[0].load(Ordering::SeqCst),
             "a new job starts uncancelled"
         );
         assert!(!slot.release(), "nobody asked to close");
 
         // A close request during a job cancels it and is answered when the job ends.
-        let slot = job.begin().unwrap();
+        let slot = job.begin(1).unwrap();
         assert!(job.cancel_for_close());
-        assert!(slot.cancel.load(Ordering::SeqCst));
-        assert!(job.begin().is_err(), "still running until released");
+        assert!(slot.cancel[0].load(Ordering::SeqCst));
+        assert!(job.begin(1).is_err(), "still running until released");
         assert!(slot.release(), "the window waits to close");
         assert!(!job.cancel_for_close(), "no job: the window closes at once");
-        let slot = job.begin().unwrap();
+        let slot = job.begin(1).unwrap();
         assert!(
             !slot.release(),
             "a close request never carries over to the next job"
         );
 
         // Dropping a slot without releasing it (a panic) also frees it.
-        drop(job.begin().unwrap());
-        assert!(job.begin().is_ok());
+        drop(job.begin(1).unwrap());
+        assert!(job.begin(1).is_ok());
+    }
+
+    #[test]
+    fn one_item_of_a_batch_can_be_cancelled_on_its_own() {
+        let job = ActiveJob::default();
+        assert!(job.begin(0).is_err(), "an empty batch is refused");
+        let slot = job.begin(3).unwrap();
+        let flags = |slot: &JobSlot| -> Vec<bool> {
+            slot.cancel
+                .iter()
+                .map(|flag| flag.load(Ordering::SeqCst))
+                .collect()
+        };
+        assert!(job.cancel_item(slot.id, 1));
+        assert_eq!(flags(&slot), [false, true, false]);
+        assert!(!job.cancel_item(slot.id, 3), "no such item");
+        assert!(!job.cancel_item(slot.id + 1, 0), "another job");
+        assert!(job.cancel(slot.id));
+        assert_eq!(flags(&slot), [true, true, true]);
+        let id = slot.id;
+        slot.release();
+        assert!(!job.cancel_item(id, 0), "the job has ended");
     }
 
     #[test]
@@ -583,6 +628,79 @@ mod tests {
             &mut |update| updates.push(update),
         );
         (end, updates)
+    }
+
+    /// #19: a batch runs side by side, a file that is not media fails on its own, and no
+    /// two outputs share a destination, even when sources would give the same name.
+    #[test]
+    fn a_batch_converts_side_by_side_without_sharing_outputs() {
+        let Some((engine, corpus)) = setup() else {
+            return;
+        };
+        let tmp = TempDir::new("batch");
+        let other = tmp.0.join("other");
+        fs::create_dir(&other).unwrap();
+        let sources = [
+            tmp.0.join("song.mp4"),
+            tmp.0.join("broken.mp4"),
+            // Same stem, same folder: both want song.mp3.
+            tmp.0.join("song.m4a"),
+            // Same name, another folder: its output stays there.
+            other.join("song.mp4"),
+        ];
+        for source in [&sources[0], &sources[2], &sources[3]] {
+            fs::copy(corpus.join("one_aac.mp4"), source).unwrap();
+        }
+        fs::write(&sources[1], "not media").unwrap();
+        let before: Vec<_> = sources.iter().map(|source| sha256(source)).collect();
+
+        let ends = Mutex::new(vec![None; sources.len()]);
+        crate::batch::run_all(sources.len(), 3, |item| {
+            let (end, _) = convert(
+                &engine,
+                &sources[item],
+                Preset::Mp3,
+                None,
+                &AtomicBool::new(false),
+            );
+            ends.lock().unwrap()[item] = Some(end);
+        });
+        let ends: Vec<JobEnd> = ends.into_inner().unwrap().into_iter().flatten().collect();
+
+        assert!(
+            matches!(&ends[1], JobEnd::Failed { cleaned: true, .. }),
+            "{:?}",
+            ends[1]
+        );
+        let mut outputs: Vec<PathBuf> = ends
+            .iter()
+            .filter_map(|end| match end {
+                JobEnd::Finished { output } => Some(output.clone()),
+                _ => None,
+            })
+            .collect();
+        outputs.sort();
+        let mut expected = vec![
+            tmp.0.join("song (1).mp3"),
+            tmp.0.join("song.mp3"),
+            other.join("song.mp3"),
+        ];
+        expected.sort();
+        assert_eq!(outputs, expected);
+        assert_eq!(
+            names(&tmp.0),
+            [
+                "broken.mp4",
+                "other",
+                "song (1).mp3",
+                "song.m4a",
+                "song.mp3",
+                "song.mp4"
+            ]
+        );
+        assert_eq!(names(&other), ["song.mp3", "song.mp4"]);
+        let after: Vec<_> = sources.iter().map(|source| sha256(source)).collect();
+        assert_eq!(after, before);
     }
 
     #[test]
