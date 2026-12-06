@@ -1,5 +1,13 @@
 import { assert, test } from 'vitest';
-import { channelLabel, describe, describeDetail, describeImage, detailOf, formatDuration } from './inspection';
+import {
+  channelLabel,
+  describe,
+  describeDetail,
+  describeImage,
+  describePdf,
+  detailOf,
+  formatDuration,
+} from './inspection';
 
 test('durations read as m:ss or h:mm:ss', () => {
   assert.strictEqual(formatDuration(1), '0:01');
@@ -53,4 +61,12 @@ test('images read as their type and shown size, and updates become details', () 
   assert.deepEqual(detailOf({ summary: null, error: null }), { error: 'This file could not be read.' });
   assert.strictEqual(describeDetail({ image }), 'WebP · 1200 × 800');
   assert.strictEqual(describeDetail({ error: 'Damaged.' }), 'Damaged.');
+});
+
+test('PDFs read as their page count, noting a repair', () => {
+  const pdf = { pages: 20_000, repaired: false };
+  assert.deepEqual(detailOf({ summary: null, image: null, pdf, error: null }), { pdf });
+  assert.strictEqual(describeDetail({ pdf }), 'PDF · 20,000 pages');
+  assert.strictEqual(describePdf({ pages: 1, repaired: false }), 'PDF · 1 page');
+  assert.strictEqual(describePdf({ pages: 2, repaired: true }), 'PDF · 2 pages · damaged, but readable');
 });

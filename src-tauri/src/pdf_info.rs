@@ -24,9 +24,6 @@
 //! drive paths are therefore passed in their plain form, and a path that is still too long is
 //! refused with its own error before qpdf runs.
 
-// The PDF tools (#21, #22, #26) are the first callers. Until they land, only tests use this.
-#![cfg_attr(not(test), allow(dead_code))]
-
 use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::io;
@@ -93,7 +90,7 @@ impl fmt::Display for PdfError {
                 "This file's path is too long for the PDF engine. Move it to a folder with a shorter path.",
             ),
             Self::UnsupportedName => f.write_str(
-                "The PDF engine cannot open this file because its name, or a folder's name, ends in a dot or a space or is reserved by Windows. Rename it and try again.",
+                "The PDF engine cannot open this file because its name, or a folder's name, ends in a dot or a space, holds a character Windows does not allow, or is reserved by Windows. Rename it and try again.",
             ),
             Self::PasswordRequired => {
                 f.write_str("This PDF is protected by a password, so Convertit cannot open it.")

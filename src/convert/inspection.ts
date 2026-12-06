@@ -1,4 +1,4 @@
-/** Formatting for FFprobe inspection results shown in Convert. */
+/** Formatting for the inspection results shown under chosen files. */
 
 export interface AudioTrack {
   index: number;
@@ -23,6 +23,12 @@ export interface ImageSummary {
   height: number;
 }
 
+/** A PDF's page count. `repaired` means the PDF engine had to repair the file to read it. */
+export interface PdfSummary {
+  pages: number;
+  repaired: boolean;
+}
+
 /** Sent by Rust while it inspects the chosen files. Indexes follow the chosen order. */
 export type InspectUpdate =
   | { kind: 'started'; count: number; engineVersion: string; generation: number }
@@ -32,12 +38,17 @@ export type InspectUpdate =
       index: number;
       summary: MediaSummary | null;
       image?: ImageSummary | null;
+      pdf?: PdfSummary | null;
       error: string | null;
     }
   | { kind: 'done' }
   | { kind: 'superseded' };
 
-export type FileDetail = { summary: MediaSummary } | { image: ImageSummary } | { error: string };
+export type FileDetail =
+  | { summary: MediaSummary }
+  | { image: ImageSummary }
+  | { pdf: PdfSummary }
+  | { error: string };
 
 export const IMAGE_FORMAT_NAMES: Record<ImageFormat, string> = { jpeg: 'JPEG', png: 'PNG', webp: 'WebP' };
 
@@ -45,10 +56,12 @@ export const IMAGE_FORMAT_NAMES: Record<ImageFormat, string> = { jpeg: 'JPEG', p
 export function detailOf(update: {
   summary: MediaSummary | null;
   image?: ImageSummary | null;
+  pdf?: PdfSummary | null;
   error: string | null;
 }): FileDetail {
   if (update.summary) return { summary: update.summary };
   if (update.image) return { image: update.image };
+  if (update.pdf) return { pdf: update.pdf };
   return { error: update.error ?? 'This file could not be read.' };
 }
 
@@ -94,10 +107,17 @@ export function describeImage(image: ImageSummary): string {
   return `${IMAGE_FORMAT_NAMES[image.format]} · ${image.width} × ${image.height}`;
 }
 
+/** Such as "PDF · 12 pages", noting when the file had to be repaired to be read. */
+export function describePdf(pdf: PdfSummary): string {
+  const pages = pdf.pages === 1 ? '1 page' : `${pdf.pages.toLocaleString('en-US')} pages`;
+  return pdf.repaired ? `PDF · ${pages} · damaged, but readable` : `PDF · ${pages}`;
+}
+
 /** The line shown under a chosen file. */
 export function describeDetail(detail: FileDetail): string {
   if ('error' in detail) return detail.error;
   if ('image' in detail) return describeImage(detail.image);
+  if ('pdf' in detail) return describePdf(detail.pdf);
   return describe(detail.summary);
 }
 

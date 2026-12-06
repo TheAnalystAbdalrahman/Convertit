@@ -55,6 +55,7 @@ export function splitBlocker(detail: FileDetail | undefined, accurate: boolean):
   if (!detail) return 'Wait until this file has been read.';
   if ('error' in detail) return detail.error;
   if ('image' in detail) return 'This is an image. Choose an audio or video file to split.';
+  if ('pdf' in detail) return 'This is a PDF. Choose an audio or video file to split.';
   if (lengthMs(detail) === null) return 'Convertit cannot tell how long this file is, so it cannot be split.';
   if (accurate && detail.summary.audio.length === 0) {
     return 'This file has no audio track to cut accurately. Choose a fast cut.';
