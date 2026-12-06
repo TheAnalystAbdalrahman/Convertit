@@ -1,0 +1,69 @@
+# Image conversion and compression (issue #20)
+
+Convertit converts JPEG, PNG and WebP images into any of the three, locally, with the
+`image` crate and libwebp. The original file is only read.
+
+## Supported scope
+
+**Inputs:** JPEG (including CMYK), PNG (including 16-bit and transparent) and still WebP
+files of at most 256 MB and 100 megapixels. The file's contents decide its type, not its
+name. Other images are refused with a reason that names them when they are recognized: GIF,
+BMP, TIFF, AVIF, HEIC and animated WebP. A JPEG that ends early is refused as damaged.
+
+**Outputs and presets:**
+
+| Quality | JPEG | WebP | PNG |
+|---|---|---|---|
+| High | quality 90 | lossy, quality 90 | lossless, normal compression |
+| Balanced | quality 80 | lossy, quality 80 | lossless, normal compression |
+| Small | quality 65 | lossy, quality 65 | lossless, strongest compression |
+
+PNG is always lossless, so its presets only change how hard it is compressed. WebP output is
+at most 16,383 pixels a side and JPEG at most 65,535; a larger image is refused with that
+reason. Nothing is resized or edited.
+
+**Orientation:** the image is turned the way its EXIF orientation says it is shown, and
+saved upright. The result has the size and orientation the source is displayed with.
+
+**Transparency:** PNG and WebP keep it. JPEG cannot hold it, so transparent and half
+transparent pixels are laid on white. An alpha channel with nothing transparent in it may
+be dropped from WebP output.
+
+**Metadata:** only the pixels and the colour profile (ICC) are kept. All EXIF data,
+including location, camera details and orientation (already applied), and XMP and
+comments, is left out. 16-bit PNGs stay 16-bit as PNG and become 8-bit in JPEG and WebP.
+
+**Checks on every result:** before a result is published under a free name next to the
+source, it is decoded again. It must be the chosen format, have the source's displayed
+width and height, keep transparency exactly when the source has it and the format can hold
+it, and look like the source: on an 8 by 8 grid, laid on white, no cell's average colour
+may differ by more than 40 out of 255. Otherwise the job fails and the temporary file is
+removed. An existing file is never overwritten.
+
+**Larger results:** a result can be larger than its source, for example a flat PNG turned
+into JPEG. The job then reports it as larger, and the file is still kept.
+
+## Fixtures
+
+`images/` holds three small files made by `images/make_fixtures.py` with Pillow:
+
+- `orientation-6.jpg`: 32 by 16 pixels, shown turned clockwise, with a camera name and a
+  location in its EXIF data.
+- `cmyk.jpg`: a CMYK JPEG.
+- `animated.webp`: a two-frame animation.
+
+Each has coloured quadrants, so the tests can check where each colour ends up. Every other
+test image is generated in the tests.
+
+## Reproducing the check
+
+```powershell
+cargo test --manifest-path src-tauri/Cargo.toml --locked image_convert
+```
+
+The tests convert generated opaque and transparent images, and the fixtures, with every
+format and quality. They check the decoded size, transparency, orientation, colours and
+colour profile, that EXIF and location data are gone, that damaged, unsupported, animated
+and oversized inputs fail with their reasons and leave no files behind, that an existing
+file is not overwritten, that cancelling leaves nothing, that larger results say so, and
+that sources are unchanged.
