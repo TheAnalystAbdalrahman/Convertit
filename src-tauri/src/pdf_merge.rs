@@ -5,8 +5,12 @@
 //! in order, into a reserved temporary file:
 //!
 //! ```text
-//! qpdf --empty --pages <source>... -- <temporary file>
+//! qpdf --no-warn --empty --pages <source>... -- <temporary file>
 //! ```
+//!
+//! qpdf may warn about every page of a file it repairs, which for a long document is far more
+//! than Convertit keeps of its output, so warnings are not printed. A merge that had warnings
+//! still exits with 3, as a success.
 //!
 //! The result must hold exactly as many pages as the sources together, read back with qpdf,
 //! before it is published under a free name. A failure or cancellation removes the
@@ -38,7 +42,7 @@ const MERGE_LIMITS: Limits = Limits {
 /// a plain local drive path (see [`pdf_info::engine_path`]), so none can be read as an
 /// option, an argument file or a page range.
 pub fn merge_args(sources: &[PathBuf], output: &Path) -> Result<Vec<OsString>, PdfError> {
-    let mut args: Vec<OsString> = vec!["--empty".into(), "--pages".into()];
+    let mut args: Vec<OsString> = vec!["--no-warn".into(), "--empty".into(), "--pages".into()];
     for source in sources {
         args.push(pdf_info::engine_path(source)?.into_os_string());
     }
@@ -185,6 +189,7 @@ mod tests {
         ];
         let args = merge_args(&sources, Path::new(r"\\?\C:\docs\.convertit-1-2.part")).unwrap();
         let expected: Vec<OsString> = [
+            "--no-warn",
             "--empty",
             "--pages",
             r"C:\docs\-a @1.pdf",
@@ -373,23 +378,60 @@ mod tests {
         let temp = TempDir::new("merge-cancel");
         let big = temp.0.join("big.pdf");
         fs::write(&big, test_pdf::build(20_000, true)).unwrap();
+        // 80,000 pages: several seconds of qpdf work, with every page warned about.
+        let sources = vec![big.clone(); 4];
         let cancel = AtomicBool::new(false);
-        let mut updates = Vec::new();
-        let end = run(
-            &engine,
-            &[big.clone(), big.clone()],
-            &cancel,
-            &mut |_| Ok(()),
-            &mut |update| {
-                // Cancelled as soon as qpdf starts writing.
-                if update == JobUpdate::Merging {
+        let (started, merging) = std::sync::mpsc::channel();
+        let began = std::time::Instant::now();
+        let end = std::thread::scope(|scope| {
+            // Cancels half a second after qpdf was started, while it is still running.
+            let cancel = &cancel;
+            scope.spawn(move || {
+                if merging.recv().is_ok() {
+                    std::thread::sleep(Duration::from_millis(500));
                     cancel.store(true, Ordering::SeqCst);
                 }
-                updates.push(update);
-            },
-        );
+            });
+            let end = run(&engine, &sources, cancel, &mut |_| Ok(()), &mut |update| {
+                if update == JobUpdate::Merging {
+                    let _ = started.send(());
+                }
+            });
+            drop(started);
+            end
+        });
         assert_eq!(end, JobEnd::Cancelled { cleaned: true });
+        assert!(cancel.load(Ordering::SeqCst), "cancelled before qpdf ran");
+        // qpdf was stopped, not waited for.
+        assert!(
+            began.elapsed() < Duration::from_secs(5),
+            "{:?}",
+            began.elapsed()
+        );
         assert!(leftovers(&temp.0).is_empty());
         assert_eq!(fs::read_dir(&temp.0).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn real_engine_merges_files_with_many_warnings() {
+        let Some(engine) = test_pdf::engine() else {
+            return;
+        };
+        let temp = TempDir::new("merge-warnings");
+        let big = temp.0.join("big.pdf");
+        // qpdf warns about each of these pages; together far more than its output cap.
+        fs::write(&big, test_pdf::build(20_000, true)).unwrap();
+        let (end, _) = merge(
+            &engine,
+            &[big.clone(), big.clone()],
+            &AtomicBool::new(false),
+        );
+        let JobEnd::Finished { output, .. } = end else {
+            panic!("{end:?}")
+        };
+        assert_eq!(
+            pdf_info::page_count(&engine, &output).unwrap().pages,
+            40_000
+        );
     }
 }
