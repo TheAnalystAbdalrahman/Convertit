@@ -5,9 +5,10 @@ import type { FileDetail } from './inspection';
 /** Sent by Rust during a batch: each item's events, then one summary. */
 export type BatchEvent =
   | { kind: 'item'; item: number; event: ConvertEvent }
-  | { kind: 'done'; succeeded: number; failed: number; cancelled: number };
+  | { kind: 'done'; succeeded: number; failed: number; cancelled: number; skipped?: number };
 
-export type Outcome = 'converted' | 'failed' | 'cancelled';
+/** How an item ended. `kept`: Rust left the file as it is on purpose, and made nothing. */
+export type Outcome = 'converted' | 'failed' | 'cancelled' | 'kept';
 
 export type RowState = { stage: 'waiting' } | { stage: 'skipped'; reason: string } | JobState;
 
@@ -54,6 +55,7 @@ const OUTCOMES: Partial<Record<ConvertEvent['kind'], Outcome>> = {
   finished: 'converted',
   failed: 'failed',
   cancelled: 'cancelled',
+  skipped: 'kept',
 };
 
 /** The row after one of its item's events. */
@@ -93,13 +95,14 @@ export interface Tally {
   converted: number;
   failed: number;
   cancelled: number;
+  kept: number;
   skipped: number;
   /** Rows still waiting or running. */
   active: number;
 }
 
 export function tally(rows: Row[]): Tally {
-  const counts: Tally = { converted: 0, failed: 0, cancelled: 0, skipped: 0, active: 0 };
+  const counts: Tally = { converted: 0, failed: 0, cancelled: 0, kept: 0, skipped: 0, active: 0 };
   for (const row of rows) {
     if (row.state.stage === 'skipped') counts.skipped += 1;
     else if (row.outcome) counts[row.outcome] += 1;
@@ -130,6 +133,7 @@ export function batchStatus(rows: Row[], done: boolean): string {
   const parts = [`${counts.converted} converted`];
   if (counts.failed) parts.push(`${counts.failed} failed`);
   if (counts.cancelled) parts.push(`${counts.cancelled} cancelled`);
+  if (counts.kept) parts.push(`${counts.kept} left as ${counts.kept === 1 ? 'it was' : 'they were'}`);
   if (counts.skipped) parts.push(`${counts.skipped} skipped`);
   return `Done: ${parts.join(', ')}.`;
 }
