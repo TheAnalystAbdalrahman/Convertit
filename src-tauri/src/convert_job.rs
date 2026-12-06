@@ -461,12 +461,14 @@ pub fn run_join(
     let Some(dir) = first.parent() else {
         return stop("The first file has no folder.".into());
     };
-    // Joined without re-encoding, the result is about as large as the files together.
-    // Checked before the list file is written, which may be on the same drive.
-    let needed = sources
-        .iter()
-        .map(|source| fs::metadata(source).map(|metadata| metadata.len()).ok())
-        .sum::<Option<u64>>();
+    // Joined without re-encoding, the result is about as large as the files together, when
+    // the join keeps all of them. Checked before the list file is written, which may be on
+    // the same drive.
+    let needed = free_space::join_estimate(sources.iter().zip(&infos).map(|(source, info)| {
+        let len = fs::metadata(source).map(|metadata| metadata.len()).ok();
+        let whole = media_join::joined_streams(info).len() == info.streams.len();
+        (len, whole)
+    }));
     if let Err(message) = free_space::check(dir, needed) {
         return stop(message);
     }

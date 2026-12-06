@@ -115,6 +115,19 @@ pub fn audio_estimate(
     })
 }
 
+/// The size of files joined without re-encoding, given each file's size and whether the
+/// join keeps everything in it: about the files together. `None` when a size is unknown,
+/// or when a file holds something the join leaves out, such as a cover picture or
+/// subtitles, whose size is not known apart from the rest; the check is then skipped.
+pub fn join_estimate(files: impl IntoIterator<Item = (Option<u64>, bool)>) -> Option<u64> {
+    files.into_iter().try_fold(
+        0u64,
+        |total, (len, whole)| {
+            if whole { total.checked_add(len?) } else { None }
+        },
+    )
+}
+
 /// A size as Windows Explorer shows it: "512 KB", "12.5 MB", "1.2 GB".
 fn size(bytes: u64) -> String {
     const UNITS: [&str; 4] = ["KB", "MB", "GB", "TB"];
@@ -233,6 +246,18 @@ mod tests {
         assert_eq!(
             audio_estimate(Preset::Mp3, Some(10.0), None, None, Some(1)),
             Some(400_000)
+        );
+    }
+
+    #[test]
+    fn joined_files_are_estimated_only_when_kept_whole() {
+        assert_eq!(join_estimate([(Some(3), true), (Some(4), true)]), Some(7));
+        // A cover picture the join leaves out would be counted, so nothing is estimated.
+        assert_eq!(join_estimate([(Some(3), true), (Some(4), false)]), None);
+        assert_eq!(join_estimate([(Some(3), true), (None, true)]), None);
+        assert_eq!(
+            join_estimate([(Some(u64::MAX), true), (Some(1), true)]),
+            None
         );
     }
 
