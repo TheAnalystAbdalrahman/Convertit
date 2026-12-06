@@ -287,6 +287,9 @@ mod tests {
     #[test]
     fn any_range_resolves_inside_the_pdf_or_says_why_not() {
         let mut numbers = Numbers(0x9E37_79B9_7F4A_7C15);
+        // Each planned name, with the pages it was planned for: two different ranges never
+        // share one.
+        let mut planned = std::collections::HashMap::new();
         for _ in 0..20_000 {
             let pages = 1 + numbers.below(50);
             let first = numbers.below(60);
@@ -311,6 +314,11 @@ mod tests {
                         format!("a pages {from}-{to}.pdf")
                     };
                     assert_eq!(name, expected);
+                    let earlier = planned.insert(name.clone(), (from, to));
+                    assert!(
+                        earlier.is_none_or(|earlier| earlier == (from, to)),
+                        "{name} planned for {earlier:?} and {from}-{to}"
+                    );
                 }
                 Err(RangeError::Zero(_)) => assert!(first == 0 || last == Some(0)),
                 Err(RangeError::Reversed(_)) => {
@@ -561,6 +569,70 @@ mod tests {
         assert_eq!(widths[3], [(202.0, 0), (203.0, 0)]);
         assert_eq!(widths[5], [(203.0, 0)]);
         assert_eq!(fs::read_dir(&temp.0).unwrap().count(), 1 + ranges.len());
+    }
+
+    #[test]
+    fn real_engine_never_gives_two_parts_of_any_batch_one_file() {
+        let Some(engine) = test_pdf::engine() else {
+            return;
+        };
+        let temp = TempDir::new("split-batches");
+        let source = temp.0.join("a.pdf");
+        let widths = [(201, 0), (202, 0), (203, 0), (204, 0)];
+        fs::write(&source, test_pdf::sized(&widths)).unwrap();
+        let mut numbers = Numbers(0x2545_F491_4F6C_DD1D);
+        let mut made = Vec::new();
+        // Random batches into one folder, three parts at a time as the Split page runs
+        // them, so equal and overlapping ranges race for the same names.
+        for _ in 0..6 {
+            let ranges: Vec<_> = (0..2 + numbers.below(4))
+                .map(|_| {
+                    let first = 1 + numbers.below(4);
+                    let last = match numbers.below(3) {
+                        0 => None,
+                        _ => Some(first + numbers.below(5 - first)),
+                    };
+                    range(first, last)
+                })
+                .collect();
+            let ends = std::sync::Mutex::new(
+                (0..ranges.len())
+                    .map(|_| None::<JobEnd>)
+                    .collect::<Vec<_>>(),
+            );
+            crate::batch::run_all(ranges.len(), 3, |item| {
+                let end = run(
+                    &engine,
+                    &source,
+                    ranges[item],
+                    &AtomicBool::new(false),
+                    &mut |_| Ok(()),
+                    &mut |_| {},
+                );
+                ends.lock().unwrap()[item] = Some(end);
+            });
+            for (range, end) in ranges.iter().zip(ends.into_inner().unwrap()) {
+                let Some(JobEnd::Finished { output, .. }) = end else {
+                    panic!("{range:?}: {end:?}")
+                };
+                made.push((*range, output));
+            }
+        }
+        let mut outputs: Vec<_> = made.iter().map(|(_, output)| output.clone()).collect();
+        outputs.sort();
+        outputs.dedup();
+        assert_eq!(outputs.len(), made.len(), "{made:?}");
+        // Every part still holds its own pages: none was replaced by another.
+        for (range, output) in &made {
+            let last = range.last.unwrap_or(4) as usize;
+            let expected: Vec<_> = widths[range.first as usize - 1..last]
+                .iter()
+                .map(|&(width, turn)| (f64::from(width), i64::from(turn)))
+                .collect();
+            assert_eq!(pages_of(&engine, output), expected, "{range:?}");
+        }
+        assert!(leftovers(&temp.0).is_empty());
+        assert_eq!(walk(&temp.0).len(), 1 + made.len());
     }
 
     #[test]
