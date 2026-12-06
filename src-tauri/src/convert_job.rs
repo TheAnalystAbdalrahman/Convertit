@@ -1636,13 +1636,21 @@ mod tests {
         for name in &lists {
             fs::write(tmp.0.join(name), "ffconcat version 1.0\n").unwrap();
         }
-        // A folder named like a list is not a list.
-        fs::create_dir(tmp.0.join("convertit-merge-9-1-0.ffconcat")).unwrap();
-        // Process 7 has ended; 8 and 9 are running.
+        // A folder or a link named like a list of an ended process is not a list.
+        fs::create_dir(tmp.0.join("convertit-merge-7-2-0.ffconcat")).unwrap();
+        let link = "convertit-merge-7-3-0.ffconcat";
+        // Windows lets only some accounts create links; check it where it can.
+        let linked =
+            std::os::windows::fs::symlink_file(tmp.0.join("notes.ffconcat"), tmp.0.join(link))
+                .is_ok();
+        // Process 7 has ended; 8 is running.
         remove_stale_lists(&tmp.0, |pid| pid != 7);
         let mut left = lists.to_vec();
         left.remove(1);
-        left.push("convertit-merge-9-1-0.ffconcat".into());
+        left.push("convertit-merge-7-2-0.ffconcat".into());
+        if linked {
+            left.push(link.into());
+        }
         left.sort();
         assert_eq!(names(&tmp.0), left);
         assert_eq!(list_owner("convertit-merge-42-5-6.ffconcat"), Some(42));
