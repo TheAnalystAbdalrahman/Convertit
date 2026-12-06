@@ -1,0 +1,704 @@
+//! Plans cutting parts out of one local audio or video file by time (#31).
+//!
+//! Everything here is pure. It checks the requested parts against the file's length,
+//! names each part after its range, builds the FFprobe arguments that find where a fast
+//! cut really starts and the FFmpeg arguments for both cut modes, and checks a finished
+//! part. Running FFmpeg, reserving the output and publishing it are separate steps.
+
+use std::ffi::OsString;
+use std::fmt;
+use std::path::Path;
+
+use serde::{Deserialize, Serialize};
+
+use crate::media_convert::{Preset, duration_tolerance, encode_args, prefixed};
+use crate::media_join::joined_streams;
+use crate::media_probe::{MediaInfo, StreamKind};
+
+/// The most parts one split makes.
+pub const MAX_PARTS: usize = 20;
+/// The shortest part, in milliseconds.
+pub const MIN_PART_MS: u64 = 100;
+
+/// How a part is cut.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum CutMode {
+    /// Audio and video copied without re-encoding. FFmpeg starts the part at the keyframe
+    /// at or before the requested start, so it may start earlier than asked.
+    Fast,
+    /// The audio re-encoded with `Preset`, so the part starts and ends where asked, to
+    /// within one audio frame. Video is not kept: Convertit has no video encoder yet (#23).
+    Accurate(Preset),
+}
+
+/// One part, in milliseconds from the start of the file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Part {
+    pub start_ms: u64,
+    pub end_ms: u64,
+}
+
+impl fmt::Display for Part {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} to {}", clock(self.start_ms), clock(self.end_ms))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SplitError {
+    NoParts,
+    TooManyParts,
+    /// FFprobe gave no usable length, so no part can be checked against it.
+    UnknownLength,
+    EndNotAfterStart(Part),
+    TooShort(Part),
+    PastEnd {
+        part: Part,
+        length_ms: u64,
+    },
+    Duplicate(Part),
+    /// M4A (original quality) copies the audio, so it cannot cut accurately.
+    CopyNotAccurate,
+    /// The file has no audio or video to copy.
+    NothingToCopy,
+    UnusablePath,
+}
+
+impl fmt::Display for SplitError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NoParts => f.write_str("Add at least one part to cut."),
+            Self::TooManyParts => write!(f, "A file can be split into at most {MAX_PARTS} parts at once."),
+            Self::UnknownLength => {
+                f.write_str("Convertit cannot tell how long this file is, so it cannot be split.")
+            }
+            Self::EndNotAfterStart(part) => write!(f, "The part {part} must end after it starts."),
+            Self::TooShort(part) => write!(f, "The part {part} is shorter than 0.1 seconds."),
+            Self::PastEnd { part, length_ms } => write!(
+                f,
+                "The part {part} goes past the end of the file, which is {} long.",
+                clock(*length_ms)
+            ),
+            Self::Duplicate(part) => write!(f, "The part {part} is listed twice."),
+            Self::CopyNotAccurate => f.write_str(
+                "M4A (original quality) copies the audio, so it cannot cut accurately. Choose another format.",
+            ),
+            Self::NothingToCopy => f.write_str("This file has no audio or video to cut."),
+            Self::UnusablePath => f.write_str("The file's path cannot be passed to FFmpeg."),
+        }
+    }
+}
+
+impl std::error::Error for SplitError {}
+
+/// The file's length in whole milliseconds, rounded up, when FFprobe gave a usable one.
+pub fn length_ms(info: &MediaInfo) -> Option<u64> {
+    info.duration_seconds
+        .filter(|seconds| seconds.is_finite() && *seconds > 0.0)
+        .map(|seconds| (seconds * 1000.0).ceil() as u64)
+}
+
+/// Checks the parts against the file's length: each must end after it starts, last at
+/// least [`MIN_PART_MS`] and end within the file, and none may be listed twice. Parts may
+/// overlap: each is cut on its own.
+pub fn check_parts(parts: &[Part], length_ms: Option<u64>) -> Result<(), SplitError> {
+    if parts.is_empty() {
+        return Err(SplitError::NoParts);
+    }
+    if parts.len() > MAX_PARTS {
+        return Err(SplitError::TooManyParts);
+    }
+    let length_ms = length_ms.ok_or(SplitError::UnknownLength)?;
+    for (at, &part) in parts.iter().enumerate() {
+        if part.end_ms <= part.start_ms {
+            return Err(SplitError::EndNotAfterStart(part));
+        }
+        if part.end_ms - part.start_ms < MIN_PART_MS {
+            return Err(SplitError::TooShort(part));
+        }
+        if part.end_ms > length_ms {
+            return Err(SplitError::PastEnd { part, length_ms });
+        }
+        if parts[..at].contains(&part) {
+            return Err(SplitError::Duplicate(part));
+        }
+    }
+    Ok(())
+}
+
+/// A time as people read it: `0:05`, `1:02:03` or `1:05.25`.
+pub fn clock(ms: u64) -> String {
+    let (hours, minutes, seconds) = (ms / 3_600_000, ms / 60_000 % 60, ms / 1000 % 60);
+    let whole = if hours > 0 {
+        format!("{hours}:{minutes:02}:{seconds:02}")
+    } else {
+        format!("{minutes}:{seconds:02}")
+    };
+    format!("{whole}{}", fraction(ms))
+}
+
+/// The milliseconds of `ms` as a decimal fraction without trailing zeros, or nothing.
+fn fraction(ms: u64) -> String {
+    match ms % 1000 {
+        0 => String::new(),
+        rest => format!(".{rest:03}").trim_end_matches('0').to_string(),
+    }
+}
+
+/// A time that Windows accepts in a file name: `0m05s`, `1h02m03s` or `1m05.25s`.
+fn label(ms: u64) -> String {
+    let (hours, minutes, seconds) = (ms / 3_600_000, ms / 60_000 % 60, ms / 1000 % 60);
+    let hours = if hours > 0 {
+        format!("{hours}h{minutes:02}m")
+    } else {
+        format!("{minutes}m")
+    };
+    format!("{hours}{seconds:02}{}s", fraction(ms))
+}
+
+/// The name of a part of `stem`: `talk 1m05s-2m10s.m4a`.
+pub fn part_name(stem: &str, part: Part, extension: &str) -> String {
+    format!(
+        "{stem} {}-{}.{extension}",
+        label(part.start_ms),
+        label(part.end_ms)
+    )
+}
+
+/// Milliseconds as seconds for FFmpeg: `2.500`.
+fn seconds(ms: u64) -> String {
+    format!("{}.{:03}", ms / 1000, ms % 1000)
+}
+
+/// The stream whose packets decide where a fast cut starts: the first copied video
+/// stream, or else the first audio stream.
+pub fn sync_stream(info: &MediaInfo) -> Option<u32> {
+    let streams = joined_streams(info);
+    let first = |kind| streams.iter().find(|stream| stream.kind == kind);
+    first(StreamKind::Video)
+        .or_else(|| first(StreamKind::Audio))
+        .map(|stream| stream.index)
+}
+
+/// FFprobe's arguments to print the first packet of `stream` read after seeking to
+/// `start_ms`. FFprobe seeks as FFmpeg does, to the keyframe at or before that time, so the
+/// packet is where a fast cut starts.
+pub fn sync_point_args(
+    input: &Path,
+    stream: u32,
+    start_ms: u64,
+) -> Result<Vec<OsString>, SplitError> {
+    if !input.is_absolute() {
+        return Err(SplitError::UnusablePath);
+    }
+    let mut args: Vec<OsString> = [
+        "-hide_banner",
+        "-v",
+        "error",
+        "-protocol_whitelist",
+        "file",
+        "-select_streams",
+        &stream.to_string(),
+        "-read_intervals",
+        &format!("{}%+#1", seconds(start_ms)),
+        "-show_entries",
+        "packet=pts_time,flags",
+        "-of",
+        "csv=p=0",
+        "-i",
+    ]
+    .into_iter()
+    .map(OsString::from)
+    .collect();
+    args.push(prefixed(input));
+    Ok(args)
+}
+
+/// The time of the packet [`sync_point_args`] printed, `pts_time,flags`, if it has one.
+pub fn parse_sync_point(stdout: &[u8]) -> Option<f64> {
+    let text = std::str::from_utf8(stdout).ok()?;
+    let line = text.lines().map(str::trim).find(|line| !line.is_empty())?;
+    let time: f64 = line.split(',').next()?.parse().ok()?;
+    time.is_finite().then_some(time)
+}
+
+/// Where a fast cut of `part` really starts, in milliseconds. `sync` is the time
+/// [`parse_sync_point`] found. Without it, the start is worked out from the cut's length
+/// `cut_seconds`, since the part always ends where asked; without either, it is unknown and
+/// taken as asked. Never later than asked, and never before the file starts.
+pub fn actual_start_ms(part: Part, sync: Option<f64>, cut_seconds: Option<f64>) -> u64 {
+    let found = match (sync, cut_seconds) {
+        (Some(time), _) => time * 1000.0,
+        (None, Some(length)) if length.is_finite() => part.end_ms as f64 - length * 1000.0,
+        _ => return part.start_ms,
+    };
+    (found.round().max(0.0) as u64).min(part.start_ms)
+}
+
+fn head(part: Part, input: &Path, output: &Path) -> Result<Vec<OsString>, SplitError> {
+    if !input.is_absolute() || !output.is_absolute() {
+        return Err(SplitError::UnusablePath);
+    }
+    let mut args: Vec<OsString> = [
+        "-hide_banner",
+        "-nostdin",
+        "-v",
+        "error",
+        "-nostats",
+        "-progress",
+        "pipe:1",
+        "-protocol_whitelist",
+        "file",
+        "-ss",
+        &seconds(part.start_ms),
+        "-t",
+        &seconds(part.end_ms - part.start_ms),
+        "-i",
+    ]
+    .into_iter()
+    .map(OsString::from)
+    .collect();
+    args.push(prefixed(input));
+    Ok(args)
+}
+
+/// FFmpeg's arguments for a fast cut: `streams`, the source's indexes from
+/// [`joined_streams`], copied in order into `output`, written as `muxer`. Timestamps are
+/// shifted to start at zero.
+pub fn fast_args(
+    part: Part,
+    input: &Path,
+    streams: &[u32],
+    muxer: &str,
+    output: &Path,
+) -> Result<Vec<OsString>, SplitError> {
+    if streams.is_empty() {
+        return Err(SplitError::NothingToCopy);
+    }
+    let mut args = head(part, input, output)?;
+    for index in streams {
+        args.push("-map".into());
+        args.push(format!("0:{index}").into());
+    }
+    let rest = [
+        "-c",
+        "copy",
+        "-sn",
+        "-dn",
+        "-map_chapters",
+        "-1",
+        "-avoid_negative_ts",
+        "make_zero",
+        "-f",
+        muxer,
+        "-y",
+    ];
+    args.extend(rest.into_iter().map(OsString::from));
+    args.push(prefixed(output));
+    Ok(args)
+}
+
+/// FFmpeg's arguments for an accurate cut: audio `track` re-encoded with `preset`. FFmpeg
+/// decodes from the keyframe before the start and drops what comes before it.
+pub fn accurate_args(
+    part: Part,
+    preset: Preset,
+    input: &Path,
+    track: u32,
+    output: &Path,
+) -> Result<Vec<OsString>, SplitError> {
+    if preset == Preset::M4aCopy {
+        return Err(SplitError::CopyNotAccurate);
+    }
+    let mut args = head(part, input, output)?;
+    let map = format!("0:{track}");
+    let common = [
+        "-map",
+        map.as_str(),
+        "-vn",
+        "-sn",
+        "-dn",
+        "-map_chapters",
+        "-1",
+    ];
+    args.extend(common.iter().chain(encode_args(preset)).map(OsString::from));
+    args.push("-y".into());
+    args.push(prefixed(output));
+    Ok(args)
+}
+
+/// Checks a fast cut against its source: the same copied streams in the same order with
+/// the same format, sample rate, channels and picture size, and about `expected` seconds
+/// long.
+pub fn validate_fast(source: &MediaInfo, expected: f64, output: &MediaInfo) -> Result<(), String> {
+    let wrong = || "The part did not come out as expected.".to_string();
+    let (want, got) = (joined_streams(source), joined_streams(output));
+    if want.len() != got.len() || output.streams.len() != got.len() {
+        return Err(wrong());
+    }
+    for (want, got) in want.iter().zip(&got) {
+        let same = want.kind == got.kind
+            && want.codec == got.codec
+            && want.channels == got.channels
+            && want.details.sample_rate == got.details.sample_rate
+            && want.details.width == got.details.width
+            && want.details.height == got.details.height;
+        if !same {
+            return Err(wrong());
+        }
+    }
+    let found = output.duration_seconds.ok_or_else(wrong)?;
+    if (found - expected).abs() > duration_tolerance(expected) {
+        return Err(format!(
+            "The part is {found:.1} seconds long instead of about {expected:.1}."
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::media_probe::{StreamDetails, StreamInfo};
+    use std::path::PathBuf;
+
+    const fn part(start_ms: u64, end_ms: u64) -> Part {
+        Part { start_ms, end_ms }
+    }
+
+    fn stream(index: u32, kind: StreamKind, codec: &str) -> StreamInfo {
+        StreamInfo {
+            index,
+            kind,
+            codec: Some(codec.into()),
+            channels: (kind == StreamKind::Audio).then_some(2),
+            language: None,
+            duration_seconds: None,
+            details: StreamDetails {
+                sample_rate: (kind == StreamKind::Audio).then_some(48_000),
+                width: (kind == StreamKind::Video).then_some(160),
+                height: (kind == StreamKind::Video).then_some(120),
+                ..StreamDetails::default()
+            },
+        }
+    }
+
+    fn media(duration: Option<f64>, streams: Vec<StreamInfo>) -> MediaInfo {
+        MediaInfo {
+            container: "mov,mp4,m4a,3gp,3g2,mj2".into(),
+            duration_seconds: duration,
+            streams,
+        }
+    }
+
+    fn clip(duration: f64) -> MediaInfo {
+        media(
+            Some(duration),
+            vec![
+                stream(0, StreamKind::Video, "h264"),
+                stream(1, StreamKind::Audio, "aac"),
+            ],
+        )
+    }
+
+    fn strings(args: &[OsString]) -> Vec<String> {
+        args.iter()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect()
+    }
+
+    #[test]
+    fn parts_inside_the_file_are_accepted() {
+        let length = length_ms(&clip(59.9804));
+        assert_eq!(length, Some(59_981));
+        assert_eq!(
+            check_parts(&[part(0, 5_000), part(2_000, 59_981)], length),
+            Ok(())
+        );
+        // Overlapping parts are cut on their own.
+        assert_eq!(
+            check_parts(&[part(0, 3_000), part(1_000, 4_000)], length),
+            Ok(())
+        );
+        let most: Vec<Part> = (0..MAX_PARTS as u64)
+            .map(|n| part(n * 1_000, n * 1_000 + 500))
+            .collect();
+        assert_eq!(check_parts(&most, length), Ok(()));
+    }
+
+    #[test]
+    fn empty_reversed_short_late_and_repeated_parts_are_refused() {
+        let length = Some(10_000);
+        let cases = [
+            (vec![], SplitError::NoParts),
+            (
+                vec![part(3_000, 3_000)],
+                SplitError::EndNotAfterStart(part(3_000, 3_000)),
+            ),
+            (
+                vec![part(4_000, 3_000)],
+                SplitError::EndNotAfterStart(part(4_000, 3_000)),
+            ),
+            (
+                vec![part(3_000, 3_099)],
+                SplitError::TooShort(part(3_000, 3_099)),
+            ),
+            (
+                vec![part(9_000, 10_001)],
+                SplitError::PastEnd {
+                    part: part(9_000, 10_001),
+                    length_ms: 10_000,
+                },
+            ),
+            (
+                vec![part(10_500, 11_000)],
+                SplitError::PastEnd {
+                    part: part(10_500, 11_000),
+                    length_ms: 10_000,
+                },
+            ),
+            (
+                vec![part(0, 1_000), part(0, 1_000)],
+                SplitError::Duplicate(part(0, 1_000)),
+            ),
+        ];
+        for (parts, error) in cases {
+            assert_eq!(check_parts(&parts, length), Err(error.clone()), "{parts:?}");
+        }
+        let many: Vec<Part> = (0..=MAX_PARTS as u64)
+            .map(|n| part(n * 100, n * 100 + 100))
+            .collect();
+        assert_eq!(check_parts(&many, length), Err(SplitError::TooManyParts));
+        assert_eq!(
+            SplitError::PastEnd {
+                part: part(9_000, 10_001),
+                length_ms: 10_000
+            }
+            .to_string(),
+            "The part 0:09 to 0:10.001 goes past the end of the file, which is 0:10 long."
+        );
+    }
+
+    #[test]
+    fn a_file_of_unknown_length_cannot_be_split() {
+        for duration in [
+            None,
+            Some(0.0),
+            Some(-1.0),
+            Some(f64::NAN),
+            Some(f64::INFINITY),
+        ] {
+            let length = length_ms(&media(duration, vec![]));
+            assert_eq!(length, None, "{duration:?}");
+            assert_eq!(
+                check_parts(&[part(0, 1_000)], length),
+                Err(SplitError::UnknownLength)
+            );
+        }
+    }
+
+    #[test]
+    fn parts_are_named_after_their_range() {
+        assert_eq!(
+            part_name("talk", part(65_000, 130_000), "m4a"),
+            "talk 1m05s-2m10s.m4a"
+        );
+        assert_eq!(
+            part_name("talk", part(0, 100), "wav"),
+            "talk 0m00s-0m00.1s.wav"
+        );
+        assert_eq!(
+            part_name("a b", part(3_723_250, 3_725_000), "mp4"),
+            "a b 1h02m03.25s-1h02m05s.mp4"
+        );
+        assert_eq!(clock(5_000), "0:05");
+        assert_eq!(clock(65_250), "1:05.25");
+        assert_eq!(clock(3_723_007), "1:02:03.007");
+    }
+
+    #[test]
+    fn the_sync_stream_is_the_first_video_or_else_audio() {
+        assert_eq!(sync_stream(&clip(5.0)), Some(0));
+        let mut cover = stream(0, StreamKind::Video, "mjpeg");
+        cover.details.attached_picture = true;
+        let song = media(Some(5.0), vec![cover, stream(1, StreamKind::Audio, "aac")]);
+        assert_eq!(sync_stream(&song), Some(1));
+        let subtitles = media(Some(5.0), vec![stream(0, StreamKind::Subtitle, "mov_text")]);
+        assert_eq!(sync_stream(&subtitles), None);
+    }
+
+    #[test]
+    fn the_sync_point_is_the_first_packet_after_seeking() {
+        let input = PathBuf::from(r"C:\In\talk.mp4");
+        assert_eq!(
+            strings(&sync_point_args(&input, 0, 2_500).unwrap()),
+            [
+                "-hide_banner",
+                "-v",
+                "error",
+                "-protocol_whitelist",
+                "file",
+                "-select_streams",
+                "0",
+                "-read_intervals",
+                "2.500%+#1",
+                "-show_entries",
+                "packet=pts_time,flags",
+                "-of",
+                "csv=p=0",
+                "-i",
+                r"file:C:\In\talk.mp4",
+            ]
+        );
+        assert_eq!(
+            sync_point_args(Path::new("talk.mp4"), 0, 0),
+            Err(SplitError::UnusablePath)
+        );
+        assert_eq!(parse_sync_point(b"2.000000,K__\r\n"), Some(2.0));
+        assert_eq!(parse_sync_point(b"\n-0.021333,K__\n"), Some(-0.021333));
+        for output in [&b""[..], b"N/A,K__\n", b"nan,K__\n", b"\xff,K__"] {
+            assert_eq!(parse_sync_point(output), None, "{output:?}");
+        }
+    }
+
+    #[test]
+    fn a_fast_cut_starts_at_its_keyframe() {
+        let asked = part(2_500, 4_500);
+        assert_eq!(actual_start_ms(asked, Some(2.0), Some(2.52)), 2_000);
+        // Never later than asked, nor before the file starts.
+        assert_eq!(actual_start_ms(asked, Some(2.5004), None), 2_500);
+        assert_eq!(actual_start_ms(part(0, 1_000), Some(-0.021), None), 0);
+        // Without a sync point, the cut's length tells where it started.
+        assert_eq!(actual_start_ms(asked, None, Some(2.52)), 1_980);
+        assert_eq!(actual_start_ms(asked, None, Some(9.0)), 0);
+        assert_eq!(actual_start_ms(asked, None, None), 2_500);
+        assert_eq!(actual_start_ms(asked, None, Some(f64::NAN)), 2_500);
+    }
+
+    #[test]
+    fn fast_cuts_copy_the_streams_from_the_start() {
+        let args = fast_args(
+            part(2_500, 4_750),
+            Path::new(r"C:\In\talk.mp4"),
+            &[0, 1],
+            "mp4",
+            Path::new(r"C:\In\.convertit-1.tmp"),
+        )
+        .unwrap();
+        assert_eq!(
+            strings(&args),
+            [
+                "-hide_banner",
+                "-nostdin",
+                "-v",
+                "error",
+                "-nostats",
+                "-progress",
+                "pipe:1",
+                "-protocol_whitelist",
+                "file",
+                "-ss",
+                "2.500",
+                "-t",
+                "2.250",
+                "-i",
+                r"file:C:\In\talk.mp4",
+                "-map",
+                "0:0",
+                "-map",
+                "0:1",
+                "-c",
+                "copy",
+                "-sn",
+                "-dn",
+                "-map_chapters",
+                "-1",
+                "-avoid_negative_ts",
+                "make_zero",
+                "-f",
+                "mp4",
+                "-y",
+                r"file:C:\In\.convertit-1.tmp",
+            ]
+        );
+        let input = Path::new(r"C:\In\talk.mp4");
+        assert_eq!(
+            fast_args(part(0, 1_000), input, &[], "mp4", input),
+            Err(SplitError::NothingToCopy)
+        );
+        assert_eq!(
+            fast_args(part(0, 1_000), Path::new("talk.mp4"), &[0], "mp4", input),
+            Err(SplitError::UnusablePath)
+        );
+    }
+
+    #[test]
+    fn accurate_cuts_re_encode_the_audio_track() {
+        let input = Path::new(r"C:\In\talk.mp4");
+        let output = Path::new(r"C:\In\.convertit-2.tmp");
+        let args = accurate_args(part(1_234, 3_234), Preset::Mp3, input, 2, output).unwrap();
+        let args = strings(&args);
+        assert_eq!(
+            args[9..15],
+            ["-ss", "1.234", "-t", "2.000", "-i", r"file:C:\In\talk.mp4"]
+        );
+        assert_eq!(
+            args[15..],
+            [
+                "-map",
+                "0:2",
+                "-vn",
+                "-sn",
+                "-dn",
+                "-map_chapters",
+                "-1",
+                "-c:a",
+                "libmp3lame",
+                "-q:a",
+                "2",
+                "-f",
+                "mp3",
+                "-y",
+                r"file:C:\In\.convertit-2.tmp",
+            ]
+        );
+        assert_eq!(
+            accurate_args(part(0, 1_000), Preset::M4aCopy, input, 1, output),
+            Err(SplitError::CopyNotAccurate)
+        );
+        assert_eq!(
+            accurate_args(
+                part(0, 1_000),
+                Preset::M4aSmall,
+                input,
+                1,
+                Path::new("out.tmp")
+            ),
+            Err(SplitError::UnusablePath)
+        );
+    }
+
+    #[test]
+    fn a_fast_cut_must_keep_the_streams_and_length() {
+        let source = clip(10.0);
+        assert_eq!(validate_fast(&source, 2.5, &clip(2.52)), Ok(()));
+        assert!(
+            validate_fast(&source, 2.5, &clip(3.2))
+                .unwrap_err()
+                .contains("3.2 seconds long instead of about 2.5")
+        );
+        let audio_only = media(Some(2.5), vec![stream(0, StreamKind::Audio, "aac")]);
+        assert!(validate_fast(&source, 2.5, &audio_only).is_err());
+        let mut other = clip(2.5);
+        other.streams[1].codec = Some("mp3".into());
+        assert!(validate_fast(&source, 2.5, &other).is_err());
+        let mut extra = clip(2.5);
+        extra
+            .streams
+            .push(stream(2, StreamKind::Subtitle, "mov_text"));
+        assert!(validate_fast(&source, 2.5, &extra).is_err());
+        assert!(validate_fast(&source, 2.5, &media(None, clip(2.5).streams)).is_err());
+    }
+}
