@@ -122,6 +122,9 @@ pub enum PublishError {
     DestinationChanged,
     /// The platform or file system does not provide what ownership checks need.
     Unsupported,
+    /// The destination folder could not be opened, or a file could not be created in it.
+    Folder(io::ErrorKind),
+    /// Any other failure, such as one on the temporary file itself.
     Io(io::ErrorKind),
 }
 
@@ -145,7 +148,12 @@ impl fmt::Display for PublishError {
             Self::Unsupported => {
                 f.write_str("Saving outputs safely is not supported for this location.")
             }
-            Self::Io(kind) => match drive_problem(*kind) {
+            Self::Folder(kind) => match drive_problem(*kind) {
+                Some(reason) => f.write_str(reason),
+                None => write!(f, "The output could not be saved ({kind})."),
+            },
+            // Not about the folder, so only a full or read-only drive is named.
+            Self::Io(kind) => match drive_full(*kind) {
                 Some(reason) => f.write_str(reason),
                 None => write!(f, "The output could not be saved ({kind})."),
             },
@@ -169,10 +177,11 @@ pub fn drive_full(kind: io::ErrorKind) -> Option<&'static str> {
     })
 }
 
-/// What a failed reservation or publication in a folder means for the person saving: a
-/// full or read-only drive ([`drive_full`]), a folder Convertit may not write to, or one
-/// that is gone, as when a removable drive is taken out (#33). Only for errors about the
-/// destination folder; a file's own errors use [`drive_full`].
+/// What a failure to open the destination folder, or to create a file in it, means for the
+/// person saving: a full or read-only drive ([`drive_full`]), a folder Convertit may not
+/// write to, or one that is gone, as when a removable drive is taken out (#33). Only for
+/// errors about the folder ([`PublishError::Folder`]); a file's own errors use
+/// [`drive_full`].
 pub fn drive_problem(kind: io::ErrorKind) -> Option<&'static str> {
     if let Some(reason) = drive_full(kind) {
         return Some(reason);
@@ -611,7 +620,7 @@ mod imp {
             let dir = LocalPath::from_path(dir).map_err(PublishError::InvalidPath)?;
             let dir_path = dir.to_path_buf();
             // Follows a link at the folder itself, as every later path-based open does.
-            let dir_guard = open_directory(&dir_path).map_err(publish_error)?;
+            let dir_guard = open_directory(&dir_path).map_err(folder_error)?;
             let tag: AttributeTagInfo =
                 query(&dir_guard, FileAttributeTagInfo).map_err(publish_error)?;
             if tag.attributes & FILE_ATTRIBUTE_DIRECTORY == 0 {
@@ -641,7 +650,7 @@ mod imp {
                 let provisional = match created {
                     Ok(file) => file,
                     Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
-                    Err(error) => return Err(publish_error(error)),
+                    Err(error) => return Err(folder_error(error)),
                 };
                 // Closing `provisional` on any early return removes the new file.
                 let guard =
@@ -801,6 +810,14 @@ mod imp {
             if !self.settled {
                 let _ = self.remove();
             }
+        }
+    }
+
+    /// An error opening the destination folder or creating the temporary file in it.
+    fn folder_error(error: io::Error) -> PublishError {
+        match publish_error(error) {
+            PublishError::Io(kind) => PublishError::Folder(kind),
+            other => other,
         }
     }
 
@@ -1017,9 +1034,23 @@ mod tests {
             PublishError::Io(io::ErrorKind::ReadOnlyFilesystem).to_string(),
             "The drive is read-only, so nothing can be saved on it."
         );
+        // Only an error about the folder is blamed on it; one on the temporary file, such as
+        // a permission changed while the engine wrote it, is not.
+        assert_eq!(
+            PublishError::Folder(io::ErrorKind::PermissionDenied).to_string(),
+            "Convertit is not allowed to save in this folder."
+        );
         assert_eq!(
             PublishError::Io(io::ErrorKind::PermissionDenied).to_string(),
-            "Convertit is not allowed to save in this folder."
+            "The output could not be saved (permission denied)."
+        );
+        assert_eq!(
+            PublishError::Io(io::ErrorKind::NotFound).to_string(),
+            "The output could not be saved (entity not found)."
+        );
+        assert_eq!(
+            PublishError::Folder(io::ErrorKind::StorageFull).to_string(),
+            PublishError::Io(io::ErrorKind::StorageFull).to_string()
         );
         assert_eq!(
             PublishError::Io(io::ErrorKind::Interrupted).to_string(),
@@ -1448,7 +1479,7 @@ mod tests {
     fn reports_typed_errors_for_unusable_folders() {
         let dir = TempDir::new("missing");
         let missing = ReservedOutput::create(&dir.file("nope")).unwrap_err();
-        assert_eq!(missing, PublishError::Io(io::ErrorKind::NotFound));
+        assert_eq!(missing, PublishError::Folder(io::ErrorKind::NotFound));
         assert_eq!(
             missing.to_string(),
             "The folder could not be found. If it is on a removable drive, check that it is still connected."
