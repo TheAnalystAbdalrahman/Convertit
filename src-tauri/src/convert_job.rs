@@ -207,9 +207,9 @@ impl Watch for JobWatch<'_> {
 /// the next step, including while FFprobe or FFmpeg runs; a job cancelled before it ends
 /// always ends as cancelled.
 ///
-/// `reserved` hears about the temporary output before anything is written to it, so a
-/// crash can be cleaned up after. If it fails, the output is removed and the job fails with
-/// its message.
+/// `reserved` hears about the temporary output while it would still delete itself if the
+/// process ended, so the caller can record it before it can outlast a crash. If it fails,
+/// the output is removed and the job fails with its message.
 pub fn run_job(
     engine: &Engine,
     source: &Path,
@@ -252,16 +252,18 @@ pub fn run_job(
     let Some(dir) = source.parent() else {
         return stop("The source file has no folder.".into());
     };
-    let reservation = match ReservedOutput::create(dir) {
+    let not_created = |error: PublishError| {
+        format!("The output could not be created next to the source. {error}")
+    };
+    let mut reservation = match ReservedOutput::create(dir) {
         Ok(reservation) => reservation,
-        Err(error) => {
-            return stop(format!(
-                "The output could not be created next to the source. {error}"
-            ));
-        }
+        Err(error) => return stop(not_created(error)),
     };
     if let Err(message) = reserved(&reservation) {
         return discard(reservation, cancel, message);
+    }
+    if let Err(error) = reservation.keep() {
+        return discard(reservation, cancel, not_created(error));
     }
     let reserved = reservation;
     let args = match media_convert::ffmpeg_args(preset, source, chosen.index, reserved.temp_path())

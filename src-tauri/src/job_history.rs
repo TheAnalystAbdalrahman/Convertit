@@ -125,11 +125,12 @@ mod tests {
             JobHistory::new(Some(self.0.join("jobs")))
         }
 
-        /// A running job with a reserved output, as a crash leaves it.
-        fn crashed_job(&self, history: &JobHistory) -> (String, PathBuf) {
+        /// A running job with a recorded, kept reservation, as a crash during FFmpeg leaves
+        /// it. Without `kept`, the crash came after recording and before keeping.
+        fn crashed_job(&self, history: &JobHistory, kept: bool) -> (String, PathBuf) {
             let source = self.0.join("a.mp4");
             fs::write(&source, "source").unwrap();
-            let reserved = ReservedOutput::create(&self.0).unwrap();
+            let mut reserved = ReservedOutput::create(&self.0).unwrap();
             let temp = reserved.temp_path().to_path_buf();
             let id = history
                 .with(|store| {
@@ -139,8 +140,11 @@ mod tests {
                     Ok(id)
                 })
                 .unwrap();
-            std::mem::forget(reserved);
-            fs::write(&temp, "half an mp3").unwrap();
+            if kept {
+                reserved.keep().unwrap();
+                fs::write(&temp, "half an mp3").unwrap();
+            }
+            reserved.abandon();
             (id, temp)
         }
     }
@@ -155,8 +159,11 @@ mod tests {
     fn opening_removes_what_a_crashed_job_left_and_keeps_everything_else() {
         let dir = Dir::new();
         let history = dir.history();
-        let (crashed, temp) = dir.crashed_job(&history);
-        let (replaced, taken) = dir.crashed_job(&history);
+        let (crashed, temp) = dir.crashed_job(&history, true);
+        let (unkept, gone) = dir.crashed_job(&history, false);
+        // Windows removed the file that was never kept.
+        assert!(!gone.exists());
+        let (replaced, taken) = dir.crashed_job(&history, true);
         // Someone else's file took the second reservation's name.
         fs::remove_file(&taken).unwrap();
         fs::write(&taken, "not Convertit's").unwrap();
@@ -167,7 +174,7 @@ mod tests {
         assert!(!temp.exists());
         assert_eq!(fs::read_to_string(&taken).unwrap(), "not Convertit's");
         assert_eq!(fs::read_to_string(dir.0.join("a.mp4")).unwrap(), "source");
-        for id in [&crashed, &replaced] {
+        for id in [&crashed, &unkept, &replaced] {
             let job = jobs.iter().find(|job| &job.id == id).unwrap();
             assert_eq!(job.state, JobState::Interrupted);
             assert_eq!(job.partial, None);
@@ -178,7 +185,7 @@ mod tests {
     fn a_partial_that_cannot_be_removed_yet_stays_recorded() {
         let dir = Dir::new();
         let history = dir.history();
-        let (id, temp) = dir.crashed_job(&history);
+        let (id, temp) = dir.crashed_job(&history, true);
         drop(history);
         // Open without sharing DELETE, so removal fails for now.
         let busy = {
