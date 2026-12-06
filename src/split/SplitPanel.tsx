@@ -17,6 +17,7 @@ import {
   splitBlocker,
   splitStatus,
 } from './model';
+import { checkRanges, everyPage, overlaps, partName, rangeLabel, readRanges } from './ranges';
 import { StatusLine } from '../StatusLine';
 
 function errorText(error: unknown, fallback: string) {
@@ -73,6 +74,9 @@ export function SplitPanel({
   // The place of a part just removed: focus goes to the Remove button now there.
   const removed = useRef<number | null>(null);
   const [accurate, setAccurate] = useState(false);
+  // A PDF: every page as its own file, or the ranges typed.
+  const [everyOne, setEveryOne] = useState(false);
+  const [typedRanges, setTypedRanges] = useState('');
   const [preset, setPreset] = useState<AudioPreset>('mp3');
   const [picked, setPicked] = useState<number | null>(null);
   const [atOnce, setAtOnce] = useState(1);
@@ -115,7 +119,26 @@ export function SplitPanel({
   const tracks = detail && 'summary' in detail ? detail.summary.audio : [];
   const track = tracks.some((item) => item.index === picked) ? picked : (tracks[0]?.index ?? null);
   const checked = checkDrafts(fields, length);
-  const reason = splitBlocker(detail, accurate) ?? (typeof checked === 'string' ? checked : null);
+  const pdf = detail && 'pdf' in detail ? detail.pdf : null;
+  const ranges = pdf
+    ? everyOne
+      ? checkRanges(everyPage(pdf.pages), pdf.pages)
+      : readRanges(typedRanges, pdf.pages)
+    : null;
+  const problem = ranges === null ? checked : ranges;
+  const reason = splitBlocker(detail, accurate) ?? (typeof problem === 'string' ? problem : null);
+  const stem = (names[index] ?? '').replace(/\.[^.]*$/, '');
+  // The files a PDF's ranges make, named as Rust names them.
+  const preview =
+    pdf && Array.isArray(ranges)
+      ? (() => {
+          const files = ranges.map((range) => partName(stem, range, pdf.pages));
+          const shown = files.length > 3 ? [...files.slice(0, 3), `${files.length - 3} more`] : files;
+          const list = shown.length === 1 ? shown[0] : `${shown.slice(0, -1).join(', ')} and ${shown.at(-1)}`;
+          const twice = overlaps(ranges, pdf.pages) ? ' Some pages are in more than one file.' : '';
+          return `Makes ${list}.${twice}`;
+        })()
+      : null;
 
   /** Any change to what would be cut clears a finished split's results. */
   function changed() {
@@ -155,14 +178,24 @@ export function SplitPanel({
   }
 
   async function start() {
-    if (running || generation === null || reason || typeof checked === 'string') return;
+    if (running || generation === null || reason || typeof problem === 'string') return;
     const current = ++run.current;
     const name = names[index];
-    const rows: PartRow[] = checked.map((part, item) => ({
-      part,
-      cutAt: null,
-      row: { name, item, state: { stage: 'waiting' }, outcome: null },
-    }));
+    const waiting = (item: number) => ({ name, item, state: { stage: 'waiting' }, outcome: null }) as const;
+    const rows: PartRow[] =
+      pdf && Array.isArray(ranges)
+        ? ranges.map((range, item) => ({
+            part: null,
+            label: rangeLabel(range, pdf.pages),
+            cutAt: null,
+            row: waiting(item),
+          }))
+        : (checked as Exclude<typeof checked, string>).map((part, item) => ({
+            part,
+            label: rangeText(part),
+            cutAt: null,
+            row: waiting(item),
+          }));
     setNotice('');
     setCancelling(false);
     setStopping(new Set());
@@ -190,15 +223,17 @@ export function SplitPanel({
     pending.current = mine;
     let job: number;
     try {
-      job = await invoke<number>('start_split', {
-        generation,
-        index,
-        parts: checked,
-        cut,
-        track: accurate ? track : null,
-        atOnce,
-        channel,
-      });
+      job = pdf
+        ? await invoke<number>('start_pdf_split', { generation, index, ranges, atOnce, channel })
+        : await invoke<number>('start_split', {
+            generation,
+            index,
+            parts: checked,
+            cut,
+            track: accurate ? track : null,
+            atOnce,
+            channel,
+          });
     } catch (error) {
       if (current !== run.current) return;
       setBatch(null);
@@ -255,7 +290,9 @@ export function SplitPanel({
     <section className="convert-panel split-panel" aria-labelledby={`${id}-title`}>
       <h3 id={`${id}-title`}>Split</h3>
       <p className="hint">
-        Each part is saved as a new file next to the original, named after its times, such as talk 1m05s-2m10s.mp4.
+        {pdf
+          ? 'Each range of pages is saved as a new PDF next to the original, named after its pages, such as report pages 1-3.pdf.'
+          : 'Each part is saved as a new file next to the original, named after its times, such as talk 1m05s-2m10s.mp4.'}
       </p>
       <div className="convert-fields">
         {names.length > 1 && (
@@ -286,30 +323,85 @@ export function SplitPanel({
             </span>
           )}
         </p>
-        <fieldset className="presets" disabled={running}>
-          <legend>Cut</legend>
-          {[
-            { value: false, label: 'Fast', hint: FAST_HINT },
-            { value: true, label: 'Accurate, audio only', hint: ACCURATE_HINT },
-          ].map((item) => (
-            <label key={item.label} className="preset">
-              <input
-                type="radio"
-                name={`${id}-cut`}
-                checked={accurate === item.value}
-                onChange={() => {
-                  setAccurate(item.value);
-                  changed();
-                }}
-              />
-              <span>
-                {item.label}
-                <small>{item.hint}</small>
-              </span>
-            </label>
-          ))}
-        </fieldset>
-        {accurate && (
+        {pdf && (
+          <fieldset className="presets" disabled={running}>
+            <legend>Pages</legend>
+            {[
+              { value: false, label: 'Page ranges', hint: 'Each range becomes its own PDF. Ranges may overlap.' },
+              {
+                value: true,
+                label: 'Every page',
+                hint: pdf.pages === 1 ? 'The one page becomes its own PDF.' : `Each of the ${pdf.pages.toLocaleString('en-US')} pages becomes its own PDF.`,
+              },
+            ].map((item) => (
+              <label key={item.label} className="preset">
+                <input
+                  type="radio"
+                  name={`${id}-pages`}
+                  checked={everyOne === item.value}
+                  onChange={() => {
+                    setEveryOne(item.value);
+                    changed();
+                  }}
+                />
+                <span>
+                  {item.label}
+                  <small>{item.hint}</small>
+                </span>
+              </label>
+            ))}
+          </fieldset>
+        )}
+        {pdf && !everyOne && (
+          <label className="field">
+            <span>Ranges</span>
+            <input
+              type="text"
+              spellCheck={false}
+              autoComplete="off"
+              placeholder="1-3, 5, 8-"
+              aria-describedby={`${id}-ranges-hint`}
+              disabled={running}
+              value={typedRanges}
+              onChange={(event) => {
+                setTypedRanges(event.target.value);
+                changed();
+              }}
+            />
+          </label>
+        )}
+        {pdf && (
+          <p className="hint" id={`${id}-ranges-hint`}>
+            {`Type pages and ranges separated by commas, such as 1-3, 5 or 8- for page 8 to the end. This PDF has ${pdf.pages === 1 ? '1 page' : `${pdf.pages.toLocaleString('en-US')} pages`}.`}
+          </p>
+        )}
+        {pdf && preview && <p className="hint">{preview}</p>}
+        {!pdf && (
+          <fieldset className="presets" disabled={running}>
+            <legend>Cut</legend>
+            {[
+              { value: false, label: 'Fast', hint: FAST_HINT },
+              { value: true, label: 'Accurate, audio only', hint: ACCURATE_HINT },
+            ].map((item) => (
+              <label key={item.label} className="preset">
+                <input
+                  type="radio"
+                  name={`${id}-cut`}
+                  checked={accurate === item.value}
+                  onChange={() => {
+                    setAccurate(item.value);
+                    changed();
+                  }}
+                />
+                <span>
+                  {item.label}
+                  <small>{item.hint}</small>
+                </span>
+              </label>
+            ))}
+          </fieldset>
+        )}
+        {!pdf && accurate && (
           <label className="field">
             <span>Format</span>
             <select
@@ -328,7 +420,7 @@ export function SplitPanel({
             </select>
           </label>
         )}
-        {accurate && tracks.length > 1 && (
+        {!pdf && accurate && tracks.length > 1 && (
           <label className="field">
             <span>Audio track</span>
             <select
@@ -347,60 +439,62 @@ export function SplitPanel({
             </select>
           </label>
         )}
-        <fieldset className="split-parts" disabled={running}>
-          <legend>Parts</legend>
-          <p className="hint">
-            {`Times are seconds, m:ss or h:mm:ss, such as 90, 1:05 or 1:05.5.${length === null ? '' : ` The file is ${clock(length)} long.`}`}
-          </p>
-          <ol ref={partList}>
-            {fields.map((field, at) => (
-              <li key={field.key}>
-                <span className="part-number">{`Part ${at + 1}`}</span>
-                <label className="field">
-                  <span>Start</span>
-                  <input
-                    type="text"
-                    inputMode="decimal"
-                    spellCheck={false}
-                    aria-label={`Part ${at + 1} start`}
-                    value={field.start}
-                    onChange={(event) => edit(at, { start: event.target.value })}
-                  />
-                </label>
-                <label className="field">
-                  <span>End</span>
-                  <input
-                    type="text"
-                    inputMode="decimal"
-                    spellCheck={false}
-                    aria-label={`Part ${at + 1} end`}
-                    placeholder={length === null ? undefined : clock(length)}
-                    value={field.end}
-                    onChange={(event) => edit(at, { end: event.target.value })}
-                  />
-                </label>
-                <button
-                  type="button"
-                  className="btn btn-quiet"
-                  disabled={fields.length === 1}
-                  aria-label={`Remove part ${at + 1}`}
-                  onClick={() => removePart(at)}
-                >
-                  Remove
-                </button>
-              </li>
-            ))}
-          </ol>
-          <button
-            type="button"
-            className="btn btn-quiet"
-            ref={addButton}
-            disabled={fields.length >= MAX_PARTS}
-            onClick={addPart}
-          >
-            Add part
-          </button>
-        </fieldset>
+        {!pdf && (
+          <fieldset className="split-parts" disabled={running}>
+            <legend>Parts</legend>
+            <p className="hint">
+              {`Times are seconds, m:ss or h:mm:ss, such as 90, 1:05 or 1:05.5.${length === null ? '' : ` The file is ${clock(length)} long.`}`}
+            </p>
+            <ol ref={partList}>
+              {fields.map((field, at) => (
+                <li key={field.key}>
+                  <span className="part-number">{`Part ${at + 1}`}</span>
+                  <label className="field">
+                    <span>Start</span>
+                    <input
+                      type="text"
+                      inputMode="decimal"
+                      spellCheck={false}
+                      aria-label={`Part ${at + 1} start`}
+                      value={field.start}
+                      onChange={(event) => edit(at, { start: event.target.value })}
+                    />
+                  </label>
+                  <label className="field">
+                    <span>End</span>
+                    <input
+                      type="text"
+                      inputMode="decimal"
+                      spellCheck={false}
+                      aria-label={`Part ${at + 1} end`}
+                      placeholder={length === null ? undefined : clock(length)}
+                      value={field.end}
+                      onChange={(event) => edit(at, { end: event.target.value })}
+                    />
+                  </label>
+                  <button
+                    type="button"
+                    className="btn btn-quiet"
+                    disabled={fields.length === 1}
+                    aria-label={`Remove part ${at + 1}`}
+                    onClick={() => removePart(at)}
+                  >
+                    Remove
+                  </button>
+                </li>
+              ))}
+            </ol>
+            <button
+              type="button"
+              className="btn btn-quiet"
+              ref={addButton}
+              disabled={fields.length >= MAX_PARTS}
+              onClick={addPart}
+            >
+              Add part
+            </button>
+          </fieldset>
+        )}
       </div>
 
       <div className="row">
@@ -425,7 +519,7 @@ export function SplitPanel({
         <ol className="files split-results" aria-label={`Parts of ${batch.name}`}>
           {batch.rows.map((partRow, at) => {
             const { row } = partRow;
-            const range = rangeText(partRow.part);
+            const range = partRow.label;
             const text = stopping.has(at) && isActive(row) ? 'Cancelling…' : partStatus(partRow);
             return (
               <li key={at} className="queue-row" data-outcome={row.outcome ?? undefined}>
@@ -461,7 +555,7 @@ export function SplitPanel({
       {/* Each part's ending is read out once, with where a fast cut really runs. */}
       <div role="log" className="visually-hidden">
         {batch?.ended.map((item) => (
-          <p key={item}>{`Part ${item + 1}, ${rangeText(batch.rows[item].part)}: ${partStatus(batch.rows[item])}`}</p>
+          <p key={item}>{`Part ${item + 1}, ${batch.rows[item].label}: ${partStatus(batch.rows[item])}`}</p>
         ))}
       </div>
       <p role="alert" className="warning" hidden={!notice}>

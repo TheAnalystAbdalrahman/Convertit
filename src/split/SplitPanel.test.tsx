@@ -58,7 +58,7 @@ const talk: FileDetail = {
 function respond(job: number | Promise<number>) {
   invoke.mockImplementation(async (command: string) => {
     if (command === 'conversion_limits') return { default: 2, max: 4 };
-    if (command === 'start_split') return job;
+    if (command === 'start_split' || command === 'start_pdf_split') return job;
     return true;
   });
 }
@@ -261,6 +261,101 @@ test('images cannot be split', () => {
   render({ names: ['photo.png'], details: [{ image: { format: 'png', width: 2, height: 2 } }] });
   type(field('End'), '1');
   assert.equal(hint(), 'This is an image. Choose an audio or video file to split.');
+  assert.isTrue(button('Split')!.disabled);
+});
+
+const report: FileDetail = { pdf: { pages: 9, repaired: false } };
+const radio = (label: string) =>
+  [...container.querySelectorAll<HTMLLabelElement>('label.preset')]
+    .find((item) => item.querySelector('span')?.firstChild?.textContent === label)!
+    .querySelector('input')!;
+
+test('a PDF is split by the page ranges typed, each into its own PDF', async () => {
+  respond(6);
+  render({ names: ['report.pdf'], details: [report] });
+  await settle();
+  // A PDF has no times, cut or format to choose.
+  assert.isNull(container.querySelector('.split-parts'));
+  assert.notInclude(container.textContent!, 'Accurate, audio only');
+  assert.include(container.textContent!, 'This PDF has 9 pages.');
+  assert.equal(hint(), 'Type the pages to split out, such as 1-3, 5 or 8-.');
+  assert.isTrue(button('Split')!.disabled);
+
+  type(field('Ranges'), '9-7');
+  assert.equal(hint(), 'The range 9-7 ends before it starts.');
+  type(field('Ranges'), '1-3, 10');
+  assert.equal(hint(), 'There is no page 10: this PDF has 9 pages.');
+  type(field('Ranges'), '1-3, 3, 8-');
+  assert.isNull(hint());
+  assert.include(
+    container.textContent!,
+    'Makes report pages 1-3.pdf, report page 3.pdf and report pages 8-9.pdf. Some pages are in more than one file.',
+  );
+
+  await act(async () => button('Split')!.click());
+  const call = invoke.mock.calls.find((item) => item[0] === 'start_pdf_split')!;
+  assert.deepEqual(
+    { ...call[1], channel: undefined },
+    {
+      generation: 7,
+      index: 0,
+      ranges: [
+        { first: 1, last: 3 },
+        { first: 3, last: 3 },
+        { first: 8, last: null },
+      ],
+      atOnce: 2,
+      channel: undefined,
+    },
+  );
+  assert.isUndefined(invoke.mock.calls.find((item) => item[0] === 'start_split'));
+  assert.isTrue(field('Ranges').matches(':disabled'));
+  assert.equal(status(), 'Copying 3 parts: 0 done.');
+  send({ kind: 'item', item: 0, event: { kind: 'cutting' } });
+  assert.deepEqual(results()[0], 'Pages 1-3Copying the pages…Cancel');
+  send({ kind: 'item', item: 0, event: { kind: 'validating' } });
+  send({ kind: 'item', item: 0, event: { kind: 'finished', name: 'report pages 1-3.pdf' } });
+  send({ kind: 'item', item: 1, event: { kind: 'failed', message: 'Disk full.', cleaned: true } });
+  send({ kind: 'item', item: 2, event: { kind: 'finished', name: 'report pages 8-9.pdf' } });
+  send({ kind: 'done', succeeded: 2, failed: 1, cancelled: 0 });
+  assert.deepEqual(results(), [
+    'Pages 1-3Saved report pages 1-3.pdf.Show in folder',
+    'Page 3Disk full.',
+    'Pages 8-9Saved report pages 8-9.pdf.Show in folder',
+  ]);
+  assert.deepEqual(log(), [
+    'Part 1, Pages 1-3: Saved report pages 1-3.pdf.',
+    'Part 2, Page 3: Disk full.',
+    'Part 3, Pages 8-9: Saved report pages 8-9.pdf.',
+  ]);
+  assert.equal(status(), 'Done: 2 saved, 1 failed.');
+});
+
+test('every page of a PDF can be split into its own file', async () => {
+  respond(3);
+  render({ names: ['scan.final.pdf'], details: [{ pdf: { pages: 5, repaired: false } }] });
+  await settle();
+  act(() => radio('Every page').click());
+  assert.isUndefined([...container.querySelectorAll('label')].find((item) => item.textContent === 'Ranges'));
+  assert.include(container.textContent!, 'Each of the 5 pages becomes its own PDF.');
+  assert.include(
+    container.textContent!,
+    'Makes scan.final page 1.pdf, scan.final page 2.pdf, scan.final page 3.pdf and 2 more.',
+  );
+  await act(async () => button('Split')!.click());
+  const call = invoke.mock.calls.find((item) => item[0] === 'start_pdf_split')!;
+  assert.deepEqual(
+    call[1].ranges,
+    [1, 2, 3, 4, 5].map((page) => ({ first: page, last: page })),
+  );
+});
+
+test('a PDF too long to split page by page says so', async () => {
+  respond(1);
+  render({ names: ['big.pdf'], details: [{ pdf: { pages: 1001, repaired: false } }] });
+  await settle();
+  act(() => radio('Every page').click());
+  assert.equal(hint(), 'A PDF can be split into at most 1000 files at a time.');
   assert.isTrue(button('Split')!.disabled);
 });
 

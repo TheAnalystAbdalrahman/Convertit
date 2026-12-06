@@ -35,7 +35,7 @@ test('a file is split by its length, rounded up', () => {
   assert.equal(splitBlocker(undefined, false), 'Wait until this file has been read.');
   assert.equal(splitBlocker({ error: 'Unreadable.' }, false), 'Unreadable.');
   assert.include(splitBlocker({ image: { format: 'png', width: 1, height: 1 } }, false)!, 'This is an image.');
-  assert.include(splitBlocker({ pdf: { pages: 2, repaired: false } }, false)!, 'This is a PDF.');
+  assert.isNull(splitBlocker({ pdf: { pages: 2, repaired: false } }, false));
   assert.include(splitBlocker(song(null), false)!, 'cannot tell how long');
   assert.isNull(splitBlocker(song(2, 0), false));
   assert.include(splitBlocker(song(2, 0), true)!, 'no audio track to cut accurately');
@@ -77,7 +77,7 @@ const part = { startMs: 2_500, endMs: 4_500 };
 
 test('each part says how its cut is going, and where a fast cut really runs', () => {
   const status = (state: Row['state'], outcome: Row['outcome'] = null, cutAt: PartRow['cutAt'] = null) =>
-    partStatus({ part, row: row(state, outcome), cutAt });
+    partStatus({ part, label: '0:02.5 to 0:04.5', row: row(state, outcome), cutAt });
   assert.equal(status({ stage: 'waiting' }), 'Waiting');
   assert.equal(status({ stage: 'starting', name: 'talk.mp4', fraction: null }), 'Reading…');
   assert.equal(status({ stage: 'converting', name: 'talk.mp4', fraction: null }), 'Cutting…');
@@ -102,9 +102,20 @@ test('each part says how its cut is going, and where a fast cut really runs', ()
   );
 });
 
+test("a PDF's pages say how their copy is going", () => {
+  const pages = (state: Row['state'], outcome: Row['outcome'] = null) =>
+    partStatus({ part: null, label: 'Pages 2-3', row: row(state, outcome), cutAt: null });
+  assert.equal(pages({ stage: 'converting', name: 'a.pdf', fraction: null }), 'Copying the pages…');
+  assert.equal(pages({ stage: 'validating', name: 'a.pdf', fraction: 1 }), 'Checking the new PDF…');
+  const saved = { stage: 'ended', name: 'a.pdf', ok: true, saved: 'a pages 2-3.pdf', message: '' } as const;
+  assert.equal(pages(saved, 'converted'), 'Saved a pages 2-3.pdf.');
+  const rows = [{ part: null, label: 'Page 1', cutAt: null, row: row({ stage: 'waiting' }) }];
+  assert.equal(splitStatus(rows, false), 'Copying 1 part: 0 done.');
+});
+
 test('the parts being cut read as one batch', () => {
   const rows = (...outcomes: Row['outcome'][]) =>
-    outcomes.map((outcome) => ({ part, cutAt: null, row: row({ stage: 'waiting' }, outcome) }));
+    outcomes.map((outcome) => ({ part, label: '', cutAt: null, row: row({ stage: 'waiting' }, outcome) }));
   assert.equal(splitStatus(rows(null), false), 'Cutting 1 part: 0 done.');
   assert.equal(splitStatus(rows('converted', null, 'failed'), false), 'Cutting 3 parts: 2 done.');
   assert.equal(splitStatus(rows('converted', 'converted'), true), 'Done: 2 saved.');
