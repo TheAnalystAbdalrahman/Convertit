@@ -1,0 +1,48 @@
+import { describe, expect, it } from 'vitest';
+import { initialOrder, leaveOut, mergeAdvance, mergeText, move, type MergeState } from './model';
+
+const running: MergeState = { stage: 'running', step: 'reading', fraction: null };
+
+describe('merge order', () => {
+  it('starts with every file in the order chosen', () => {
+    expect(initialOrder(3)).toEqual([0, 1, 2]);
+    expect(initialOrder(0)).toEqual([]);
+  });
+
+  it('moves a file up or down and leaves one out', () => {
+    expect(move([0, 1, 2], 2, 0)).toEqual([2, 0, 1]);
+    expect(move([0, 1, 2], 0, 1)).toEqual([1, 0, 2]);
+    expect(move([0, 1, 2], 0, 3)).toEqual([0, 1, 2]);
+    expect(move([0, 1, 2], -1, 0)).toEqual([0, 1, 2]);
+    expect(leaveOut([2, 0, 1], 1)).toEqual([2, 1]);
+  });
+});
+
+describe('a running merge', () => {
+  it('reads as checking, merging with progress, then checking the result', () => {
+    expect(mergeText(running)).toBe('Checking that the files can be merged…');
+    const merging = mergeAdvance(running, { kind: 'merging' });
+    expect(mergeText(merging)).toBe('Merging…');
+    const halfway = mergeAdvance(merging, { kind: 'progress', outSeconds: 1, fraction: 0.42, done: false });
+    expect(mergeText(halfway)).toBe('Merging: 42%');
+    expect(mergeText(mergeAdvance(halfway, { kind: 'validating' }))).toBe('Checking the merged file…');
+  });
+
+  it('ends once, naming the merged file or the reason', () => {
+    const saved = mergeAdvance(running, { kind: 'finished', name: 'a joined.m4a' });
+    expect(saved).toEqual({
+      stage: 'ended',
+      ok: true,
+      saved: 'a joined.m4a',
+      message: 'Saved a joined.m4a next to the first file.',
+    });
+    // Nothing changes an ended merge.
+    expect(mergeAdvance(saved, { kind: 'failed', message: 'late', cleaned: true })).toBe(saved);
+    expect(mergeText(mergeAdvance(running, { kind: 'cancelled', cleaned: true }))).toBe(
+      'Merge cancelled. No merged file was kept.',
+    );
+    expect(mergeText(mergeAdvance(running, { kind: 'failed', message: 'b.m4a cannot be merged.', cleaned: false }))).toBe(
+      'b.m4a cannot be merged. A temporary file could not be removed.',
+    );
+  });
+});

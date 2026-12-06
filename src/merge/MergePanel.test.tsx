@@ -1,0 +1,179 @@
+// @vitest-environment jsdom
+import { act } from 'react';
+import { createRoot, type Root } from 'react-dom/client';
+import { afterEach, assert, beforeEach, test, vi } from 'vitest';
+import type { FileDetail } from '../convert/inspection';
+import type { ConvertEvent } from '../convert/job';
+
+const invoke = vi.fn();
+let sent: ((event: ConvertEvent) => void) | null = null;
+vi.mock('@tauri-apps/api/core', () => ({
+  invoke: (...args: unknown[]) => invoke(...args),
+  Channel: class {
+    constructor(handler: (event: ConvertEvent) => void) {
+      sent = handler;
+    }
+  },
+}));
+
+const { MergePanel } = await import('./MergePanel');
+
+(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+
+let container: HTMLDivElement;
+let root: Root;
+
+beforeEach(() => {
+  container = document.createElement('div');
+  document.body.append(container);
+  root = createRoot(container);
+  invoke.mockReset();
+  invoke.mockResolvedValue(undefined);
+  sent = null;
+});
+
+afterEach(() => {
+  act(() => root.unmount());
+  container.remove();
+});
+
+const tone: FileDetail = {
+  summary: {
+    container: 'mov',
+    durationSeconds: 2,
+    hasVideo: false,
+    audio: [{ index: 0, codec: 'aac', channels: 2, language: null }],
+  },
+};
+
+const NAMES = ['a.m4a', 'b.m4a', 'c.m4a'];
+
+const button = (label: string) =>
+  [...container.querySelectorAll('button')].find(
+    (item) => item.textContent === label || item.getAttribute('aria-label') === label,
+  );
+const status = () => container.querySelector('.job-status')?.textContent;
+const order = () => [...container.querySelectorAll('.merge-order .file-name')].map((item) => item.textContent);
+const click = (label: string) => act(() => button(label)!.click());
+const send = (event: ConvertEvent) => act(() => sent!(event));
+
+function render(
+  props: {
+    names?: string[];
+    details?: (FileDetail | undefined)[];
+    selection?: number;
+    generation?: number | null;
+    onEnded?: () => void;
+  } = {},
+) {
+  const names = props.names ?? NAMES;
+  act(() =>
+    root.render(
+      <MergePanel
+        desktop
+        selection={props.selection ?? 1}
+        generation={props.generation === undefined ? 7 : props.generation}
+        names={names}
+        details={props.details ?? names.map(() => tone)}
+        onEnded={props.onEnded}
+      />,
+    ),
+  );
+}
+
+test('merges the files in the order set, and can show the result', async () => {
+  invoke.mockImplementation(async (command: string) => (command === 'start_merge' ? 41 : undefined));
+  const ended = vi.fn();
+  render({ onEnded: ended });
+  assert.deepEqual(order(), NAMES);
+  click('Move c.m4a up');
+  click('Move a.m4a down');
+  assert.deepEqual(order(), ['c.m4a', 'a.m4a', 'b.m4a']);
+  assert.isTrue(button('Move c.m4a up')!.disabled);
+  assert.isTrue(button('Move b.m4a down')!.disabled);
+
+  await act(async () => button('Merge')!.click());
+  const call = invoke.mock.calls.find((item) => item[0] === 'start_merge')!;
+  assert.deepEqual({ ...call[1], channel: undefined }, { generation: 7, order: [2, 0, 1], channel: undefined });
+  assert.equal(status(), 'Checking that the files can be merged…');
+  assert.isTrue(button('Move a.m4a up')!.disabled);
+  send({ kind: 'merging' });
+  send({ kind: 'progress', outSeconds: 3, fraction: 0.5, done: false });
+  assert.equal(status(), 'Merging: 50%');
+  send({ kind: 'validating' });
+  send({ kind: 'finished', name: 'c joined.m4a' });
+  assert.equal(status(), 'Saved c joined.m4a next to c.m4a.');
+  assert.equal(ended.mock.calls.length, 1);
+  await act(async () => button('Show in folder')!.click());
+  assert.deepEqual(invoke.mock.calls.at(-1), ['show_conversion_output', { job: 41 }]);
+
+  // Changing the order starts again; a new selection is merged in the order chosen.
+  click('Move a.m4a up');
+  assert.isUndefined(button('Show in folder'));
+  render({ selection: 2 });
+  assert.deepEqual(order(), NAMES);
+});
+
+test('a merge can be cancelled once Rust has claimed it', async () => {
+  invoke.mockImplementation(async (command: string) => (command === 'start_merge' ? 9 : true));
+  render();
+  await act(async () => button('Merge')!.click());
+  await act(async () => button('Cancel')!.click());
+  assert.deepEqual(invoke.mock.calls.at(-1), ['cancel_conversion', { job: 9 }]);
+  assert.equal(status(), 'Cancelling…');
+  send({ kind: 'cancelled', cleaned: true });
+  assert.equal(status(), 'Merge cancelled. No merged file was kept.');
+  assert.isDefined(button('Merge'));
+});
+
+test('files left out are not merged, and fewer than two cannot be', async () => {
+  render();
+  click('Leave b.m4a out');
+  assert.deepEqual(order(), ['a.m4a', 'c.m4a']);
+  assert.include(container.textContent, '1 of 3 chosen files left out.');
+  click('Leave a.m4a out');
+  assert.isTrue(button('Merge')!.disabled);
+  assert.include(container.textContent, 'Choose at least two files to merge.');
+  click('Use all files again');
+  assert.deepEqual(order(), NAMES);
+  assert.isFalse(button('Merge')!.disabled);
+});
+
+test('a refused merge shows the reason, and nothing starts before the files are read', async () => {
+  render({ generation: null });
+  assert.isTrue(button('Merge')!.disabled);
+  invoke.mockImplementation(async (command: string) => {
+    if (command === 'start_merge') throw 'Another conversion is running.';
+  });
+  render();
+  await act(async () => button('Merge')!.click());
+  assert.equal(status(), 'Another conversion is running.');
+  invoke.mockResolvedValue(3);
+  await act(async () => button('Merge')!.click());
+  send({ kind: 'failed', message: 'b.m4a cannot be merged with a.m4a without re-encoding.', cleaned: true });
+  assert.equal(status(), 'b.m4a cannot be merged with a.m4a without re-encoding.');
+  assert.isUndefined(button('Show in folder'));
+});
+
+test('a running merge keeps showing its own files when new ones are chosen', async () => {
+  invoke.mockImplementation(async (command: string) => (command === 'start_merge' ? 5 : undefined));
+  render();
+  click('Move c.m4a up');
+  await act(async () => button('Merge')!.click());
+  render({ selection: 2, names: ['x.mp4', 'y.mp4'] });
+  assert.deepEqual(order(), ['a.m4a', 'c.m4a', 'b.m4a']);
+  assert.isUndefined(button('Move x.mp4 up'));
+  send({ kind: 'finished', name: 'a joined.m4a' });
+  // Once it ends, the new files are listed; the ending still names the merge's files.
+  assert.deepEqual(order(), ['x.mp4', 'y.mp4']);
+  assert.equal(status(), 'Saved a joined.m4a next to a.m4a.');
+  await act(async () => button('Show in folder')!.click());
+  assert.deepEqual(invoke.mock.calls.at(-1), ['show_conversion_output', { job: 5 }]);
+});
+
+test('Merge waits until every file in the order has been read', () => {
+  render({ details: [tone, undefined, tone] });
+  assert.isTrue(button('Merge')!.disabled);
+  click('Leave b.m4a out');
+  assert.isFalse(button('Merge')!.disabled);
+});

@@ -1,0 +1,77 @@
+/** Merge page model: the order files are joined in, and how a running merge reads. */
+import type { ConvertEvent } from '../convert/job';
+
+export type MergeState =
+  | { stage: 'idle' }
+  | { stage: 'running'; step: 'reading' | 'merging' | 'checking'; fraction: number | null }
+  | { stage: 'ended'; ok: boolean; message: string; saved: string | null };
+
+/** Every chosen file, in the order chosen. */
+export function initialOrder(count: number): number[] {
+  return Array.from({ length: count }, (_, index) => index);
+}
+
+/** `order` with the file at `from` moved to `to`; unchanged when either is out of range. */
+export function move(order: readonly number[], from: number, to: number): number[] {
+  if (from === to || from < 0 || to < 0 || from >= order.length || to >= order.length) return [...order];
+  const next = [...order];
+  const [item] = next.splice(from, 1);
+  next.splice(to, 0, item);
+  return next;
+}
+
+/** `order` without the file at `at`. */
+export function leaveOut(order: readonly number[], at: number): number[] {
+  return order.filter((_, index) => index !== at);
+}
+
+/** The merge state after `event`. Rust sends updates, then exactly one ending. */
+export function mergeAdvance(state: MergeState, event: ConvertEvent): MergeState {
+  if (state.stage !== 'running') return state;
+  switch (event.kind) {
+    case 'started':
+      return state;
+    case 'merging':
+      return { stage: 'running', step: 'merging', fraction: null };
+    case 'progress':
+      return { stage: 'running', step: 'merging', fraction: event.fraction };
+    case 'validating':
+      return { stage: 'running', step: 'checking', fraction: 1 };
+    case 'finished':
+      return {
+        stage: 'ended',
+        ok: true,
+        saved: event.name,
+        message: `Saved ${event.name} next to the first file.`,
+      };
+    case 'cancelled':
+      return {
+        stage: 'ended',
+        ok: false,
+        saved: null,
+        message: event.cleaned
+          ? 'Merge cancelled. No merged file was kept.'
+          : 'Merge cancelled, but a temporary file could not be removed.',
+      };
+    case 'failed':
+      return {
+        stage: 'ended',
+        ok: false,
+        saved: null,
+        message: event.cleaned ? event.message : `${event.message} A temporary file could not be removed.`,
+      };
+  }
+}
+
+/** Status text for a running merge, such as "Merging: 42%". */
+export function mergeText(state: MergeState): string {
+  if (state.stage !== 'running') return state.stage === 'ended' ? state.message : '';
+  switch (state.step) {
+    case 'reading':
+      return 'Checking that the files can be merged…';
+    case 'merging':
+      return state.fraction === null ? 'Merging…' : `Merging: ${Math.round(state.fraction * 100)}%`;
+    case 'checking':
+      return 'Checking the merged file…';
+  }
+}

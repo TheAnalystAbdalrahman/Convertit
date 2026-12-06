@@ -611,7 +611,7 @@ fn spawn_job(
             if let convert_job::JobEnd::Finished { output, .. } = &end
                 && let Ok(mut last) = app.state::<LastOutput>().0.lock()
             {
-                *last = Some(output.clone());
+                *last = Some((id, output.clone()));
             }
             // Released before the ending is sent, so the page can start the next job at once.
             let close = slot.release();
@@ -985,25 +985,32 @@ async fn clear_finished_jobs(window: tauri::WebviewWindow) -> Result<usize, Stri
         .map_err(|_| "The job history could not be cleared.".to_string())?
 }
 
-/// The last converted file, the only path "Show in folder" may open.
+/// The file the last single job made, with that job's ID: the only path "Show in folder"
+/// may open.
 #[derive(Default)]
-struct LastOutput(Mutex<Option<PathBuf>>);
+struct LastOutput(Mutex<Option<(u64, PathBuf)>>);
 
-/// Opens File Explorer with the last converted file selected.
+impl LastOutput {
+    /// The file job `job` made, if it is still the last one.
+    fn of(&self, job: u64) -> Option<PathBuf> {
+        let last = self.0.lock().ok()?;
+        last.as_ref()
+            .filter(|(id, _)| *id == job)
+            .map(|(_, path)| path.clone())
+    }
+}
+
+/// Opens File Explorer with the file job `job` made selected, if no later job has made one.
 #[tauri::command]
 fn show_conversion_output(
     window: tauri::WebviewWindow,
+    job: u64,
     last: tauri::State<'_, LastOutput>,
 ) -> Result<(), String> {
     if window.label() != MAIN_WINDOW {
         return Err("Conversion is only available in the main window.".into());
     }
-    let path = last
-        .0
-        .lock()
-        .ok()
-        .and_then(|path| path.clone())
-        .ok_or("There is no converted file to show.")?;
+    let path = last.of(job).ok_or("There is no converted file to show.")?;
     reveal_in_explorer(&path).map_err(|_| "File Explorer could not be opened.".to_string())
 }
 
@@ -1657,6 +1664,18 @@ mod tests {
         assert_eq!(view.jobs[1].output.as_deref(), Some("b joined.m4a"));
         drop(history);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn show_in_folder_opens_only_the_named_jobs_file() {
+        let last = LastOutput::default();
+        assert_eq!(last.of(1), None);
+        *last.0.lock().unwrap() = Some((1, PathBuf::from("a joined.m4a")));
+        assert_eq!(last.of(1), Some(PathBuf::from("a joined.m4a")));
+        // A later job's file replaces it, so the first job's button finds nothing.
+        *last.0.lock().unwrap() = Some((2, PathBuf::from("b.mp3")));
+        assert_eq!(last.of(1), None);
+        assert_eq!(last.of(2), Some(PathBuf::from("b.mp3")));
     }
 
     #[test]
