@@ -15,7 +15,7 @@ Convert · Compress · Merge · Split · Rename
 
 ## Why
 
-Converting, shrinking and renaming files shouldn't need a subscription, an account or an upload to someone else's server. Convertit is a free desktop app being built to do this everyday file work on your own computer. Today you can turn the audio in MP4, M4A and WAV files into MP3 or M4A (keeping the original audio in M4A needs an AAC track), convert and shrink JPEG, PNG and WebP images, many files at a time, join MP4, M4A and WAV files into one in the order you choose, and rename many files at once with undo. PDFs and video are still being built. It is the first in a series of free apps, with their source public on GitHub, built to replace software people are used to paying for every month.
+Converting, shrinking and renaming files shouldn't need a subscription, an account or an upload to someone else's server. Convertit is a free desktop app being built to do this everyday file work on your own computer. Today you can turn the audio in MP4, M4A and WAV files into MP3 or M4A (keeping the original audio in M4A needs an AAC track), convert and shrink JPEG, PNG and WebP images, many files at a time, join MP4 and M4A files, or WAV files, into one in the order you choose, and rename many files at once with undo. PDFs and video are still being built. It is the first in a series of free apps, with their source public on GitHub, built to replace software people are used to paying for every month.
 
 ## Principles
 
@@ -32,7 +32,7 @@ Converting, shrinking and renaming files shouldn't need a subscription, an accou
 - **Images.** Choose or drop JPEG, PNG or WebP images and see each one's type and size. Convert them to JPEG, PNG or WebP at high quality, balanced or small size. The picture is turned the way it is meant to be shown. Location and other photo details are removed, and transparent areas become white in JPEG. A few run at a time, and each file shows its own progress, result, Cancel and Show in folder. Files that cannot be converted are skipped, with the reason shown.
 
 Audio and images both run in the same list. A mixed selection converts the files that match the chosen format and skips the others, with the reason shown.
-- **Merge.** Choose or drop MP4, M4A or WAV files, set their order, and join them into one file without re-encoding. The new file is saved next to the first, named after it with " joined" added, such as `talk joined.m4a`, or `talk joined (2).m4a` if that name is taken. Before anything is written, Convertit checks that the files can be joined: their audio and video tracks must be in the same order, with the same supported formats and settings. If they can't, it says which file differs and how. Only audio and video are kept; subtitles and cover pictures are left out. A merge shows its progress, can be cancelled and offers Show in folder.
+- **Merge.** Choose or drop MP4, M4A or WAV files, set their order, and join them into one file without re-encoding. MP4 and M4A files can be joined with each other; WAV files only with other WAV files. The new file is saved next to the first, named after it with " joined" added, such as `talk joined.m4a`, or `talk joined (2).m4a` if that name is taken. Before anything is written, Convertit checks that the files can be joined: their audio and video tracks must be in the same order, with the same supported formats and settings. If they can't, it says which file differs and how. Only audio and video are kept; subtitles and cover pictures are left out. A merge shows its progress, can be cancelled and offers Show in folder.
 - **Recent conversions.** Convert keeps a list of past conversions and merges, even after a crash, with Retry for one that failed, was cancelled or was interrupted, if its originals are unchanged.
 - **Rename.** Preview every new name, then rename the files and undo the last rename if you change your mind. Undo leaves alone any file edited or moved since.
 
@@ -56,7 +56,7 @@ The Compress and Split sections don't do anything yet. To save space, use the sm
 | Convert and compress JPEG, PNG and WebP images | ✅ Available |
 | Merge, split and slim down PDFs | 📋 Planned |
 | Convert and compress common video formats | 📋 Planned |
-| Merge compatible MP4, M4A and WAV files in the order you choose, without re-encoding | ✅ Available |
+| Merge compatible MP4 and M4A files, or WAV files, in the order you choose, without re-encoding | ✅ Available |
 | Split audio and video | 📋 Planned |
 | Saved presets and watched folders | 📋 Planned |
 | Windows installer | 📋 Planned |
@@ -81,7 +81,7 @@ The Compress and Split sections don't do anything yet. To save space, use the sm
 - Convert adds two formats for saving space: a smaller MP3, and M4A at a fixed 128 kbit/s. Neither is always smaller than the original, so a result that ends up larger says so.
 - Convert records each conversion. Recent conversions lists them with Retry, which first checks that the original is unchanged, and Clear finished. If Convertit closes before a conversion finishes, the next start marks it as interrupted, along with any that were still waiting. It also removes the unfinished file a conversion left, if that is still the file Convertit made; one it cannot remove yet is tried again at the next start. FFmpeg stops when Convertit does.
 - Convert handles JPEG, PNG and WebP images: choose or drop them, see each one's type and size, and convert them to JPEG, PNG or WebP at high quality, balanced or small size, in the same list, history and Retry as audio. The picture is turned the way it is meant to be shown, and location and other photo details are removed. A colour profile is kept when it still describes the converted picture. Animated WebP and other image types are refused with a reason. Each result is checked before it is saved, and it never replaces an existing file.
-- Merge joins MP4, M4A or WAV files, in the order you choose, into one file next to the first, without re-encoding. It first checks that the files' audio and video tracks are in the same order, with the same supported formats and settings, and if not, it says which file differs and how. A merge shows progress and can be cancelled. Its result is checked before it is saved and never replaces an existing file. Merges are listed in Recent conversions with Retry, which first checks that none of the files changed.
+- Merge joins MP4 and M4A files, or WAV files, in the order you choose, into one file next to the first, without re-encoding. It first checks that the files' audio and video tracks are in the same order, with the same supported formats and settings, and if not, it says which file differs and how. A merge shows progress and can be cancelled. Its result is checked before it is saved and never replaces an existing file. Merges are listed in Recent conversions with Retry, which first checks that none of the files changed.
 - Every change to `main` is built and checked on Windows automatically.
 
 ## Download
