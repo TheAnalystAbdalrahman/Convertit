@@ -185,6 +185,29 @@ test('Merge waits until every file in the order has been read', () => {
   assert.isFalse(button('Merge')!.disabled);
 });
 
+test('PDFs show how many pages the merged file will have, and cannot be mixed with media', async () => {
+  const pdf = (pages: number): FileDetail => ({ pdf: { pages, repaired: false } });
+  invoke.mockResolvedValue(4);
+  render({ names: ['a.pdf', 'b.pdf', 'c.m4a'], details: [pdf(3), pdf(1_200), tone] });
+  assert.include(container.textContent, 'PDF · 1,200 pages');
+  assert.include(container.textContent, 'PDFs can only be merged with other PDFs.');
+  assert.isTrue(button('Merge')!.disabled);
+  click('Leave c.m4a out');
+  assert.notInclude(container.textContent, 'PDFs can only be merged');
+  assert.include(container.textContent, 'The merged PDF will have 1,203 pages.');
+  click('Move b.pdf up');
+  await act(async () => button('Merge')!.click());
+  assert.deepEqual(invoke.mock.calls.at(-1)?.slice(0, 1), ['start_merge']);
+  assert.deepEqual((invoke.mock.calls.at(-1)?.[1] as { order: number[] }).order, [1, 0]);
+  send({ kind: 'finished', name: 'b joined.pdf' });
+  assert.equal(status(), 'Saved b joined.pdf next to b.pdf.');
+});
+
+test('a single page reads as one page', () => {
+  render({ names: ['a.pdf', 'b.pdf'], details: [{ pdf: { pages: 1, repaired: false } }, { error: 'Damaged.' }] });
+  assert.include(container.textContent, 'The merged PDF will have 1 page.');
+});
+
 test('keyboard focus stays in the list when rows move or are left out', () => {
   render({ names: ['a.m4a', 'b.m4a', 'c.m4a', 'd.m4a'] });
   const press = (label: string) => {

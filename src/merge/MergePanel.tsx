@@ -2,7 +2,7 @@ import { Channel, invoke } from '@tauri-apps/api/core';
 import { useId, useLayoutEffect, useRef, useState } from 'react';
 import { describeDetail, type FileDetail } from '../convert/inspection';
 import type { ConvertEvent } from '../convert/job';
-import { initialOrder, leaveOut, mergeAdvance, mergeText, move, type MergeState } from './model';
+import { initialOrder, leaveOut, mergeAdvance, mergeKind, mergeText, move, type MergeState } from './model';
 import { StatusLine } from '../StatusLine';
 
 function errorText(error: unknown, fallback: string) {
@@ -144,6 +144,8 @@ export function MergePanel({
   // A running merge shows its own files, even after new files are chosen.
   const shownRun = running && run !== null && run.selection !== selection ? run : null;
   const ready = order.every((index) => detailOf(index) !== undefined);
+  const kind = mergeKind(order.map(detailOf));
+  const mixed = kind?.kind === 'mixed';
   const status =
     merge.stage === 'ended' && merge.ok && merge.saved && run
       ? `Saved ${merge.saved} next to ${run.names[0]}.`
@@ -153,8 +155,9 @@ export function MergePanel({
     <section className="convert-panel merge-panel" aria-labelledby={`${id}-title`}>
       <h3 id={`${id}-title`}>Merge</h3>
       <p className="hint">
-        The files are joined in this order into one file next to the first, without re-encoding. MP4,
-        M4A and WAV files can be merged when they share the same format and settings.
+        The files are joined in this order into one file next to the first. MP4, M4A and WAV files are
+        joined without re-encoding when they share the same format and settings. PDFs are joined page
+        by page.
       </p>
       {shownRun ? (
         <ol className="files merge-order" tabIndex={0} aria-label={`Merging ${shownRun.names.length} files`}>
@@ -238,13 +241,23 @@ export function MergePanel({
           <button
             type="button"
             className="btn"
-            disabled={!desktop || generation === null || order.length < 2 || !ready}
+            disabled={!desktop || generation === null || order.length < 2 || !ready || mixed}
             onClick={() => void start()}
           >
             Merge
           </button>
         )}
         {!running && order.length < 2 && <p className="hint">Choose at least two files to merge.</p>}
+        {!running && order.length >= 2 && mixed && (
+          <p className="hint">PDFs can only be merged with other PDFs. Leave out the other files.</p>
+        )}
+        {!running && order.length >= 2 && kind?.kind === 'pdf' && (
+          <p className="hint">
+            {kind.pages === 1
+              ? 'The merged PDF will have 1 page.'
+              : `The merged PDF will have ${kind.pages.toLocaleString('en-US')} pages.`}
+          </p>
+        )}
       </div>
 
       {running && (

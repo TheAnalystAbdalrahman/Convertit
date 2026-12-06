@@ -73,7 +73,7 @@ function usesInputs(tool: Tool) {
 
 const DROP_HINTS: Record<InputTool, string> = {
   convert: 'Drop MP4, M4A or WAV files, or JPEG, PNG or WebP images, here, or',
-  merge: 'Drop the MP4, M4A or WAV files to merge here, or',
+  merge: 'Drop the MP4, M4A, WAV or PDF files to merge here, or',
   split: 'Drop the MP4, M4A or WAV file to split here, or',
 };
 

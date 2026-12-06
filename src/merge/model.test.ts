@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
-import { initialOrder, leaveOut, mergeAdvance, mergeText, move, type MergeState } from './model';
+import { initialOrder, leaveOut, mergeAdvance, mergeKind, mergeText, move, type MergeState } from './model';
+import type { FileDetail } from '../convert/inspection';
 
 const running: MergeState = { stage: 'running', step: 'reading', fraction: null };
 
@@ -44,5 +45,24 @@ describe('a running merge', () => {
     expect(mergeText(mergeAdvance(running, { kind: 'failed', message: 'b.m4a cannot be merged.', cleaned: false }))).toBe(
       'b.m4a cannot be merged. A temporary file could not be removed.',
     );
+  });
+});
+
+describe('what is merged', () => {
+  const pdf = (pages: number): FileDetail => ({ pdf: { pages, repaired: false } });
+  const song: FileDetail = {
+    summary: { container: 'mov', durationSeconds: 1, hasVideo: false, audio: [] },
+  };
+
+  it('adds up the pages of PDFs, counting a file listed twice twice', () => {
+    expect(mergeKind([pdf(3), pdf(1), pdf(3)])).toEqual({ kind: 'pdf', pages: 7 });
+  });
+
+  it('tells media from a mix, and leaves out files not read or unreadable', () => {
+    expect(mergeKind([song, song])).toEqual({ kind: 'media' });
+    expect(mergeKind([pdf(2), song])).toEqual({ kind: 'mixed' });
+    expect(mergeKind([pdf(2), undefined, { error: 'Damaged.' }])).toEqual({ kind: 'pdf', pages: 2 });
+    expect(mergeKind([undefined, { error: 'Damaged.' }])).toBeNull();
+    expect(mergeKind([])).toBeNull();
   });
 });

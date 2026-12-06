@@ -1,4 +1,5 @@
 /** Merge page model: the order files are joined in, and how a running merge reads. */
+import type { FileDetail, PdfSummary } from '../convert/inspection';
 import type { ConvertEvent } from '../convert/job';
 
 export type MergeState =
@@ -23,6 +24,23 @@ export function move(order: readonly number[], from: number, to: number): number
 /** `order` without the file at `at`. */
 export function leaveOut(order: readonly number[], at: number): number[] {
   return order.filter((_, index) => index !== at);
+}
+
+/**
+ * What the files about to be merged are: PDFs, with their pages in all; media; or a mix,
+ * which cannot be merged. Files not read yet, or that could not be read, are left out.
+ */
+export function mergeKind(
+  details: readonly (FileDetail | undefined)[],
+): { kind: 'pdf'; pages: number } | { kind: 'media' } | { kind: 'mixed' } | null {
+  const read = details.filter(
+    (detail): detail is Exclude<FileDetail, { error: string }> => detail !== undefined && !('error' in detail),
+  );
+  if (read.length === 0) return null;
+  const pdfs = read.filter((detail): detail is { pdf: PdfSummary } => 'pdf' in detail);
+  if (pdfs.length === 0) return { kind: 'media' };
+  if (pdfs.length < read.length) return { kind: 'mixed' };
+  return { kind: 'pdf', pages: pdfs.reduce((total, detail) => total + detail.pdf.pages, 0) };
 }
 
 /** The merge state after `event`. Rust sends updates, then exactly one ending. */
