@@ -1,0 +1,178 @@
+// @vitest-environment jsdom
+import { act } from 'react';
+import { createRoot, type Root } from 'react-dom/client';
+import { afterEach, assert, beforeEach, test, vi } from 'vitest';
+import type { Preview, PreviewRow, RowStatus } from './model';
+
+const invoke = vi.fn();
+vi.mock('@tauri-apps/api/core', () => ({ invoke: (...args: unknown[]) => invoke(...args) }));
+
+const { PreviewTable, RenameWorkspace } = await import('./RenameWorkspace');
+
+(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+
+let container: HTMLDivElement;
+let root: Root;
+
+beforeEach(() => {
+  container = document.createElement('div');
+  document.body.append(container);
+  root = createRoot(container);
+  invoke.mockReset();
+});
+
+afterEach(() => {
+  act(() => root.unmount());
+  container.remove();
+});
+
+function rows(count: number, status: RowStatus = 'ready'): PreviewRow[] {
+  return Array.from({ length: count }, (_, i) => ({
+    original: `IMG_${i}.jpg`,
+    proposed: `${i}.jpg`,
+    status,
+    reason: null,
+  }));
+}
+
+function preview(list: PreviewRow[], unlistedFolders = 0): Preview {
+  return {
+    rows: list,
+    canApply: unlistedFolders === 0 && list.some((row) => row.status === 'ready'),
+    unlistedFolders,
+  };
+}
+
+const grid = () => container.querySelector<HTMLElement>('[role="grid"]')!;
+const body = () => container.querySelectorAll<HTMLElement>('[role="rowgroup"]')[1];
+const selected = () => container.querySelector<HTMLElement>('[aria-selected="true"]');
+const bodyRows = () => body().querySelectorAll('[role="row"]');
+const hint = () => container.querySelector('.hint:last-child')?.textContent;
+
+function press(key: string) {
+  act(() => {
+    grid().dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true }));
+  });
+}
+
+test('the preview table renders only the visible window of a long list', () => {
+  act(() => root.render(<PreviewTable preview={preview(rows(500))} />));
+  assert.strictEqual(grid().getAttribute('aria-rowcount'), '501');
+  assert.ok(bodyRows().length <= 16, `rendered ${bodyRows().length} rows`);
+  assert.strictEqual(selected()?.getAttribute('aria-rowindex'), '2');
+  assert.strictEqual(grid().getAttribute('aria-activedescendant'), selected()?.id);
+});
+
+test('arrow, page, Home and End keys move the active row and scroll it into view', () => {
+  act(() => root.render(<PreviewTable preview={preview(rows(500))} />));
+  press('ArrowDown');
+  assert.strictEqual(selected()?.textContent?.startsWith('IMG_1.jpg'), true);
+  press('ArrowUp');
+  press('ArrowUp');
+  assert.strictEqual(selected()?.textContent?.startsWith('IMG_0.jpg'), true);
+  press('PageDown');
+  assert.strictEqual(selected()?.textContent?.startsWith('IMG_9.jpg'), true);
+  press('End');
+  assert.strictEqual(selected()?.textContent?.startsWith('IMG_499.jpg'), true);
+  assert.strictEqual(body().scrollTop, 500 * 32 - 320);
+  assert.strictEqual(grid().getAttribute('aria-activedescendant'), selected()?.id);
+  press('PageUp');
+  assert.strictEqual(selected()?.textContent?.startsWith('IMG_490.jpg'), true);
+  press('Home');
+  assert.strictEqual(selected()?.textContent?.startsWith('IMG_0.jpg'), true);
+  assert.strictEqual(body().scrollTop, 0);
+});
+
+test('the grid stops naming the active row once scrolling unmounts it', () => {
+  act(() => root.render(<PreviewTable preview={preview(rows(500))} />));
+  act(() => {
+    body().scrollTop = 200 * 32;
+    body().dispatchEvent(new Event('scroll'));
+  });
+  assert.strictEqual(selected(), null);
+  assert.strictEqual(grid().hasAttribute('aria-activedescendant'), false);
+});
+
+async function settle() {
+  await act(async () => {
+    await new Promise((resolve) => setTimeout(resolve, 200));
+  });
+}
+
+async function choose(result: Preview | Error) {
+  invoke.mockImplementation(async (command: string) => {
+    if (command === 'choose_rename_files') return { kind: 'chosen', count: 1, skipped: null };
+    if (result instanceof Error) throw 'The preview failed.';
+    return result;
+  });
+  const button = [...container.querySelectorAll('button')].find(
+    (item) => item.textContent === 'Choose files',
+  )!;
+  await act(async () => button.click());
+  await settle();
+}
+
+test('an all-unchanged preview asks for a rule instead of reporting conflicts', async () => {
+  act(() => root.render(<RenameWorkspace desktop />));
+  await choose(preview(rows(5, 'unchanged')));
+  assert.strictEqual(hint(), 'No name changes yet. Add or edit a rule.');
+  await choose(preview([...rows(2), ...rows(1, 'conflict')]));
+  assert.strictEqual(hint(), 'Fix every conflict and invalid name first.');
+  await choose(preview(rows(2), 1));
+  assert.strictEqual(hint(), 'Renaming is blocked until every folder can be checked.');
+});
+
+test('a new selection resets the table and a failed preview hides the old one', async () => {
+  act(() => root.render(<RenameWorkspace desktop />));
+  await choose(preview(rows(500)));
+  press('End');
+  assert.strictEqual(selected()?.textContent?.startsWith('IMG_499.jpg'), true);
+
+  await choose(preview(rows(5)));
+  assert.strictEqual(selected()?.textContent?.startsWith('IMG_0.jpg'), true);
+  assert.strictEqual(body().scrollTop, 0);
+
+  await choose(new Error());
+  assert.strictEqual(container.querySelector('[role="grid"]'), null);
+  assert.ok(container.textContent?.includes('The preview failed.'));
+});
+
+test('returning to a hidden table restores its scroll position', () => {
+  const list = preview(rows(500));
+  act(() => root.render(<PreviewTable preview={list} visible />));
+  press('End');
+  const kept = body().scrollTop;
+  act(() => root.render(<PreviewTable preview={list} visible={false} />));
+  // Hiding with display: none drops the scroll position without a scroll event.
+  body().scrollTop = 0;
+  act(() => root.render(<PreviewTable preview={list} visible />));
+  assert.strictEqual(body().scrollTop, kept);
+  assert.ok(selected(), 'the active row is rendered again');
+});
+
+test('a new selection hides the old rows until its preview arrives', async () => {
+  act(() => root.render(<RenameWorkspace desktop />));
+  await choose(preview(rows(500)));
+  invoke.mockImplementation(async (command: string) =>
+    command === 'choose_rename_files'
+      ? { kind: 'chosen', count: 5, skipped: null }
+      : new Promise(() => {}),
+  );
+  const button = [...container.querySelectorAll('button')].find(
+    (item) => item.textContent === 'Choose files',
+  )!;
+  await act(async () => button.click());
+  assert.strictEqual(container.querySelector('[role="grid"]'), null);
+  assert.ok(container.textContent?.includes('Updating the preview…'));
+});
+
+test('a failed first pick does not claim earlier files were kept', async () => {
+  invoke.mockRejectedValue('No files could be used. 1 not on a local drive.');
+  act(() => root.render(<RenameWorkspace desktop />));
+  const button = [...container.querySelectorAll('button')].find(
+    (item) => item.textContent === 'Choose files',
+  )!;
+  await act(async () => button.click());
+  assert.ok(container.textContent?.includes('1 not on a local drive.'));
+  assert.ok(!container.textContent?.includes('Previous files kept'));
+});

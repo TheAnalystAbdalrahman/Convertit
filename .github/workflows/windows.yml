@@ -73,6 +73,9 @@ jobs:
       - name: Install npm dependencies
         run: npm ci
 
+      - name: Run frontend unit tests
+        run: npm test
+
       - name: Build desktop executable (release, no bundle)
         # beforeBuildCommand runs `npm run build` (tsc && vite build), so the frontend
         # is type-checked and bundled exactly once, here.

@@ -2,6 +2,7 @@ import { Channel, invoke, isTauri } from '@tauri-apps/api/core';
 import { StrictMode, useEffect, useRef, useState } from 'react';
 import { flushSync } from 'react-dom';
 import { createRoot } from 'react-dom/client';
+import { RenameWorkspace } from './rename/RenameWorkspace';
 import './styles.css';
 
 interface AppInfo {
@@ -180,6 +181,7 @@ function App() {
   const transitionRef = useRef(desktop);
   const [transitioning, setTransitioning] = useState(desktop);
   const isConvert = active.name === 'Convert';
+  const isRename = active.name === 'Rename';
 
   function beginTransition() {
     transitionRef.current = true;
@@ -312,14 +314,19 @@ function App() {
         <div hidden={!isConvert}>
           <InputPicker desktop={desktop} ready={ready} onDropNotice={setDropNotice} />
         </div>
+        <div hidden={!isRename}>
+          <RenameWorkspace desktop={desktop} visible={isRename} />
+        </div>
         <p className="drop-notice" role="status">
           {dropNotice}
         </p>
-        <p className="note">
-          {isConvert
-            ? 'Conversion is not available yet.'
-            : 'Not available in this build. Convertit does not open, change or save any files yet.'}
-        </p>
+        {!isRename && (
+          <p className="note">
+            {isConvert
+              ? 'Conversion is not available yet.'
+              : 'Not available in this build. Convertit does not open, change or save any files yet.'}
+          </p>
+        )}
       </main>
     </div>
   );

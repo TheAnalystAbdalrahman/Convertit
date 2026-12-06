@@ -116,13 +116,19 @@ enum Kind {
 
 /// Applies the module policy to the dialog's or a drop's items. Blocking; never recursive.
 pub fn classify(offered: &[PathBuf]) -> Result<Accepted, &'static str> {
-    classify_with(offered, local_volume)
+    classify_with(offered, local_volume, has_media_extension)
+}
+
+/// [`classify`] for tools that take any kind of file, such as Rename.
+pub fn classify_any_file(offered: &[PathBuf]) -> Result<Accepted, &'static str> {
+    classify_with(offered, local_volume, |_| true)
 }
 
 /// [`classify`] with the drive check injected, so tests can stand in for a network drive.
 fn classify_with(
     offered: &[PathBuf],
     mut volume_is_local: impl FnMut(&Path) -> bool,
+    supported: impl Fn(&Path) -> bool,
 ) -> Result<Accepted, &'static str> {
     check_offered_count(offered.len())?;
     let mut volumes: HashMap<PathBuf, bool> = HashMap::new();
@@ -141,7 +147,7 @@ fn classify_with(
                 } else if let Some(kind) = check_parents(path, &mut folders) {
                     kind
                 } else {
-                    inspect(path)
+                    inspect(path, &supported)
                 }
             }
         };
@@ -253,11 +259,11 @@ fn check_parents(path: &Path, cache: &mut HashMap<PathBuf, Option<Kind>>) -> Opt
 }
 
 /// Link-free metadata for one item. Never opens, lists or follows it.
-fn inspect(path: &Path) -> Kind {
+fn inspect(path: &Path, supported: impl Fn(&Path) -> bool) -> Kind {
     match fs::symlink_metadata(path) {
         Ok(meta) if meta.file_type().is_symlink() => Kind::Link,
         Ok(meta) if meta.is_dir() => Kind::Folder,
-        Ok(meta) if meta.is_file() && has_media_extension(path) => Kind::Media,
+        Ok(meta) if meta.is_file() && supported(path) => Kind::Media,
         Ok(meta) if meta.is_file() => Kind::Unsupported,
         _ => Kind::Unavailable,
     }
@@ -367,6 +373,17 @@ mod tests {
     }
 
     #[test]
+    fn any_file_mode_accepts_every_regular_file_but_still_skips_folders() {
+        let tmp = TempDir::new("any");
+        let text = tmp.file("notes.txt");
+        let raw = tmp.file("Photo 1.CR3");
+        let accepted =
+            classify_any_file(&[text.clone(), tmp.0.clone(), raw.clone()]).expect("within limit");
+        assert_eq!(accepted.paths, vec![text, raw]);
+        assert_eq!(accepted.skipped.folders, 1);
+    }
+
+    #[test]
     fn matches_extensions_case_insensitively() {
         assert!(has_media_extension(Path::new("a.MP4")));
         assert!(has_media_extension(Path::new("a.m4A")));
@@ -398,14 +415,15 @@ mod tests {
 
         // Duplicates and unsupported items count towards the bound too.
         let mut offered = vec![video.clone(); MAX_OFFERED_ITEMS];
-        let at_limit = classify_with(&offered, counting(&calls)).expect("at limit");
+        let at_limit =
+            classify_with(&offered, counting(&calls), has_media_extension).expect("at limit");
         assert_eq!(at_limit.paths, vec![video]);
         assert_eq!(calls.get(), 1, "the drive is checked once per selection");
 
         calls.set(0);
         offered.push(tmp.0.join("notes.txt"));
         assert_eq!(
-            classify_with(&offered, counting(&calls)).err(),
+            classify_with(&offered, counting(&calls), has_media_extension).err(),
             Some(TOO_MANY_ITEMS)
         );
         assert_eq!(calls.get(), 0, "nothing is inspected over the bound");
@@ -420,7 +438,8 @@ mod tests {
         let tmp = TempDir::new("remote");
         let video = tmp.file("a.mp4");
         // Were the item inspected, an existing MP4 would be accepted.
-        let accepted = classify_with(&[video], |_| false).expect("within limit");
+        let accepted =
+            classify_with(&[video], |_| false, has_media_extension).expect("within limit");
         assert!(accepted.paths.is_empty());
         assert_eq!(accepted.skipped.not_local, 1);
     }
@@ -443,7 +462,8 @@ mod tests {
             r"C:\notes.txt:hidden.mp4",
         ]
         .map(PathBuf::from);
-        let accepted = classify_with(&offered, counting(&calls)).expect("within limit");
+        let accepted =
+            classify_with(&offered, counting(&calls), has_media_extension).expect("within limit");
         assert!(accepted.paths.is_empty());
         assert_eq!(accepted.skipped.not_local, offered.len());
         assert_eq!(calls.get(), 0, "no drive was queried for these forms");
