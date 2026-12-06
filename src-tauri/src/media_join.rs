@@ -2,8 +2,10 @@
 //!
 //! Everything here is pure. Files can be joined by stream copy only when each has the same
 //! audio and video streams, in the same order, with the same encoding parameters: codec,
-//! profile, sample rate, channels, picture size and format, frame rate, time base and the
-//! codec's setup data (extradata). Only codecs that these parameters describe fully are
+//! profile, sample rate, channels, picture size and format, frame rate, time base, colour
+//! description, field order, side data such as rotation, and the codec's setup data
+//! (extradata). The concat demuxer matches streams by position, so each file must also
+//! hold its audio and video at the same positions as the first. Only codecs that these parameters describe fully are
 //! joined: for others, such as ADPCM codecs whose coded sample size follows the bit rate,
 //! equal parameters do not mean one decoder setup reads every file. Anything else is
 //! explained before work starts; nothing is re-encoded. Subtitles, data streams and cover
@@ -195,6 +197,33 @@ fn difference(stream: &StreamInfo, first: &StreamInfo) -> Option<String> {
     .or_else(|| differs("frame rate", ratio(a.frame_rate), ratio(b.frame_rate)))
     .or_else(|| differs("time base", ratio(a.time_base), ratio(b.time_base)))
     .or_else(|| {
+        // One output track describes its colours once, for every part.
+        let colour = |d: &crate::media_probe::StreamDetails| {
+            [
+                &d.color_range,
+                &d.color_space,
+                &d.color_transfer,
+                &d.color_primaries,
+                &d.chroma_location,
+            ]
+            .map(|value| text(value.as_deref()))
+            .join(", ")
+        };
+        differs("colour description", colour(a), colour(b))
+    })
+    .or_else(|| {
+        differs(
+            "field order",
+            text(a.field_order.as_deref()),
+            text(b.field_order.as_deref()),
+        )
+    })
+    .or_else(|| {
+        // Side data too long to keep cannot be shown to match.
+        (a.side_data.is_none() || a.side_data != b.side_data)
+            .then(|| format!("its {kind} has a different rotation or other stream information."))
+    })
+    .or_else(|| {
         // Setup data whose hash is unknown cannot be shown to match.
         let unknown = a.extradata_size > 0 && a.extradata_hash.is_none();
         (unknown || a.extradata_size != b.extradata_size || a.extradata_hash != b.extradata_hash)
@@ -250,6 +279,16 @@ pub fn check(files: &[(&str, &MediaInfo)]) -> Result<(), JoinError> {
                 layout(&first)
             )));
         }
+        // The concat demuxer copies each file's stream N into the joined stream N.
+        let positions =
+            |streams: &[&StreamInfo]| streams.iter().map(|s| s.index).collect::<Vec<_>>();
+        if positions(&streams) != positions(&first) {
+            return Err(mismatch(
+                "its audio and video are not in the same track positions, for example \
+                 because another track comes before them."
+                    .into(),
+            ));
+        }
         for (stream, expected) in streams.iter().zip(&first) {
             if let Some(what) = difference(stream, expected) {
                 return Err(mismatch(what));
@@ -279,6 +318,7 @@ mod tests {
                 time_base: Some(Ratio { num: 1, den: rate }),
                 extradata_size: 5,
                 extradata_hash: Some(format!("SHA256:{codec}{rate}{channels}")),
+                side_data: Some(String::new()),
                 ..StreamDetails::default()
             },
         }
@@ -305,6 +345,7 @@ mod tests {
                 }),
                 extradata_size: 40,
                 extradata_hash: Some(format!("SHA256:h264{width}")),
+                side_data: Some(String::new()),
                 ..StreamDetails::default()
             },
         }
@@ -460,9 +501,47 @@ mod tests {
         let mut subtitle = audio("mov_text", 0, 0);
         subtitle.kind = StreamKind::Subtitle;
         let a = media(3.0, vec![audio("aac", 44_100, 2), cover]);
-        let b = media(3.0, vec![subtitle, audio("aac", 44_100, 2)]);
+        let b = media(3.0, vec![audio("aac", 44_100, 2), subtitle.clone()]);
         assert_eq!(joined_streams(&a).len(), 1);
         assert_eq!(check(&[("a.m4a", &a), ("b.m4a", &b)]), Ok(()));
+        // A subtitle before the audio moves the audio to another position, where the
+        // concat demuxer would put the subtitle's packets into the audio track.
+        let shifted = media(3.0, vec![subtitle, audio("aac", 44_100, 2)]);
+        assert!(
+            check(&[("a.m4a", &a), ("shifted.m4a", &shifted)])
+                .unwrap_err()
+                .to_string()
+                .contains("not in the same track positions")
+        );
+    }
+
+    #[test]
+    fn colour_field_order_and_rotation_must_match() {
+        let first = media(1.0, vec![video(1280, 720)]);
+        let reason = |change: &dyn Fn(&mut StreamInfo)| {
+            let mut other = first.clone();
+            change(&mut other.streams[0]);
+            check(&[("first.mp4", &first), ("other.mp4", &other)])
+                .unwrap_err()
+                .to_string()
+        };
+        assert!(
+            reason(&|s| s.details.color_transfer = Some("smpte2084".into()))
+                .contains("colour description is unknown, unknown, smpte2084")
+        );
+        assert!(reason(&|s| s.details.color_range = Some("pc".into())).contains("colour"));
+        assert!(
+            reason(&|s| s.details.field_order = Some("tt".into()))
+                .ends_with("field order is tt, not unknown.")
+        );
+        assert!(
+            reason(&|s| s.details.side_data = Some(r#"[{"rotation":90}]"#.into()))
+                .ends_with("its video has a different rotation or other stream information.")
+        );
+        // Side data too long to compare never matches.
+        let mut unknown = first.clone();
+        unknown.streams[0].details.side_data = None;
+        assert!(check(&[("a.mp4", &unknown), ("b.mp4", &unknown)]).is_err());
     }
 
     #[test]

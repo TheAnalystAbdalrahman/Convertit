@@ -18,8 +18,11 @@ const MAX_LANGUAGE_LEN: usize = 16;
 const MAX_CONTAINER_LEN: usize = 256;
 
 const MAX_DETAIL_LEN: usize = 64;
+/// Side data longer than this, as compact JSON, is not kept: a stream's display matrix
+/// and HDR metadata take a few hundred bytes.
+const MAX_SIDE_DATA_LEN: usize = 4096;
 
-const SHOW_ENTRIES: &str = "format=format_name,duration:stream=index,codec_type,codec_name,channels,duration,profile,sample_rate,channel_layout,width,height,pix_fmt,sample_aspect_ratio,r_frame_rate,time_base,extradata_size,extradata_hash:stream_tags=language:stream_disposition=attached_pic";
+const SHOW_ENTRIES: &str = "format=format_name,duration:stream=index,codec_type,codec_name,channels,duration,profile,sample_rate,channel_layout,width,height,pix_fmt,sample_aspect_ratio,r_frame_rate,time_base,extradata_size,extradata_hash,color_range,color_space,color_transfer,color_primaries,chroma_location,field_order:stream_tags=language:stream_disposition=attached_pic:stream_side_data_list";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProbeError {
@@ -138,6 +141,19 @@ pub struct StreamDetails {
     pub extradata_hash: Option<String>,
     /// A cover picture stored as a video stream, rather than moving video.
     pub attached_picture: bool,
+    /// How a video's colours are to be read: range, matrix, transfer and primaries, as
+    /// FFprobe names them, such as `tv`, `bt709` or `smpte2084`.
+    pub color_range: Option<String>,
+    pub color_space: Option<String>,
+    pub color_transfer: Option<String>,
+    pub color_primaries: Option<String>,
+    pub chroma_location: Option<String>,
+    /// Progressive or which field comes first, for interlaced video.
+    pub field_order: Option<String>,
+    /// The stream's side data, such as a display matrix that rotates or mirrors the
+    /// picture, or HDR mastering metadata, as compact JSON: empty when there is none, and
+    /// `None` when it is too long to keep, so that it cannot be compared.
+    pub side_data: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -186,6 +202,13 @@ struct RawStream {
     tags: RawTags,
     #[serde(default)]
     disposition: RawDisposition,
+    color_range: Option<String>,
+    color_space: Option<String>,
+    color_transfer: Option<String>,
+    color_primaries: Option<String>,
+    chroma_location: Option<String>,
+    field_order: Option<String>,
+    side_data_list: Option<serde_json::Value>,
 }
 
 #[derive(Deserialize, Default)]
@@ -254,6 +277,19 @@ pub fn parse_probe_output(stdout: &[u8]) -> Result<MediaInfo, ProbeError> {
                 extradata_size: stream.extradata_size.unwrap_or(0),
                 extradata_hash: stream.extradata_hash.filter(|hash| is_sha256(hash)),
                 attached_picture: stream.disposition.attached_pic == Some(1),
+                color_range: bounded(stream.color_range, MAX_DETAIL_LEN),
+                color_space: bounded(stream.color_space, MAX_DETAIL_LEN),
+                color_transfer: bounded(stream.color_transfer, MAX_DETAIL_LEN),
+                color_primaries: bounded(stream.color_primaries, MAX_DETAIL_LEN),
+                chroma_location: bounded(stream.chroma_location, MAX_DETAIL_LEN),
+                field_order: bounded(stream.field_order, MAX_DETAIL_LEN),
+                side_data: match stream.side_data_list {
+                    None => Some(String::new()),
+                    // serde_json orders object keys, so equal side data prints equally.
+                    Some(list) => {
+                        Some(list.to_string()).filter(|json| json.len() <= MAX_SIDE_DATA_LEN)
+                    }
+                },
             },
         });
     }
@@ -393,6 +429,41 @@ mod tests {
     }
 
     #[test]
+    fn reads_colour_and_side_data() {
+        let output = br#"{"streams":[
+            {"index":0,"codec_type":"video","color_range":"tv","color_space":"bt2020nc",
+             "color_transfer":"smpte2084","color_primaries":"bt2020","chroma_location":"left",
+             "field_order":"progressive","side_data_list":[{"side_data_type":"Display Matrix",
+             "rotation":90,"displaymatrix":"\n00000000: 0 -65536 0\n"}]},
+            {"index":1,"codec_type":"video","side_data_list":[{"rotation":-90,
+             "side_data_type":"Display Matrix"}]},
+            {"index":2,"codec_type":"video"}],
+            "format":{"format_name":"mp4"}}"#;
+        let info = parse_probe_output(output).unwrap();
+        let rotated = &info.streams[0].details;
+        assert_eq!(rotated.color_range.as_deref(), Some("tv"));
+        assert_eq!(rotated.color_space.as_deref(), Some("bt2020nc"));
+        assert_eq!(rotated.color_transfer.as_deref(), Some("smpte2084"));
+        assert_eq!(rotated.color_primaries.as_deref(), Some("bt2020"));
+        assert_eq!(rotated.chroma_location.as_deref(), Some("left"));
+        assert_eq!(rotated.field_order.as_deref(), Some("progressive"));
+        let side_data = rotated.side_data.as_deref().unwrap();
+        assert!(side_data.contains(r#""rotation":90"#), "{side_data}");
+        // Keys are ordered, so the same side data always reads the same.
+        assert!(side_data.find("displaymatrix") < side_data.find("side_data_type"));
+        assert_ne!(info.streams[1].details.side_data, rotated.side_data);
+        assert_eq!(info.streams[2].details.side_data.as_deref(), Some(""));
+        // Side data too long to compare is unknown.
+        let long = format!(
+            r#"{{"streams":[{{"index":0,"codec_type":"video","side_data_list":[{{"x":"{}"}}]}}],
+                "format":{{"format_name":"mp4"}}}}"#,
+            "a".repeat(MAX_SIDE_DATA_LEN)
+        );
+        let info = parse_probe_output(long.as_bytes()).unwrap();
+        assert_eq!(info.streams[0].details.side_data, None);
+    }
+
+    #[test]
     fn reads_setup_data_and_cover_pictures() {
         let hash = format!("SHA256:{}", "0123456789abcdef".repeat(4));
         let output = format!(
@@ -450,7 +521,13 @@ mod tests {
                  "format":{"format_name":"mp4"}}"#,
         )
         .unwrap();
-        assert_eq!(info.streams[0].details, StreamDetails::default());
+        assert_eq!(
+            info.streams[0].details,
+            StreamDetails {
+                side_data: Some(String::new()),
+                ..StreamDetails::default()
+            }
+        );
         assert_eq!(parse_ratio("16:9"), Some(Ratio { num: 16, den: 9 }));
         assert_eq!(parse_ratio("25"), None);
     }
@@ -636,5 +713,83 @@ mod tests {
             ..details.clone()
         };
         assert_eq!(without_hash(first), without_hash(second));
+
+        // A rotated copy differs only in its side data; a colour-tagged clip in its colour.
+        let dir = std::env::temp_dir().join(format!("convertit-probe-v-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let run = |args: &[&str]| {
+            let status = std::process::Command::new(&ffmpeg)
+                .args(["-v", "error", "-nostdin"])
+                .args(args)
+                .current_dir(&dir)
+                .status()
+                .unwrap();
+            assert!(status.success(), "{args:?}");
+        };
+        let clip = "testsrc2=s=64x48:d=0.3";
+        run(&[
+            "-f",
+            "lavfi",
+            "-i",
+            clip,
+            "-c:v",
+            "mpeg4",
+            "-y",
+            "plain.mp4",
+        ]);
+        run(&[
+            "-display_rotation",
+            "90",
+            "-i",
+            "plain.mp4",
+            "-c",
+            "copy",
+            "-y",
+            "turned.mp4",
+        ]);
+        run(&[
+            "-f",
+            "lavfi",
+            "-i",
+            clip,
+            "-c:v",
+            "mpeg4",
+            "-color_range",
+            "tv",
+            "-colorspace",
+            "bt2020nc",
+            "-movflags",
+            "+write_colr",
+            "-y",
+            "tagged.mp4",
+        ]);
+        let video = |name: &str| {
+            let probed = std::process::Command::new(&ffprobe)
+                .args(probe_args(&dir.join(name)).unwrap())
+                .output()
+                .unwrap();
+            parse_probe_output(&probed.stdout).unwrap().streams[0]
+                .details
+                .clone()
+        };
+        let (plain, turned, tagged) =
+            (video("plain.mp4"), video("turned.mp4"), video("tagged.mp4"));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            turned
+                .side_data
+                .as_deref()
+                .unwrap()
+                .contains(r#""rotation":90"#)
+        );
+        assert_eq!(plain.side_data.as_deref(), Some(""));
+        let without_side_data = |details: &StreamDetails| StreamDetails {
+            side_data: None,
+            ..details.clone()
+        };
+        assert_eq!(without_side_data(&plain), without_side_data(&turned));
+        assert_eq!(tagged.color_range.as_deref(), Some("tv"));
+        assert_eq!(tagged.color_space.as_deref(), Some("bt2020nc"));
+        assert_ne!(plain.color_space, tagged.color_space);
     }
 }
