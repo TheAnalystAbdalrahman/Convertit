@@ -251,12 +251,8 @@ export function MergePanel({
         {!running && order.length >= 2 && mixed && (
           <p className="hint">PDFs can only be merged with other PDFs. Leave out the other files.</p>
         )}
-        {!running && order.length >= 2 && kind?.kind === 'pdf' && (
-          <p className="hint">
-            {kind.pages === 1
-              ? 'The merged PDF will have 1 page.'
-              : `The merged PDF will have ${kind.pages.toLocaleString('en-US')} pages.`}
-          </p>
+        {!running && order.length >= 2 && kind?.kind === 'pdf' && kind.pages !== null && (
+          <p className="hint">{`The merged PDF will have ${kind.pages.toLocaleString('en-US')} pages.`}</p>
         )}
       </div>
 

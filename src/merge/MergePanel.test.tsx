@@ -203,9 +203,14 @@ test('PDFs show how many pages the merged file will have, and cannot be mixed wi
   assert.equal(status(), 'Saved b joined.pdf next to b.pdf.');
 });
 
-test('a single page reads as one page', () => {
-  render({ names: ['a.pdf', 'b.pdf'], details: [{ pdf: { pages: 1, repaired: false } }, { error: 'Damaged.' }] });
-  assert.include(container.textContent, 'The merged PDF will have 1 page.');
+test('no page total is shown until every PDF in the order has been read', () => {
+  const pdf: FileDetail = { pdf: { pages: 3, repaired: false } };
+  render({ names: ['a.pdf', 'b.pdf', 'c.pdf'], details: [pdf, { error: 'Damaged.' }, undefined] });
+  assert.notInclude(container.textContent, 'The merged PDF will have');
+  click('Leave b.pdf out');
+  assert.notInclude(container.textContent, 'The merged PDF will have');
+  render({ names: ['a.pdf', 'b.pdf', 'c.pdf'], details: [pdf, { error: 'Damaged.' }, pdf] });
+  assert.include(container.textContent, 'The merged PDF will have 6 pages.');
 });
 
 test('keyboard focus stays in the list when rows move or are left out', () => {

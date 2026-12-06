@@ -61,7 +61,8 @@ describe('what is merged', () => {
   it('tells media from a mix, and leaves out files not read or unreadable', () => {
     expect(mergeKind([song, song])).toEqual({ kind: 'media' });
     expect(mergeKind([pdf(2), song])).toEqual({ kind: 'mixed' });
-    expect(mergeKind([pdf(2), undefined, { error: 'Damaged.' }])).toEqual({ kind: 'pdf', pages: 2 });
+    expect(mergeKind([pdf(2), undefined])).toEqual({ kind: 'pdf', pages: null });
+    expect(mergeKind([pdf(2), { error: 'Damaged.' }])).toEqual({ kind: 'pdf', pages: null });
     expect(mergeKind([undefined, { error: 'Damaged.' }])).toBeNull();
     expect(mergeKind([])).toBeNull();
   });

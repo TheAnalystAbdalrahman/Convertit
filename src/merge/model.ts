@@ -27,12 +27,13 @@ export function leaveOut(order: readonly number[], at: number): number[] {
 }
 
 /**
- * What the files about to be merged are: PDFs, with their pages in all; media; or a mix,
- * which cannot be merged. Files not read yet, or that could not be read, are left out.
+ * What the files about to be merged are: PDFs; media; or a mix, which cannot be merged.
+ * Files not read yet, or that could not be read, do not decide it. The pages of PDFs are
+ * counted only once every file has been read as a PDF; otherwise `pages` is null.
  */
 export function mergeKind(
   details: readonly (FileDetail | undefined)[],
-): { kind: 'pdf'; pages: number } | { kind: 'media' } | { kind: 'mixed' } | null {
+): { kind: 'pdf'; pages: number | null } | { kind: 'media' } | { kind: 'mixed' } | null {
   const read = details.filter(
     (detail): detail is Exclude<FileDetail, { error: string }> => detail !== undefined && !('error' in detail),
   );
@@ -40,6 +41,7 @@ export function mergeKind(
   const pdfs = read.filter((detail): detail is { pdf: PdfSummary } => 'pdf' in detail);
   if (pdfs.length === 0) return { kind: 'media' };
   if (pdfs.length < read.length) return { kind: 'mixed' };
+  if (pdfs.length < details.length) return { kind: 'pdf', pages: null };
   return { kind: 'pdf', pages: pdfs.reduce((total, detail) => total + detail.pdf.pages, 0) };
 }
 
