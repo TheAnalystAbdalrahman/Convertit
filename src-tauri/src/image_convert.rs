@@ -202,10 +202,6 @@ pub struct Decoded {
 /// Decodes `bytes` within [`MAX_PIXELS`] and applies its orientation.
 pub fn decode(bytes: &[u8]) -> Result<Decoded, ImageError> {
     let format = sniff(bytes)?;
-    // The JPEG decoder fills in a cut-off image instead of failing.
-    if format == Format::Jpeg && !jpeg_is_complete(bytes) {
-        return Err(ImageError::Unreadable);
-    }
     // The WebP decoder sizes metadata buffers from chunk headers, and reads a little past
     // the RIFF data, so a damaged header could ask for gigabytes. It only sees the RIFF
     // data, once every chunk in it is known to fit.
@@ -227,6 +223,10 @@ pub fn decode(bytes: &[u8]) -> Result<Decoded, ImageError> {
     let (width, height) = decoder.dimensions();
     if u64::from(width) * u64::from(height) > MAX_PIXELS {
         return Err(ImageError::TooLarge { width, height });
+    }
+    // The JPEG decoder fills in missing data instead of failing.
+    if format == Format::Jpeg && !jpeg_is_complete(bytes) {
+        return Err(ImageError::Unreadable);
     }
     let orientation = decoder.orientation().map_err(|_| ImageError::Unreadable)?;
     let icc = decoder.icc_profile().map_err(|_| ImageError::Unreadable)?;
@@ -423,39 +423,464 @@ fn to_srgb(image: &mut DynamicImage, gamma: f64) {
     }
 }
 
-/// Whether a JPEG's segments and scans run all the way to its end-of-image marker. Data
-/// after that marker, which some cameras add, does not matter.
+/// Whether a JPEG holds everything its headers promise: every segment in full, and in
+/// every scan the coded data of every block, up to the end-of-image marker. The JPEG
+/// decoder notices neither a file cut short nor a scan whose data stops before its last
+/// block; it fills what is missing with grey. So the coded data is walked here: each
+/// block's Huffman codes are read, without computing any pixels, and the data must not run
+/// into a marker or the end of the file first. What libjpeg tolerates is tolerated here:
+/// bytes after a scan's last block or after the end-of-image marker, and coefficient runs
+/// past the end of a block. Baseline, extended and progressive Huffman JPEGs are walked;
+/// other kinds, which the decoder does not read either, are refused.
 fn jpeg_is_complete(bytes: &[u8]) -> bool {
+    walk_jpeg(bytes).is_some()
+}
+
+fn walk_jpeg(bytes: &[u8]) -> Option<()> {
+    let mut tables = HuffmanTables::default();
+    let mut frame: Option<JpegFrame> = None;
+    let mut restart_interval = 0;
+    let mut scans = 0;
     let mut at = 2; // After the start-of-image marker.
     loop {
         while bytes.get(at..at + 2) == Some(&[0xFF, 0xFF]) {
             at += 1; // Fill bytes before a marker.
         }
-        let Some(&[0xFF, marker]) = bytes.get(at..at + 2) else {
-            return false;
+        let &[0xFF, marker] = bytes.get(at..at + 2)? else {
+            return None;
         };
         at += 2;
         match marker {
-            0xD9 => return true,
+            0xD9 => return (scans > 0).then_some(()),
             0x01 | 0xD0..=0xD7 => continue,
             _ => {}
         }
-        let Some(&[high, low]) = bytes.get(at..at + 2) else {
-            return false;
+        let &[high, low] = bytes.get(at..at + 2)? else {
+            return None;
         };
-        at += usize::from(u16::from_be_bytes([high, low]));
-        if marker == 0xDA {
-            // Coded data runs to the next marker that is neither a stuffed 0xFF nor a restart.
-            loop {
-                match bytes.get(at..at + 2) {
-                    Some(&[0xFF, 0x00 | 0xD0..=0xD7]) => at += 2,
-                    Some(&[0xFF, 0xFF]) => at += 1,
-                    Some(&[0xFF, _]) => break,
-                    Some(_) => at += 1,
-                    None => return false,
+        let length = usize::from(u16::from_be_bytes([high, low]));
+        let segment = bytes.get(at + 2..at + length)?;
+        at += length;
+        match marker {
+            0xC4 => tables.define(segment)?,
+            0xDD => {
+                let &[high, low, ..] = segment else {
+                    return None;
+                };
+                restart_interval = usize::from(u16::from_be_bytes([high, low]));
+            }
+            0xC0..=0xC2 => frame = Some(JpegFrame::new(segment, marker == 0xC2)?),
+            0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF => return None,
+            0xDA => {
+                let mut coded = CodedBits::new(bytes, at);
+                frame
+                    .as_mut()?
+                    .walk_scan(segment, &tables, restart_interval, &mut coded)?;
+                at = coded.next_marker()?;
+                scans += 1;
+            }
+            _ => {}
+        }
+    }
+}
+
+/// The coded data of a scan, read a bit at a time. Each 0xFF data byte is followed by a
+/// stuffed zero; any other byte after 0xFF makes a marker, where the data ends.
+struct CodedBits<'a> {
+    bytes: &'a [u8],
+    at: usize,
+    byte: u8,
+    left: u8,
+}
+
+impl<'a> CodedBits<'a> {
+    fn new(bytes: &'a [u8], at: usize) -> Self {
+        Self {
+            bytes,
+            at,
+            byte: 0,
+            left: 0,
+        }
+    }
+
+    /// The next bit, or `None` when the data has run into a marker or the end of the file.
+    fn bit(&mut self) -> Option<u32> {
+        if self.left == 0 {
+            let byte = *self.bytes.get(self.at)?;
+            if byte == 0xFF {
+                if *self.bytes.get(self.at + 1)? != 0 {
+                    return None;
+                }
+                self.at += 2;
+            } else {
+                self.at += 1;
+            }
+            self.byte = byte;
+            self.left = 8;
+        }
+        self.left -= 1;
+        Some(u32::from(self.byte >> self.left & 1))
+    }
+
+    /// The next `count` bits as a number.
+    fn value(&mut self, count: u8) -> Option<u32> {
+        (0..count).try_fold(0, |value, _| Some(value << 1 | self.bit()?))
+    }
+
+    /// Where the next marker starts, skipping what is left of the current byte and any
+    /// bytes before the marker.
+    fn next_marker(&mut self) -> Option<usize> {
+        self.left = 0;
+        loop {
+            match self.bytes.get(self.at..self.at + 2)? {
+                [0xFF, 0x00] => self.at += 2,
+                [0xFF, 0xFF] => self.at += 1,
+                [0xFF, _] => return Some(self.at),
+                _ => self.at += 1,
+            }
+        }
+    }
+
+    /// Moves past the restart marker that must come next.
+    fn restart(&mut self) -> Option<()> {
+        let at = self.next_marker()?;
+        let &[0xFF, 0xD0..=0xD7] = self.bytes.get(at..at + 2)? else {
+            return None;
+        };
+        self.at = at + 2;
+        Some(())
+    }
+}
+
+/// A Huffman table, as a count of codes of each length from 1 to 16 bits and the symbols
+/// they stand for, in code order.
+struct Huffman {
+    counts: [u16; 16],
+    symbols: Vec<u8>,
+}
+
+impl Huffman {
+    /// Reads one code and returns its symbol, or `None` for a code the table lacks.
+    fn decode(&self, coded: &mut CodedBits) -> Option<u8> {
+        // Canonical codes: those of each length follow on from the shorter ones.
+        let (mut code, mut first, mut index) = (0_u32, 0_u32, 0_usize);
+        for &count in &self.counts {
+            code |= coded.bit()?;
+            let count = u32::from(count);
+            if code - first < count {
+                return self.symbols.get(index + (code - first) as usize).copied();
+            }
+            index += count as usize;
+            first = (first + count) << 1;
+            code <<= 1;
+        }
+        None
+    }
+}
+
+#[derive(Default)]
+struct HuffmanTables {
+    dc: [Option<Huffman>; 4],
+    ac: [Option<Huffman>; 4],
+}
+
+impl HuffmanTables {
+    fn define(&mut self, mut segment: &[u8]) -> Option<()> {
+        while let Some((&class_and_id, rest)) = segment.split_first() {
+            let mut counts = [0; 16];
+            for (count, &stored) in counts.iter_mut().zip(rest.get(..16)?) {
+                *count = u16::from(stored);
+            }
+            let total = counts
+                .iter()
+                .map(|&count| usize::from(count))
+                .sum::<usize>();
+            let symbols = rest.get(16..16 + total)?.to_vec();
+            let table = Some(Huffman { counts, symbols });
+            let id = usize::from(class_and_id & 0x0F);
+            match class_and_id >> 4 {
+                0 => *self.dc.get_mut(id)? = table,
+                1 => *self.ac.get_mut(id)? = table,
+                _ => return None,
+            }
+            segment = &rest[16 + total..];
+        }
+        Some(())
+    }
+}
+
+struct JpegComponent {
+    id: u8,
+    across: usize,
+    down: usize,
+    /// Blocks across and down in the component's own grid.
+    blocks_wide: usize,
+    blocks_high: usize,
+    /// For progressive frames: which coefficients (1 to 63) of each block are not zero
+    /// so far, which decides how many bits a refinement scan holds for the block.
+    nonzero: Vec<u64>,
+}
+
+struct JpegFrame {
+    progressive: bool,
+    mcus_wide: usize,
+    mcus_high: usize,
+    components: Vec<JpegComponent>,
+}
+
+/// What a scan holds for each block.
+#[derive(Clone, Copy)]
+enum ScanPass {
+    /// Every coefficient, in a baseline or extended frame.
+    Sequential,
+    DcFirst,
+    DcRefine,
+    AcFirst,
+    AcRefine,
+}
+
+impl JpegFrame {
+    fn new(segment: &[u8], progressive: bool) -> Option<Self> {
+        let &[_precision, h1, h0, w1, w0, count, ref specs @ ..] = segment else {
+            return None;
+        };
+        let height = usize::from(u16::from_be_bytes([h1, h0]));
+        let width = usize::from(u16::from_be_bytes([w1, w0]));
+        // The pixel limit also bounds the memory a progressive walk needs.
+        if width == 0 || height == 0 || (width * height) as u64 > MAX_PIXELS || count == 0 {
+            return None;
+        }
+        let specs = specs.get(..3 * usize::from(count))?;
+        let sampling = |spec: &[u8]| (usize::from(spec[1] >> 4), usize::from(spec[1] & 0x0F));
+        if specs
+            .chunks(3)
+            .map(sampling)
+            .any(|(across, down)| !(1..=4).contains(&across) || !(1..=4).contains(&down))
+        {
+            return None;
+        }
+        let most_across = specs.chunks(3).map(|spec| sampling(spec).0).max()?;
+        let most_down = specs.chunks(3).map(|spec| sampling(spec).1).max()?;
+        let components = specs
+            .chunks(3)
+            .map(|spec| {
+                let (across, down) = sampling(spec);
+                JpegComponent {
+                    id: spec[0],
+                    across,
+                    down,
+                    blocks_wide: (width * across).div_ceil(most_across).div_ceil(8),
+                    blocks_high: (height * down).div_ceil(most_down).div_ceil(8),
+                    nonzero: Vec::new(),
+                }
+            })
+            .collect();
+        Some(Self {
+            progressive,
+            mcus_wide: width.div_ceil(8 * most_across),
+            mcus_high: height.div_ceil(8 * most_down),
+            components,
+        })
+    }
+
+    /// Reads the coded data of every block of the scan the `segment` header describes.
+    fn walk_scan(
+        &mut self,
+        segment: &[u8],
+        tables: &HuffmanTables,
+        restart_interval: usize,
+        coded: &mut CodedBits,
+    ) -> Option<()> {
+        let (&count, rest) = segment.split_first()?;
+        let count = usize::from(count);
+        let &[start, end, approximation] = rest.get(2 * count..2 * count + 3)? else {
+            return None;
+        };
+        let (start, end, refining) = (u32::from(start), u32::from(end), approximation >> 4 != 0);
+        let pass = match (self.progressive, start, refining) {
+            (false, _, _) => ScanPass::Sequential,
+            (true, 0, false) if end == 0 => ScanPass::DcFirst,
+            (true, 0, true) if end == 0 => ScanPass::DcRefine,
+            (true, 1.., false) if end <= 63 && start <= end && count == 1 => ScanPass::AcFirst,
+            (true, 1.., true) if end <= 63 && start <= end && count == 1 => ScanPass::AcRefine,
+            _ => return None,
+        };
+        let needs_dc = matches!(pass, ScanPass::Sequential | ScanPass::DcFirst);
+        let needs_ac = matches!(
+            pass,
+            ScanPass::Sequential | ScanPass::AcFirst | ScanPass::AcRefine
+        );
+        let mut members = Vec::with_capacity(count);
+        for spec in rest.get(..2 * count)?.chunks(2) {
+            let index = self.components.iter().position(|c| c.id == spec[0])?;
+            let dc = tables.dc.get(usize::from(spec[1] >> 4))?.as_ref();
+            let ac = tables.ac.get(usize::from(spec[1] & 0x0F))?.as_ref();
+            if (needs_dc && dc.is_none()) || (needs_ac && ac.is_none()) {
+                return None;
+            }
+            members.push((index, dc, ac));
+        }
+        let &[(first, ..)] = members.as_slice() else {
+            // Several components: interleaved, in whole MCUs.
+            if members.is_empty() {
+                return None;
+            }
+            let mut walk = BlockWalk::new(pass, start, end);
+            for mcu in 0..self.mcus_wide * self.mcus_high {
+                if restart_interval > 0 && mcu > 0 && mcu % restart_interval == 0 {
+                    coded.restart()?;
+                    walk.eob_run = 0;
+                }
+                for &(index, dc, ac) in &members {
+                    let component = &self.components[index];
+                    for _ in 0..component.across * component.down {
+                        walk.block(coded, dc, ac, &mut 0)?;
+                    }
+                }
+            }
+            return Some(());
+        };
+        // One component: its own grid of blocks, one block per MCU.
+        let (_, dc, ac) = members[0];
+        let component = &mut self.components[first];
+        let blocks = component.blocks_wide * component.blocks_high;
+        if matches!(pass, ScanPass::AcFirst | ScanPass::AcRefine) && component.nonzero.is_empty() {
+            component.nonzero = vec![0; blocks];
+        }
+        let mut walk = BlockWalk::new(pass, start, end);
+        let mut unused = 0;
+        for block in 0..blocks {
+            if restart_interval > 0 && block > 0 && block % restart_interval == 0 {
+                coded.restart()?;
+                walk.eob_run = 0;
+            }
+            let nonzero = component.nonzero.get_mut(block).unwrap_or(&mut unused);
+            walk.block(coded, dc, ac, nonzero)?;
+        }
+        Some(())
+    }
+}
+
+/// Reads blocks of one scan, following libjpeg's Huffman decoding.
+struct BlockWalk {
+    pass: ScanPass,
+    start: u32,
+    end: u32,
+    /// Blocks still to come that have no more coefficients in this scan.
+    eob_run: u32,
+}
+
+impl BlockWalk {
+    fn new(pass: ScanPass, start: u32, end: u32) -> Self {
+        Self {
+            pass,
+            start,
+            end,
+            eob_run: 0,
+        }
+    }
+
+    fn block(
+        &mut self,
+        coded: &mut CodedBits,
+        dc: Option<&Huffman>,
+        ac: Option<&Huffman>,
+        nonzero: &mut u64,
+    ) -> Option<()> {
+        match self.pass {
+            ScanPass::Sequential => {
+                Self::dc(coded, dc?)?;
+                let ac = ac?;
+                let mut k = 1;
+                while k < 64 {
+                    let symbol = ac.decode(coded)?;
+                    let (run, size) = (u32::from(symbol >> 4), symbol & 0x0F);
+                    if size == 0 && run != 15 {
+                        break;
+                    }
+                    coded.value(size)?;
+                    k += run + 1;
+                }
+            }
+            ScanPass::DcFirst => Self::dc(coded, dc?)?,
+            ScanPass::DcRefine => {
+                coded.bit()?;
+            }
+            ScanPass::AcFirst => {
+                if self.eob_run > 0 {
+                    self.eob_run -= 1;
+                    return Some(());
+                }
+                let ac = ac?;
+                let mut k = self.start;
+                while k <= self.end {
+                    let symbol = ac.decode(coded)?;
+                    let (run, size) = (u32::from(symbol >> 4), symbol & 0x0F);
+                    if size == 0 && run != 15 {
+                        self.eob_run = (1 << run) - 1 + coded.value(run as u8)?;
+                        break;
+                    }
+                    k += run;
+                    coded.value(size)?;
+                    if size != 0 && k <= 63 {
+                        *nonzero |= 1 << k;
+                    }
+                    k += 1;
+                }
+            }
+            ScanPass::AcRefine => {
+                let is_set = |nonzero: u64, k: u32| k <= 63 && nonzero >> k & 1 == 1;
+                let mut k = self.start;
+                if self.eob_run == 0 {
+                    let ac = ac?;
+                    while k <= self.end {
+                        let symbol = ac.decode(coded)?;
+                        let (mut run, size) = (i32::from(symbol >> 4), symbol & 0x0F);
+                        if size != 0 {
+                            coded.bit()?; // The new coefficient's sign.
+                        } else if run != 15 {
+                            self.eob_run = (1 << run) + coded.value(run as u8)?;
+                            break;
+                        }
+                        // Skip `run` zero coefficients; each nonzero one passed has a
+                        // correction bit.
+                        while k <= self.end {
+                            if is_set(*nonzero, k) {
+                                coded.bit()?;
+                            } else {
+                                run -= 1;
+                                if run < 0 {
+                                    break;
+                                }
+                            }
+                            k += 1;
+                        }
+                        if size != 0 && k <= 63 {
+                            *nonzero |= 1 << k;
+                        }
+                        k += 1;
+                    }
+                }
+                if self.eob_run > 0 {
+                    for k in k..=self.end {
+                        if is_set(*nonzero, k) {
+                            coded.bit()?;
+                        }
+                    }
+                    self.eob_run -= 1;
                 }
             }
         }
+        Some(())
+    }
+
+    /// A DC difference: its size, then that many bits.
+    fn dc(coded: &mut CodedBits, table: &Huffman) -> Option<()> {
+        let size = table.decode(coded)?;
+        if size > 16 {
+            return None;
+        }
+        coded.value(size).map(drop)
     }
 }
 
@@ -1567,6 +1992,85 @@ mod tests {
             error.to_string(),
             "This image is too wide or tall for WebP, which allows up to 16383 pixels a side."
         );
+    }
+
+    #[test]
+    fn jpegs_whose_scans_end_early_are_refused() {
+        let grey = DynamicImage::ImageLuma8(DynamicImage::ImageRgb8(photo(45, 37)).to_luma8());
+        let mut jpegs = vec![
+            (
+                "baseline".to_string(),
+                encoded(&DynamicImage::ImageRgb8(photo(64, 48)), Format::Jpeg),
+            ),
+            (
+                "odd size".to_string(),
+                encoded(&DynamicImage::ImageRgb8(photo(17, 9)), Format::Jpeg),
+            ),
+            (
+                "one pixel".to_string(),
+                encoded(&DynamicImage::ImageRgb8(photo(1, 1)), Format::Jpeg),
+            ),
+            ("grey".to_string(), encoded(&grey, Format::Jpeg)),
+        ];
+        for name in [
+            "orientation-6.jpg",
+            "cmyk.jpg",
+            "progressive.jpg",
+            "progressive-grey.jpg",
+            "progressive-restarts.jpg",
+            "restarts.jpg",
+        ] {
+            jpegs.push((name.to_string(), fixture(name)));
+        }
+        for (name, whole) in &jpegs {
+            assert!(jpeg_is_complete(whole), "{name}");
+            decode(whole).unwrap();
+            // Cut each scan short, keeping the end marker: the markers all line up, but
+            // the scan lacks data for its last blocks.
+            let scans: Vec<usize> = (2..whole.len() - 1)
+                .filter(|&at| whole[at - 1] != 0xFF && whole[at] == 0xFF && whole[at + 1] == 0xDA)
+                .collect();
+            assert!(!scans.is_empty(), "{name}");
+            for (number, &scan) in scans.iter().enumerate() {
+                let header = usize::from(u16::from_be_bytes([whole[scan + 2], whole[scan + 3]]));
+                let data = scan + 2 + header;
+                let next = scans.get(number + 1).copied().unwrap_or(whole.len() - 2);
+                let mut early = whole[..data + (next - data) / 3].to_vec();
+                while early.last() == Some(&0xFF) {
+                    early.pop();
+                }
+                early.extend_from_slice(&[0xFF, 0xD9]);
+                assert!(!jpeg_is_complete(&early), "{name}, scan {number}");
+                assert_eq!(
+                    decode(&early).unwrap_err(),
+                    ImageError::Unreadable,
+                    "{name}"
+                );
+                // The same data followed by the rest of the file's markers.
+                let mut gap = whole[..data + (next - data) / 3].to_vec();
+                while gap.last() == Some(&0xFF) {
+                    gap.pop();
+                }
+                gap.extend_from_slice(&whole[next..]);
+                assert!(!jpeg_is_complete(&gap), "{name}, scan {number} with a gap");
+            }
+        }
+        // A restart marker that comes too early ends that interval's data.
+        let restarts = fixture("restarts.jpg");
+        let first = (2..restarts.len() - 1)
+            .find(|&at| restarts[at] == 0xFF && (0xD0..=0xD7).contains(&restarts[at + 1]))
+            .unwrap();
+        let mut short = restarts[..first - 3].to_vec();
+        short.extend_from_slice(&restarts[first..]);
+        assert!(!jpeg_is_complete(&short));
+        // Arithmetic-coded and lossless JPEGs are not read.
+        let mut arithmetic = encoded(&DynamicImage::ImageRgb8(photo(16, 16)), Format::Jpeg);
+        let frame = arithmetic
+            .windows(2)
+            .position(|pair| pair == [0xFF, 0xC0])
+            .unwrap();
+        arithmetic[frame + 1] = 0xC9;
+        assert!(!jpeg_is_complete(&arithmetic));
     }
 
     #[test]
