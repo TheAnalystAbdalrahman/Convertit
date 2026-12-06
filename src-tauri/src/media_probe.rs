@@ -19,7 +19,7 @@ const MAX_CONTAINER_LEN: usize = 256;
 
 const MAX_DETAIL_LEN: usize = 64;
 
-const SHOW_ENTRIES: &str = "format=format_name,duration:stream=index,codec_type,codec_name,channels,duration,profile,sample_rate,channel_layout,width,height,pix_fmt,sample_aspect_ratio,r_frame_rate,time_base:stream_tags=language";
+const SHOW_ENTRIES: &str = "format=format_name,duration:stream=index,codec_type,codec_name,channels,duration,profile,sample_rate,channel_layout,width,height,pix_fmt,sample_aspect_ratio,r_frame_rate,time_base,extradata_size,extradata_hash:stream_tags=language:stream_disposition=attached_pic";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProbeError {
@@ -64,6 +64,8 @@ pub fn probe_args(input: &Path) -> Result<Vec<OsString>, ProbeError> {
         "file",
         "-print_format",
         "json=compact=1",
+        "-show_data_hash",
+        "SHA256",
         "-show_entries",
         SHOW_ENTRIES,
         "-i",
@@ -127,6 +129,15 @@ pub struct StreamDetails {
     pub sample_aspect_ratio: Option<Ratio>,
     pub frame_rate: Option<Ratio>,
     pub time_base: Option<Ratio>,
+    /// The size of the codec's setup data (extradata), such as H.264 parameter sets, an
+    /// AAC configuration or Vorbis codebooks; 0 when there is none.
+    pub extradata_size: u32,
+    /// `SHA256:` and the hex digest of the setup data, when there is some and FFprobe
+    /// reports it. Two streams can agree in every other field and still need different
+    /// setup data to decode.
+    pub extradata_hash: Option<String>,
+    /// A cover picture stored as a video stream, rather than moving video.
+    pub attached_picture: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -169,8 +180,17 @@ struct RawStream {
     sample_aspect_ratio: Option<String>,
     r_frame_rate: Option<String>,
     time_base: Option<String>,
+    extradata_size: Option<u32>,
+    extradata_hash: Option<String>,
     #[serde(default)]
     tags: RawTags,
+    #[serde(default)]
+    disposition: RawDisposition,
+}
+
+#[derive(Deserialize, Default)]
+struct RawDisposition {
+    attached_pic: Option<u8>,
 }
 
 #[derive(Deserialize, Default)]
@@ -231,6 +251,9 @@ pub fn parse_probe_output(stdout: &[u8]) -> Result<MediaInfo, ProbeError> {
                 sample_aspect_ratio: stream.sample_aspect_ratio.as_deref().and_then(parse_ratio),
                 frame_rate: stream.r_frame_rate.as_deref().and_then(parse_ratio),
                 time_base: stream.time_base.as_deref().and_then(parse_ratio),
+                extradata_size: stream.extradata_size.unwrap_or(0),
+                extradata_hash: stream.extradata_hash.filter(|hash| is_sha256(hash)),
+                attached_picture: stream.disposition.attached_pic == Some(1),
             },
         });
     }
@@ -258,6 +281,16 @@ fn bounded(value: Option<String>, max_len: usize) -> Option<String> {
     value
         .map(|value| value.trim().to_string())
         .filter(|value| !value.is_empty() && value.len() <= max_len)
+}
+
+/// Whether `hash` is FFprobe's `SHA256:` followed by 64 lowercase hex digits.
+fn is_sha256(hash: &str) -> bool {
+    hash.strip_prefix("SHA256:").is_some_and(|digest| {
+        digest.len() == 64
+            && digest
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    })
 }
 
 /// FFprobe prints ratios as `num/den` (`30000/1001`) or, for aspect ratios, `num:den`.
@@ -354,6 +387,48 @@ mod tests {
             })
         );
         assert_eq!(audio.width, None);
+        assert_eq!(audio.extradata_size, 0);
+        assert_eq!(audio.extradata_hash, None);
+        assert!(!audio.attached_picture);
+    }
+
+    #[test]
+    fn reads_setup_data_and_cover_pictures() {
+        let hash = format!("SHA256:{}", "0123456789abcdef".repeat(4));
+        let output = format!(
+            r#"{{"streams":[
+                {{"index":0,"codec_name":"aac","codec_type":"audio","extradata_size":5,
+                 "extradata_hash":"{hash}","disposition":{{"attached_pic":0}}}},
+                {{"index":1,"codec_name":"mjpeg","codec_type":"video",
+                 "disposition":{{"attached_pic":1}}}},
+                {{"index":2,"codec_name":"h264","codec_type":"video","extradata_size":40,
+                 "extradata_hash":"MD5:0123"}},
+                {{"index":3,"codec_name":"h264","codec_type":"video","extradata_size":40,
+                 "extradata_hash":"SHA256:0123456789ABCDEF"}}],
+                "format":{{"format_name":"mov,mp4,m4a,3gp,3g2,mj2"}}}}"#
+        );
+        let info = parse_probe_output(output.as_bytes()).unwrap();
+        let details: Vec<_> = info.streams.iter().map(|stream| &stream.details).collect();
+        assert_eq!(details[0].extradata_size, 5);
+        assert_eq!(details[0].extradata_hash.as_deref(), Some(hash.as_str()));
+        assert!(!details[0].attached_picture);
+        assert_eq!(
+            (
+                details[1].extradata_size,
+                details[1].extradata_hash.as_deref()
+            ),
+            (0, None)
+        );
+        assert!(details[1].attached_picture);
+        // Setup data whose hash is missing or not a SHA-256 digest is unknown.
+        assert_eq!(
+            (
+                details[2].extradata_size,
+                details[2].extradata_hash.as_deref()
+            ),
+            (40, None)
+        );
+        assert_eq!(details[3].extradata_hash, None);
     }
 
     #[test]
@@ -460,6 +535,7 @@ mod tests {
             args.windows(2)
                 .any(|w| w == ["-protocol_whitelist", "file"])
         );
+        assert!(args.windows(2).any(|w| w == ["-show_data_hash", "SHA256"]));
         assert_eq!(
             probe_args(Path::new("relative.mp4")),
             Err(ProbeError::RelativeInput)
@@ -502,6 +578,9 @@ mod tests {
                 match stream.kind {
                     StreamKind::Audio => {
                         assert!(details.sample_rate.is_some(), "{name}: {details:?}");
+                        // AAC always has setup data (its AudioSpecificConfig).
+                        assert!(details.extradata_size > 0, "{name}: {details:?}");
+                        assert!(details.extradata_hash.is_some(), "{name}: {details:?}");
                     }
                     StreamKind::Video => {
                         assert!(details.width.is_some() && details.height.is_some());
@@ -518,5 +597,44 @@ mod tests {
         let (ok, info) = probe("invalid_not_mp4.mp4");
         assert!(!ok);
         assert_eq!(info, Err(ProbeError::NoContainer));
+
+        // Two FLAC files with the same format, sample rate and channels but different
+        // setup data (FLAC's STREAMINFO holds the length and a checksum of the audio):
+        // only the setup data hash tells them apart.
+        let ffmpeg = Path::new(&ffprobe).with_file_name("ffmpeg.exe");
+        let dir = std::env::temp_dir().join(format!("convertit-probe-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut details = Vec::new();
+        for (name, tone) in [
+            ("a.flac", "sine=f=440:d=0.5"),
+            ("b.flac", "sine=f=880:d=0.7"),
+        ] {
+            let output = dir.join(name);
+            let status = std::process::Command::new(&ffmpeg)
+                .args([
+                    "-v", "error", "-nostdin", "-f", "lavfi", "-i", tone, "-c:a", "flac", "-y",
+                ])
+                .arg(&output)
+                .status()
+                .unwrap();
+            assert!(status.success());
+            let probed = std::process::Command::new(&ffprobe)
+                .args(probe_args(&output).unwrap())
+                .output()
+                .unwrap();
+            let info = parse_probe_output(&probed.stdout).unwrap();
+            details.push(info.streams[0].details.clone());
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        let [first, second] = &details[..] else {
+            unreachable!()
+        };
+        assert!(first.extradata_hash.is_some() && second.extradata_hash.is_some());
+        assert_ne!(first.extradata_hash, second.extradata_hash);
+        let without_hash = |details: &StreamDetails| StreamDetails {
+            extradata_hash: None,
+            ..details.clone()
+        };
+        assert_eq!(without_hash(first), without_hash(second));
     }
 }
