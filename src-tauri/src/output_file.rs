@@ -155,10 +155,9 @@ impl fmt::Display for PublishError {
 
 impl std::error::Error for PublishError {}
 
-/// What a failed write means for the person saving, when it is about the drive or folder
-/// rather than the file: a full or read-only drive, a folder Convertit may not write to,
-/// or one that is gone, as when a removable drive is taken out (#33).
-pub fn drive_problem(kind: io::ErrorKind) -> Option<&'static str> {
+/// What a failed write means when the drive itself is the cause, whatever was being
+/// written: it is full, or read-only (#33).
+pub fn drive_full(kind: io::ErrorKind) -> Option<&'static str> {
     Some(match kind {
         io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded => {
             "The drive is full. Free up some space and try again."
@@ -166,6 +165,19 @@ pub fn drive_problem(kind: io::ErrorKind) -> Option<&'static str> {
         io::ErrorKind::ReadOnlyFilesystem => {
             "The drive is read-only, so nothing can be saved on it."
         }
+        _ => return None,
+    })
+}
+
+/// What a failed reservation or publication in a folder means for the person saving: a
+/// full or read-only drive ([`drive_full`]), a folder Convertit may not write to, or one
+/// that is gone, as when a removable drive is taken out (#33). Only for errors about the
+/// destination folder; a file's own errors use [`drive_full`].
+pub fn drive_problem(kind: io::ErrorKind) -> Option<&'static str> {
+    if let Some(reason) = drive_full(kind) {
+        return Some(reason);
+    }
+    Some(match kind {
         io::ErrorKind::PermissionDenied => "Convertit is not allowed to save in this folder.",
         io::ErrorKind::NotFound => {
             "The folder could not be found. If it is on a removable drive, check that it is still connected."
@@ -1018,6 +1030,13 @@ mod tests {
             drive_problem(io::ErrorKind::StorageFull)
         );
         assert_eq!(drive_problem(io::ErrorKind::InvalidData), None);
+        // A file's own errors are not blamed on the folder.
+        assert_eq!(
+            drive_full(io::ErrorKind::StorageFull),
+            drive_problem(io::ErrorKind::StorageFull)
+        );
+        assert_eq!(drive_full(io::ErrorKind::PermissionDenied), None);
+        assert_eq!(drive_full(io::ErrorKind::NotFound), None);
     }
 
     /// A fresh folder under the system temp directory, removed on drop.

@@ -253,7 +253,10 @@ impl std::fmt::Display for JobError {
             JobError::CleanupPending => {
                 f.write_str("The unfinished output of the last attempt has not been removed yet.")
             }
-            JobError::Write(kind) => write!(f, "The job history could not be saved ({kind})."),
+            JobError::Write(kind) => match crate::output_file::drive_full(*kind) {
+                Some(reason) => write!(f, "The job history could not be saved. {reason}"),
+                None => write!(f, "The job history could not be saved ({kind})."),
+            },
         }
     }
 }
@@ -569,6 +572,18 @@ fn now_ms() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_full_drive_is_said_plainly_when_the_history_cannot_be_saved() {
+        assert_eq!(
+            JobError::Write(std::io::ErrorKind::StorageFull).to_string(),
+            "The job history could not be saved. The drive is full. Free up some space and try again."
+        );
+        assert_eq!(
+            JobError::Write(std::io::ErrorKind::PermissionDenied).to_string(),
+            "The job history could not be saved (permission denied)."
+        );
+    }
     use proptest::prelude::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
