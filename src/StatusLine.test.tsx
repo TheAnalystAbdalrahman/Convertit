@@ -77,3 +77,53 @@ test('progress after a quiet spell is read out at once', () => {
   show('Converting clip.mp4: 4%');
   assert.equal(spoken(), 'Converting clip.mp4: 4%');
 });
+
+const region = () => container.querySelector('[role="status"]')!;
+
+test('the live region is in place, empty, before its first text', () => {
+  show('');
+  assert.equal(spoken(), '');
+  assert.isTrue((shown() as HTMLElement).hidden);
+  const before = region();
+  const changes: MutationRecord[] = [];
+  const observer = new MutationObserver((records) => changes.push(...records));
+  observer.observe(container, { childList: true, subtree: true, characterData: true });
+  show('Reading 3 files…');
+  observer.takeRecords().forEach((record) => changes.push(record));
+  observer.disconnect();
+  assert.strictEqual(region(), before);
+  assert.equal(spoken(), 'Reading 3 files…');
+  assert.isFalse((shown() as HTMLElement).hidden);
+  assert.isTrue(changes.some((record) => before.contains(record.target) && record.addedNodes.length > 0));
+});
+
+test('a text first shown at mount is still put in after the region', () => {
+  const changes: MutationRecord[] = [];
+  const observer = new MutationObserver((records) => changes.push(...records));
+  observer.observe(container, { childList: true, subtree: true });
+  show('Reading 3 files…');
+  changes.push(...observer.takeRecords());
+  observer.disconnect();
+  assert.equal(spoken(), 'Reading 3 files…');
+  // One change adds the empty region; a later one adds its text.
+  assert.isTrue(changes.some((record) => record.target === region() && record.addedNodes.length > 0));
+});
+
+test('the same ending twice in a row is read out again', () => {
+  show('clip.mp4: the drive is full.', true);
+  const first = region().firstElementChild;
+  // Retry starts, and fails the same way before its start is read out.
+  show('Reading clip.mp4…');
+  show('clip.mp4: the drive is full.', true);
+  assert.equal(spoken(), 'clip.mp4: the drive is full.');
+  assert.notStrictEqual(region().firstElementChild, first);
+  wait(SPOKEN_INTERVAL_MS * 2);
+  assert.equal(spoken(), 'clip.mp4: the drive is full.');
+});
+
+test('a text already read out is not read again when only its urgency changes', () => {
+  show('Done: 3 converted.');
+  const first = region().firstElementChild;
+  show('Done: 3 converted.', true);
+  assert.strictEqual(region().firstElementChild, first);
+});

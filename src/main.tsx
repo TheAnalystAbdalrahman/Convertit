@@ -264,7 +264,8 @@ function InputPicker({
         </button>
       </div>
       <p role="status">{status}</p>
-      {names.length > 0 && <StatusLine text={inspectStatus} urgent={!reading} />}
+      {/* Always mounted, so its live region is in place before the first file is read. */}
+      <StatusLine text={names.length > 0 ? inspectStatus : ''} urgent={!reading} />
       {names.length > 0 && tool === 'convert' && (
         <ol className="files" tabIndex={0} aria-label={`Chosen files, ${countLabel(names.length)}`}>
           {names.map((name, index) => {

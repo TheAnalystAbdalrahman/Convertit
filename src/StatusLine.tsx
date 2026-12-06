@@ -3,18 +3,36 @@ import { useEffect, useRef, useState } from 'react';
 /** The shortest time between two progress updates read out by a screen reader. */
 export const SPOKEN_INTERVAL_MS = 5000;
 
+/** What a live region should hold: the text, and a key that changes each time it is read out. */
+export interface Spoken {
+  text: string;
+  key: number;
+}
+
 /**
  * `text` as a screen reader should hear it. An `urgent` text, such as an ending, an error or
  * Cancelling…, is passed on at once. Progress that changes many times a second, or once per file in
  * a long queue, is passed on at most once every `interval` milliseconds, always the latest.
+ *
+ * It starts empty, so the live region is in place before its first text. Each new text gets a new
+ * key, so the same ending twice in a row, such as a retry failing as before, is read out again.
  */
-export function useSpoken(text: string, urgent: boolean, interval = SPOKEN_INTERVAL_MS): string {
-  const [spoken, setSpoken] = useState(text);
+export function useSpoken(text: string, urgent: boolean, interval = SPOKEN_INTERVAL_MS): Spoken {
+  const [spoken, setSpoken] = useState<Spoken>({ text: '', key: 0 });
   const last = useRef(Number.NEGATIVE_INFINITY);
+  const said = useRef('');
+  const previous = useRef<string | null>(null);
   useEffect(() => {
+    const changed = previous.current !== text;
+    previous.current = text;
+    // Nothing new: only `urgent` changed after this text was read out, or there is still nothing
+    // to say.
+    if (said.current === text && (!changed || text === '')) return;
     const speak = () => {
-      last.current = Date.now();
-      setSpoken(text);
+      // Emptying the region says nothing, so it does not hold back the next status.
+      if (text !== '') last.current = Date.now();
+      said.current = text;
+      setSpoken((current) => ({ text, key: current.key + 1 }));
     };
     const wait = urgent ? 0 : last.current + interval - Date.now();
     if (wait <= 0) {
@@ -30,7 +48,8 @@ export function useSpoken(text: string, urgent: boolean, interval = SPOKEN_INTER
 /**
  * A status line that shows every change and lets a screen reader hear progress without being
  * flooded: the visible line is hidden from it, and a live region beside it reads the text as
- * {@link useSpoken} passes it on.
+ * {@link useSpoken} passes it on. Keep it mounted while there is nothing to say, with an empty
+ * `text`, so its live region is in place before the first status.
  */
 export function StatusLine({
   text,
@@ -46,11 +65,12 @@ export function StatusLine({
   const spoken = useSpoken(text, urgent);
   return (
     <>
-      <p className={className} aria-hidden="true" data-ok={ok}>
+      <p className={className} aria-hidden="true" data-ok={ok} hidden={text === ''}>
         {text}
       </p>
       <p role="status" className="visually-hidden">
-        {spoken}
+        {/* A new node each time, so a repeated text is announced as new. */}
+        <span key={spoken.key}>{spoken.text}</span>
       </p>
     </>
   );
