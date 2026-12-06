@@ -777,7 +777,7 @@ fn start_batch(
     if window.label() != MAIN_WINDOW {
         return Err("Conversion is only available in the main window.".into());
     }
-    let sources = batch_sources(&selection, generation, &items)?;
+    let sources = batch_sources(&selection, generation, &items, preset)?;
     let slot = jobs.begin(items.len())?;
     let id = slot.id;
     if let Ok(mut latest) = outputs.0.lock() {
@@ -833,12 +833,17 @@ fn start_batch(
 }
 
 /// The source of each item, in order. Refuses an empty or oversized batch, a file named
-/// twice, and items of a selection other than `generation`.
+/// twice, items of a selection other than `generation`, and a merge, which joins several
+/// files into one job.
 fn batch_sources(
     selection: &InputSelection,
     generation: u64,
     items: &[BatchItem],
+    preset: job_store::JobPreset,
 ) -> Result<Vec<PathBuf>, String> {
+    if matches!(preset, job_store::JobPreset::Merge(_)) {
+        return Err("Files are merged from the Merge page, not converted as a batch.".into());
+    }
     if items.is_empty() {
         return Err("Choose at least one file to convert.".into());
     }
@@ -1520,6 +1525,8 @@ mod tests {
         assert!(refused.contains("chosen files changed"), "{refused}");
     }
 
+    const MP3: job_store::JobPreset = job_store::JobPreset::Media(media_convert::Preset::Mp3);
+
     #[test]
     fn a_batch_names_each_chosen_file_once_from_one_selection() {
         let selection = in_convert();
@@ -1538,11 +1545,11 @@ mod tests {
                 .collect()
         };
         assert_eq!(
-            batch_sources(&selection, generation, &items(&[2, 0])),
+            batch_sources(&selection, generation, &items(&[2, 0]), MP3),
             Ok(vec![PathBuf::from("c.mp4"), PathBuf::from("a.mp4")])
         );
         let refused = |indices: &[usize], generation| {
-            batch_sources(&selection, generation, &items(indices)).unwrap_err()
+            batch_sources(&selection, generation, &items(indices), MP3).unwrap_err()
         };
         assert!(refused(&[], generation).contains("at least one"));
         assert!(refused(&[1, 1], generation).contains("twice"));
@@ -1550,6 +1557,12 @@ mod tests {
         assert!(refused(&[0], generation + 1).contains("chosen files changed"));
         let oversized = vec![0; inputs::MAX_OFFERED_ITEMS + 1];
         assert!(refused(&oversized, generation).contains("at most 1,000"));
+        let merge = job_store::JobPreset::Merge(job_store::MergePreset::Merge);
+        assert!(
+            batch_sources(&selection, generation, &items(&[0, 1]), merge)
+                .unwrap_err()
+                .contains("Merge page")
+        );
     }
 
     #[test]

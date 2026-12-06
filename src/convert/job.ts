@@ -12,6 +12,9 @@ export interface ImagePreset {
 /** What a conversion makes: an audio preset's name, or an image format and quality. */
 export type Preset = AudioPreset | ImagePreset;
 
+/** What a recorded job did: a conversion's preset, or `'merge'` for files joined into one. */
+export type JobPreset = Preset | 'merge';
+
 export function isImagePreset(preset: Preset): preset is ImagePreset {
   return typeof preset === 'object';
 }
@@ -43,8 +46,9 @@ export const QUALITIES: { value: ImageQuality; label: string; hint: string }[] =
   { value: 'small', label: 'Small size', hint: 'Smallest files; detail may soften.' },
 ];
 
-/** Such as "MP3" or "WebP, small size". */
-export function presetLabel(preset: Preset): string {
+/** Such as "MP3", "WebP, small size" or "Merge". */
+export function presetLabel(preset: JobPreset): string {
+  if (preset === 'merge') return 'Merge';
   if (!isImagePreset(preset)) return PRESETS.find((item) => item.value === preset)?.label ?? preset;
   const quality = QUALITIES.find((item) => item.value === preset.quality)?.label ?? preset.quality;
   return `${IMAGE_FORMAT_NAMES[preset.format] ?? preset.format}, ${quality.toLowerCase()}`;
@@ -59,6 +63,7 @@ export interface Progress {
 /** Sent by Rust during a conversion: updates, then exactly one ending. */
 export type ConvertEvent =
   | { kind: 'started'; track: number }
+  | { kind: 'merging' }
   | ({ kind: 'progress' } & Progress)
   | { kind: 'validating' }
   | { kind: 'finished'; name: string; larger?: boolean }
@@ -95,6 +100,7 @@ export function advance(state: JobState, event: ConvertEvent): JobState {
   const { name } = state;
   switch (event.kind) {
     case 'started':
+    case 'merging':
       // Stays indeterminate until FFmpeg reports how far it got.
       return { stage: 'converting', name, fraction: null };
     case 'progress':

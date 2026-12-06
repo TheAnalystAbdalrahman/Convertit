@@ -1,5 +1,5 @@
 /** Job history model: the recorded conversions the Convert page lists. */
-import { presetLabel, type Preset } from './job';
+import { presetLabel, type JobPreset } from './job';
 
 export type RecordState = 'queued' | 'running' | 'succeeded' | 'failed' | 'cancelled' | 'interrupted';
 
@@ -7,7 +7,9 @@ export type RecordState = 'queued' | 'running' | 'succeeded' | 'failed' | 'cance
 export interface HistoryJob {
   id: string;
   name: string;
-  preset: Preset;
+  preset: JobPreset;
+  /** How many files a merge joined after `name`; 0 for a conversion. */
+  also: number;
   state: RecordState;
   updatedMs: number;
   message: string | null;
@@ -32,10 +34,14 @@ const STATE_TEXT: Record<RecordState, string> = {
   interrupted: 'Interrupted',
 };
 
-/** What happened to a job, such as "MP3 · Converted to song.mp3". */
+/** What happened to a job, such as "MP3 · Converted to song.mp3" or "Merge with 2 more
+ * files · Merged to song joined.m4a". */
 export function describeJob(job: HistoryJob): string {
-  const preset = presetLabel(job.preset);
-  const state = STATE_TEXT[job.state];
+  const merge = job.preset === 'merge';
+  const preset = merge
+    ? `Merge with ${job.also} more file${job.also === 1 ? '' : 's'}`
+    : presetLabel(job.preset);
+  const state = merge && job.state === 'succeeded' ? 'Merged' : STATE_TEXT[job.state];
   const outcome = job.output ? `${state} to ${job.output}` : state;
   return job.message ? `${preset} · ${outcome}. ${job.message}` : `${preset} · ${outcome}`;
 }
