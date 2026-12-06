@@ -1179,22 +1179,108 @@ pub fn inspect(path: &Path) -> Result<ImageSummary, ImageError> {
         }
         return summarize(Cursor::new(riff), format);
     }
+    if format == Format::Jpeg {
+        // The decoder would read the whole file first; the header alone says enough.
+        let (width, height, orientation) = jpeg_header(BufReader::new(file))?;
+        return shown(format, width, height, orientation);
+    }
     summarize(BufReader::new(file), format)
 }
 
-fn summarize(reader: impl BufRead + Seek, format: Format) -> Result<ImageSummary, ImageError> {
+/// The size and EXIF orientation a JPEG declares, read from its header segments alone.
+/// Only the frame header and EXIF segments are read, each at most 64 KiB; every other
+/// segment is skipped, and reading stops at the first scan, before any image data. As in
+/// the decoder, the last EXIF segment decides the orientation.
+fn jpeg_header(
+    mut reader: impl Read + Seek,
+) -> Result<(u32, u32, image::metadata::Orientation), ImageError> {
     use image::metadata::Orientation;
+    let unreadable = |_| ImageError::Unreadable;
+    let mut two = [0; 2];
+    reader.read_exact(&mut two).map_err(unreadable)?;
+    if two != [0xFF, 0xD8] {
+        return Err(ImageError::Unreadable);
+    }
+    let mut size = None;
+    let mut orientation = Orientation::NoTransforms;
+    loop {
+        let mut byte = [0; 1];
+        reader.read_exact(&mut byte).map_err(unreadable)?;
+        if byte[0] != 0xFF {
+            return Err(ImageError::Unreadable);
+        }
+        while byte[0] == 0xFF {
+            // Fill bytes before a marker.
+            reader.read_exact(&mut byte).map_err(unreadable)?;
+        }
+        let marker = byte[0];
+        match marker {
+            0x01 | 0xD0..=0xD7 => continue,
+            0xDA => break,
+            0x00 | 0xD8 | 0xD9 => return Err(ImageError::Unreadable),
+            _ => {}
+        }
+        reader.read_exact(&mut two).map_err(unreadable)?;
+        let length = u16::from_be_bytes(two)
+            .checked_sub(2)
+            .ok_or(ImageError::Unreadable)?;
+        match marker {
+            0xC0..=0xC2 | 0xE1 => {
+                let mut segment = vec![0; usize::from(length)];
+                reader.read_exact(&mut segment).map_err(unreadable)?;
+                if marker != 0xE1 {
+                    let &[_, h1, h0, w1, w0, ..] = segment.as_slice() else {
+                        return Err(ImageError::Unreadable);
+                    };
+                    let (width, height) =
+                        (u16::from_be_bytes([w1, w0]), u16::from_be_bytes([h1, h0]));
+                    size = Some((u32::from(width), u32::from(height)));
+                } else if let Some(exif) = segment.strip_prefix(b"Exif\0\0")
+                    && !exif.is_empty()
+                {
+                    orientation =
+                        Orientation::from_exif_chunk(exif).unwrap_or(Orientation::NoTransforms);
+                }
+            }
+            // Lossless and arithmetic-coded JPEGs, which the decoder does not read.
+            0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF => return Err(ImageError::Unreadable),
+            _ => {
+                reader
+                    .seek_relative(i64::from(length))
+                    .map_err(unreadable)?;
+            }
+        }
+    }
+    match size {
+        Some((width, height)) if width > 0 && height > 0 => Ok((width, height, orientation)),
+        _ => Err(ImageError::Unreadable),
+    }
+}
+
+fn summarize(reader: impl BufRead + Seek, format: Format) -> Result<ImageSummary, ImageError> {
     let mut limits = Limits::default();
     limits.max_alloc = Some(MAX_ALLOC);
     let mut reader = ImageReader::with_format(reader, format.image_format());
     reader.limits(limits);
     let mut decoder = reader.into_decoder().map_err(|_| ImageError::Unreadable)?;
     let (width, height) = decoder.dimensions();
+    let orientation = decoder.orientation().map_err(|_| ImageError::Unreadable)?;
+    shown(format, width, height, orientation)
+}
+
+/// The summary of an image `width` by `height` that `orientation` turns for display.
+fn shown(
+    format: Format,
+    width: u32,
+    height: u32,
+    orientation: image::metadata::Orientation,
+) -> Result<ImageSummary, ImageError> {
+    use image::metadata::Orientation;
     if u64::from(width) * u64::from(height) > MAX_PIXELS {
         return Err(ImageError::TooLarge { width, height });
     }
     let turned = matches!(
-        decoder.orientation().map_err(|_| ImageError::Unreadable)?,
+        orientation,
         Orientation::Rotate90
             | Orientation::Rotate270
             | Orientation::Rotate90FlipH
@@ -2081,10 +2167,64 @@ mod tests {
             inspect(&tmp.0.join("missing.png")),
             Err(ImageError::Unreadable)
         );
+
+        // A JPEG's size comes from its header: nothing after the first scan's marker is read.
+        let bytes = fixture("orientation-6.jpg");
+        let scan = bytes
+            .windows(2)
+            .position(|pair| pair == [0xFF, 0xDA])
+            .unwrap()
+            + 2;
+        let mut reader = Cursor::new(&bytes);
+        let (width, height, orientation) = jpeg_header(&mut reader).unwrap();
+        assert_eq!((width, height), (32, 16));
+        assert_eq!(orientation, image::metadata::Orientation::Rotate90);
+        assert_eq!(reader.position(), scan as u64);
+        let header_only = write("header.jpg", &bytes[..scan]);
+        assert_eq!(inspect(&header_only).unwrap().height, 32);
+        for broken in [
+            &bytes[..scan - 2],
+            &bytes[2..],
+            &[0xFF, 0xD8, 0xFF, 0xD9][..],
+        ] {
+            assert_eq!(
+                jpeg_header(Cursor::new(broken)),
+                Err(ImageError::Unreadable)
+            );
+        }
+        // The header reads every fixture as the decoder does.
+        for name in [
+            "cmyk.jpg",
+            "orientation-6.jpg",
+            "progressive-grey.jpg",
+            "progressive-restarts.jpg",
+            "progressive.jpg",
+            "restarts.jpg",
+        ] {
+            let bytes = fixture(name);
+            let (width, height, orientation) = jpeg_header(Cursor::new(&bytes)).unwrap();
+            assert_eq!(
+                shown(Format::Jpeg, width, height, orientation),
+                summarize(Cursor::new(&bytes), Format::Jpeg),
+                "{name}"
+            );
+        }
+        // Lossless JPEGs are refused, as conversion refuses them.
+        let mut lossless = bytes.clone();
+        let frame = lossless
+            .windows(2)
+            .position(|pair| pair == [0xFF, 0xC0])
+            .unwrap();
+        lossless[frame + 1] = 0xC3;
+        assert_eq!(
+            jpeg_header(Cursor::new(&lossless)),
+            Err(ImageError::Unreadable)
+        );
         // Nothing is written.
         assert_eq!(
             tmp.names(),
             [
+                "header.jpg",
                 "huge.webp",
                 "moving.webp",
                 "named.webp",
