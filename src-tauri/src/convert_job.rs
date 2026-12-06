@@ -532,19 +532,26 @@ pub fn run_join(
     }
 }
 
-/// The concat list FFmpeg reads, in the system temp folder; removed when dropped.
+/// The concat list FFmpeg reads, in the system temp folder; removed when dropped. Lists
+/// that a Convertit closed or killed mid-merge left behind are removed when the next one
+/// is created.
 struct ListFile(PathBuf);
+
+const LIST_PREFIX: &str = "convertit-merge-";
+const LIST_SUFFIX: &str = ".ffconcat";
 
 impl ListFile {
     fn create(contents: &str) -> io::Result<Self> {
         use std::io::Write;
         use std::sync::atomic::AtomicU64;
         static NEXT: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir();
+        remove_stale_lists(&dir, process_running);
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |since| since.as_nanos());
-        let path = std::env::temp_dir().join(format!(
-            "convertit-merge-{}-{nanos}-{}.ffconcat",
+        let path = dir.join(format!(
+            "{LIST_PREFIX}{}-{nanos}-{}{LIST_SUFFIX}",
             std::process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
@@ -562,6 +569,63 @@ impl ListFile {
 impl Drop for ListFile {
     fn drop(&mut self) {
         let _ = fs::remove_file(&self.0);
+    }
+}
+
+/// Removes the merge lists in `dir` whose Convertit process is no longer `running`, as
+/// after a crash. Lists of running processes, this one included, links, folders and other
+/// files are left alone.
+fn remove_stale_lists(dir: &Path, running: impl Fn(u32) -> bool) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let Some(owner) = entry.file_name().to_str().and_then(list_owner) else {
+            continue;
+        };
+        if owner != std::process::id()
+            && entry.file_type().is_ok_and(|kind| kind.is_file())
+            && !running(owner)
+        {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+}
+
+/// The process ID in a merge list's name, `convertit-merge-<pid>-<nanos>-<n>.ffconcat`.
+fn list_owner(name: &str) -> Option<u32> {
+    let rest = name.strip_prefix(LIST_PREFIX)?.strip_suffix(LIST_SUFFIX)?;
+    let parts: Vec<&str> = rest.split('-').collect();
+    let [pid, nanos, n] = parts[..] else {
+        return None;
+    };
+    let digits = |part: &str| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit());
+    if !(digits(pid) && digits(nanos) && digits(n)) {
+        return None;
+    }
+    pid.parse().ok()
+}
+
+/// Whether process `pid` is running. One that cannot be asked about is taken to be running,
+/// so its files are kept.
+fn process_running(pid: u32) -> bool {
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, ERROR_INVALID_PARAMETER, GetLastError, STILL_ACTIVE,
+    };
+    use windows_sys::Win32::System::Threading::{
+        GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    // SAFETY: OpenProcess takes no pointers; the handle it returns is used once and closed.
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if handle.is_null() {
+            // No process has this ID; any other failure, such as access denied, means it exists.
+            return GetLastError() != ERROR_INVALID_PARAMETER;
+        }
+        let mut code = 0;
+        let asked = GetExitCodeProcess(handle, &mut code) != 0;
+        CloseHandle(handle);
+        !asked || code == STILL_ACTIVE as u32
     }
 }
 
@@ -1555,6 +1619,50 @@ mod tests {
         assert_eq!(end, JobEnd::Cancelled { cleaned: true });
         assert!(updates.is_empty());
         assert_eq!(names(&tmp.0), ["a.m4a", "b.m4a", "song.mp3"]);
+    }
+
+    #[test]
+    fn lists_left_by_ended_processes_are_removed() {
+        let tmp = TempDir::new("stale-lists");
+        let own = std::process::id();
+        let lists = [
+            format!("convertit-merge-{own}-1-0.ffconcat"),
+            "convertit-merge-7-1-0.ffconcat".to_string(),
+            "convertit-merge-8-12-3.ffconcat".to_string(),
+            "convertit-merge-7-1.ffconcat".to_string(),
+            "convertit-merge-7-1-0.ffconcat.txt".to_string(),
+            "notes.ffconcat".to_string(),
+        ];
+        for name in &lists {
+            fs::write(tmp.0.join(name), "ffconcat version 1.0\n").unwrap();
+        }
+        // A folder named like a list is not a list.
+        fs::create_dir(tmp.0.join("convertit-merge-9-1-0.ffconcat")).unwrap();
+        // Process 7 has ended; 8 and 9 are running.
+        remove_stale_lists(&tmp.0, |pid| pid != 7);
+        let mut left = lists.to_vec();
+        left.remove(1);
+        left.push("convertit-merge-9-1-0.ffconcat".into());
+        left.sort();
+        assert_eq!(names(&tmp.0), left);
+        assert_eq!(list_owner("convertit-merge-42-5-6.ffconcat"), Some(42));
+        for name in [
+            "convertit-merge--5-6.ffconcat",
+            "convertit-merge-4x-5-6.ffconcat",
+            "convertit-merge-1-2-3-4.ffconcat",
+        ] {
+            assert_eq!(list_owner(name), None, "{name}");
+        }
+    }
+
+    #[test]
+    fn a_process_that_ended_is_not_running() {
+        assert!(process_running(std::process::id()));
+        let mut child = Command::new("cmd").args(["/C", "exit"]).spawn().unwrap();
+        let pid = child.id();
+        child.wait().unwrap();
+        drop(child);
+        assert!(!process_running(pid));
     }
 
     #[test]
