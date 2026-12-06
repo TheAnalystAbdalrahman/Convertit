@@ -35,6 +35,7 @@ test('a file is split by its length, rounded up', () => {
   assert.equal(splitBlocker(undefined, false), 'Wait until this file has been read.');
   assert.equal(splitBlocker({ error: 'Unreadable.' }, false), 'Unreadable.');
   assert.include(splitBlocker({ image: { format: 'png', width: 1, height: 1 } }, false)!, 'This is an image.');
+  assert.include(splitBlocker({ pdf: { pages: 2, repaired: false } }, false)!, 'This is a PDF.');
   assert.include(splitBlocker(song(null), false)!, 'cannot tell how long');
   assert.isNull(splitBlocker(song(2, 0), false));
   assert.include(splitBlocker(song(2, 0), true)!, 'no audio track to cut accurately');

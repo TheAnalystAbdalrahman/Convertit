@@ -277,13 +277,14 @@ async fn choose_input_files(
             .dialog()
             .file()
             .set_parent(&parent)
-            .set_title("Choose media files or images")
+            .set_title("Choose media files, images or PDFs")
             .add_filter(
-                "Media and images (MP4, M4A, WAV, JPEG, PNG, WebP)",
+                "Supported files (MP4, M4A, WAV, JPEG, PNG, WebP, PDF)",
                 &inputs::CONVERT_EXTENSIONS,
             )
             .add_filter("Media (MP4, M4A, WAV)", &inputs::MEDIA_EXTENSIONS)
             .add_filter("Images (JPEG, PNG, WebP)", &inputs::IMAGE_EXTENSIONS)
+            .add_filter("PDF documents (PDF)", &inputs::PDF_EXTENSIONS)
             .blocking_pick_files()
             .filter(|files| !files.is_empty())?;
         if let Err(message) = inputs::check_offered_count(picked.len()) {
@@ -341,11 +342,12 @@ enum InspectUpdate {
     EngineUnavailable {
         message: String,
     },
-    /// One file: `summary` for media, `image` for an image, or `error`.
+    /// One file: `summary` for media, `image` for an image, `pdf` for a PDF, or `error`.
     File {
         index: usize,
         summary: Option<media_inspect::MediaSummary>,
         image: Option<image_convert::ImageSummary>,
+        pdf: Option<pdf_info::PdfInfo>,
         error: Option<String>,
     },
     Done,
@@ -354,7 +356,7 @@ enum InspectUpdate {
 }
 
 /// Inspects selection `generation` one file at a time, off the event loop: media with
-/// FFprobe, and images by reading their headers.
+/// FFprobe, images by reading their headers, and PDFs' page counts with qpdf.
 /// Results go to `channel` as they arrive. A newer selection stops the run, or prevents it
 /// when it was committed before the run began.
 #[tauri::command]
@@ -390,20 +392,39 @@ async fn inspect_inputs(
                 let _ = channel.send(InspectUpdate::Superseded);
                 return Ok(());
             }
+            let failed = |error: String| InspectUpdate::File {
+                index,
+                summary: None,
+                image: None,
+                pdf: None,
+                error: Some(error),
+            };
             let update = if inputs::has_image_extension(path) {
                 match image_convert::inspect(path) {
                     Ok(image) => InspectUpdate::File {
                         index,
                         summary: None,
                         image: Some(image),
+                        pdf: None,
                         error: None,
                     },
-                    Err(error) => InspectUpdate::File {
+                    Err(error) => failed(error.to_string()),
+                }
+            } else if inputs::has_pdf_extension(path) {
+                // The engine is found on the first PDF; a failure is retried on the next one.
+                let read = app
+                    .state::<pdf_engine::PdfEngineCache>()
+                    .get()
+                    .and_then(|qpdf| pdf_info::page_count(&qpdf, path).map_err(|e| e.to_string()));
+                match read {
+                    Ok(pdf) => InspectUpdate::File {
                         index,
                         summary: None,
                         image: None,
-                        error: Some(error.to_string()),
+                        pdf: Some(pdf),
+                        error: None,
                     },
+                    Err(error) => failed(error),
                 }
             } else {
                 match media_inspect::inspect_file(&engine, path) {
@@ -411,14 +432,10 @@ async fn inspect_inputs(
                         index,
                         summary: Some((&info).into()),
                         image: None,
+                        pdf: None,
                         error: None,
                     },
-                    Err(error) => InspectUpdate::File {
-                        index,
-                        summary: None,
-                        image: None,
-                        error: Some(error),
-                    },
+                    Err(error) => failed(error),
                 }
             };
             let _ = channel.send(update);
@@ -1311,6 +1328,7 @@ fn main() -> Result<(), tauri::Error> {
         .manage(InputSelection::default())
         .manage(rename_session::RenameSelection::default())
         .manage(media_inspect::EngineCache::default())
+        .manage(pdf_engine::PdfEngineCache::default())
         .manage(convert_job::ActiveJob::default())
         .manage(LastOutput::default())
         .manage(BatchOutputs::default())

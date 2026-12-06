@@ -121,6 +121,7 @@ export function blocker(detail: FileDetail | undefined, preset: Preset, track: n
   if ('image' in detail) {
     return isImagePreset(preset) ? null : 'This is an image. Choose JPEG, PNG or WebP.';
   }
+  if ('pdf' in detail) return 'This is a PDF. Convert works with audio, video and image files.';
   if (isImagePreset(preset)) return 'This is not an image. Choose an audio format.';
   const tracks = detail.summary.audio;
   if (tracks.length === 0) return 'This file has no audio track to convert.';

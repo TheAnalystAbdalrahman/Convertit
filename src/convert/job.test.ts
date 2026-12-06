@@ -84,6 +84,10 @@ test('images take image formats, and media files take audio formats', () => {
   );
   assert.strictEqual(blocker(undefined, webp, null), 'Wait until this file has been read.');
   assert.strictEqual(blocker({ error: 'Damaged.' }, webp, null), 'Damaged.');
+  const pdf: FileDetail = { pdf: { pages: 3, repaired: false } };
+  for (const preset of [webp, 'mp3'] as const) {
+    assert.strictEqual(blocker(pdf, preset, null), 'This is a PDF. Convert works with audio, video and image files.');
+  }
   assert.strictEqual(presetLabel('m4aSmall'), 'M4A, 128 kbit/s');
   assert.strictEqual(presetLabel(webp), 'WebP, small size');
   assert.strictEqual(presetLabel('merge'), 'Merge');

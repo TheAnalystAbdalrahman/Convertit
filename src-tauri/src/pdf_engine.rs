@@ -15,9 +15,6 @@
 //!    files have common names, and a copy there that belongs to the app would make that folder
 //!    look like a damaged qpdf.
 
-// The PDF tools (#21, #22, #26) are the first callers. Until they land, only tests use this.
-#![cfg_attr(not(test), allow(dead_code))]
-
 use std::ffi::OsString;
 use std::fmt;
 use std::path::{Path, PathBuf};

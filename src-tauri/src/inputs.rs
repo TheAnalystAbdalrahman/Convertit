@@ -22,8 +22,10 @@ use std::path::{Component, Path, PathBuf};
 
 pub const MEDIA_EXTENSIONS: [&str; 3] = ["mp4", "m4a", "wav"];
 pub const IMAGE_EXTENSIONS: [&str; 4] = ["jpg", "jpeg", "png", "webp"];
-/// Everything Convert takes: media, then images.
-pub const CONVERT_EXTENSIONS: [&str; 7] = ["mp4", "m4a", "wav", "jpg", "jpeg", "png", "webp"];
+pub const PDF_EXTENSIONS: [&str; 1] = ["pdf"];
+/// Everything the tools take: media, images, then PDFs. Each tool says which it can use.
+pub const CONVERT_EXTENSIONS: [&str; 8] =
+    ["mp4", "m4a", "wav", "jpg", "jpeg", "png", "webp", "pdf"];
 pub const MAX_OFFERED_ITEMS: usize = 1000;
 pub const TOO_MANY_ITEMS: &str = "You can add up to 1,000 items at a time.";
 
@@ -43,6 +45,11 @@ pub fn has_media_extension(path: &Path) -> bool {
 /// Case-insensitive check against [`IMAGE_EXTENSIONS`].
 pub fn has_image_extension(path: &Path) -> bool {
     has_extension(path, &IMAGE_EXTENSIONS)
+}
+
+/// Case-insensitive check against [`PDF_EXTENSIONS`].
+pub fn has_pdf_extension(path: &Path) -> bool {
+    has_extension(path, &PDF_EXTENSIONS)
 }
 
 /// Case-insensitive check against [`CONVERT_EXTENSIONS`].
@@ -412,8 +419,11 @@ mod tests {
         assert!(has_image_extension(Path::new("a.WebP")));
         assert!(!has_image_extension(Path::new("a.gif")));
         assert!(!has_media_extension(Path::new("a.png")));
+        assert!(has_pdf_extension(Path::new("a.PDF")));
+        assert!(!has_pdf_extension(Path::new("a.pdf.txt")));
+        assert!(!has_image_extension(Path::new("a.pdf")));
         for name in [
-            "a.mp4", "a.M4A", "a.wav", "a.jpg", "a.Jpeg", "a.PNG", "a.webp",
+            "a.mp4", "a.M4A", "a.wav", "a.jpg", "a.Jpeg", "a.PNG", "a.webp", "a.Pdf",
         ] {
             assert!(has_convert_extension(Path::new(name)), "{name}");
         }
