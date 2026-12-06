@@ -10,6 +10,7 @@ use tauri::ipc::Channel;
 use tauri::{DragDropEvent, Manager, WindowEvent};
 use tauri_plugin_dialog::DialogExt;
 
+mod batch;
 mod convert_job;
 mod engine_locator;
 mod engine_process;
@@ -459,7 +460,7 @@ fn start_conversion(
         return Err("Conversion is only available in the main window.".into());
     }
     let source = selection.source(index, generation)?;
-    let slot = jobs.begin()?;
+    let slot = jobs.begin(1)?;
     spawn_job(
         window,
         slot,
@@ -485,7 +486,7 @@ fn retry_conversion(
     if window.label() != MAIN_WINDOW {
         return Err("Conversion is only available in the main window.".into());
     }
-    let slot = jobs.begin()?;
+    let slot = jobs.begin(1)?;
     spawn_job(window, slot, Plan::Retry(record), channel)
 }
 
@@ -511,46 +512,9 @@ fn spawn_job(
         .name("convertit-convert".into())
         .spawn(move || {
             let app = window.app_handle().clone();
-            let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let history = app.state::<job_history::JobHistory>();
-                let (record, source, preset, track) = record_start(&history, plan)?;
-                let end = match app.state::<media_inspect::EngineCache>().get() {
-                    Ok(engine) => convert_job::run_job(
-                        &engine,
-                        &source,
-                        preset,
-                        track,
-                        &slot.cancel,
-                        &mut |reserved| {
-                            let partial = job_store::Partial::reserved(reserved);
-                            history.with(|store| store.record_partial(&record, partial))
-                        },
-                        &mut |update| {
-                            let _ = channel.send(ConvertEvent::Update(update));
-                        },
-                    ),
-                    Err(message) => convert_job::JobEnd::Failed {
-                        message,
-                        cleaned: true,
-                    },
-                };
-                // If this cannot be saved, the next launch marks the job interrupted and
-                // removes any output it left.
-                let (state, details) = job_history::ending(&end);
-                let _ = history.with(|store| store.transition(&record, state, details));
-                Ok(end)
-            }));
-            let end = match run {
-                Ok(Ok(end)) => end,
-                Ok(Err(message)) => convert_job::JobEnd::Failed {
-                    message,
-                    cleaned: true,
-                },
-                Err(_) => convert_job::JobEnd::Failed {
-                    message: "The conversion stopped unexpectedly.".into(),
-                    cleaned: false,
-                },
-            };
+            let end = convert_one(&app, plan, &slot.cancel[0], &mut |update| {
+                let _ = channel.send(ConvertEvent::Update(update));
+            });
             if let convert_job::JobEnd::Finished { output } = &end
                 && let Ok(mut last) = app.state::<LastOutput>().0.lock()
             {
@@ -565,6 +529,240 @@ fn spawn_job(
         })
         .map(|_| id)
         .map_err(|_| "The conversion could not be started.".to_string())
+}
+
+/// Runs `plan` until it ends or `cancel` is set, recording it in the job history, and
+/// returns how it ended. `report` hears its progress. A conversion cancelled before it
+/// starts ends at once and is not recorded.
+fn convert_one(
+    app: &tauri::AppHandle,
+    plan: Plan,
+    cancel: &AtomicBool,
+    report: &mut dyn FnMut(convert_job::JobUpdate),
+) -> convert_job::JobEnd {
+    if cancel.load(Ordering::SeqCst) {
+        return convert_job::JobEnd::Cancelled { cleaned: true };
+    }
+    let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let history = app.state::<job_history::JobHistory>();
+        let (record, source, preset, track) = record_start(&history, plan)?;
+        let end = match app.state::<media_inspect::EngineCache>().get() {
+            Ok(engine) => convert_job::run_job(
+                &engine,
+                &source,
+                preset,
+                track,
+                cancel,
+                &mut |reserved| {
+                    let partial = job_store::Partial::reserved(reserved);
+                    history.with(|store| store.record_partial(&record, partial))
+                },
+                report,
+            ),
+            Err(message) => convert_job::JobEnd::Failed {
+                message,
+                cleaned: true,
+            },
+        };
+        // If this cannot be saved, the next launch marks the job interrupted and removes
+        // any output it left.
+        let (state, details) = job_history::ending(&end);
+        let _ = history.with(|store| store.transition(&record, state, details));
+        Ok(end)
+    }));
+    match run {
+        Ok(Ok(end)) => end,
+        Ok(Err(message)) => convert_job::JobEnd::Failed {
+            message,
+            cleaned: true,
+        },
+        Err(_) => convert_job::JobEnd::Failed {
+            message: "The conversion stopped unexpectedly.".into(),
+            cleaned: false,
+        },
+    }
+}
+
+/// One file of a batch: its place in the selection, and the audio track to use when the
+/// file has several.
+#[derive(Debug, Clone, Copy, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BatchItem {
+    index: usize,
+    track: Option<u32>,
+}
+
+/// Everything the page hears about a batch: each item's progress and its one ending, named
+/// by the item's place in the request, then one summary once every item has ended.
+#[derive(Clone, Debug, serde::Serialize)]
+#[serde(
+    tag = "kind",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+enum BatchEvent {
+    Item {
+        item: usize,
+        event: ConvertEvent,
+    },
+    Done {
+        succeeded: usize,
+        failed: usize,
+        cancelled: usize,
+    },
+}
+
+/// The files the latest batch converted, by item. Its "Show in folder" opens only these.
+#[derive(Default)]
+struct BatchOutputs(Mutex<(u64, Vec<Option<PathBuf>>)>);
+
+/// How many conversions may run at once on this computer: the default and the most.
+#[tauri::command]
+fn conversion_limits() -> batch::AtOnce {
+    batch::AtOnce::here()
+}
+
+/// Converts `items` of selection `generation` with `preset`, at most `at_once` at a time
+/// (kept within [`conversion_limits`]). Items start in the order given; one that fails
+/// leaves the rest running.
+///
+/// Returns the batch's job ID: Cancel names it to stop the whole batch, and
+/// [`cancel_batch_item`] to stop one item. Synchronous for the same reason as
+/// [`start_conversion`].
+#[tauri::command]
+// Tauri passes each command argument separately.
+#[allow(clippy::too_many_arguments)]
+fn start_batch(
+    window: tauri::WebviewWindow,
+    generation: u64,
+    items: Vec<BatchItem>,
+    preset: media_convert::Preset,
+    at_once: usize,
+    channel: Channel<BatchEvent>,
+    selection: tauri::State<'_, InputSelection>,
+    jobs: tauri::State<'_, convert_job::ActiveJob>,
+    outputs: tauri::State<'_, BatchOutputs>,
+) -> Result<u64, String> {
+    if window.label() != MAIN_WINDOW {
+        return Err("Conversion is only available in the main window.".into());
+    }
+    let sources = batch_sources(&selection, generation, &items)?;
+    let slot = jobs.begin(items.len())?;
+    let id = slot.id;
+    if let Ok(mut latest) = outputs.0.lock() {
+        *latest = (id, vec![None; items.len()]);
+    }
+    let limit = batch::AtOnce::here().clamp(at_once);
+    std::thread::Builder::new()
+        .name("convertit-batch".into())
+        .spawn(move || {
+            let app = window.app_handle().clone();
+            let tally = [(); 3].map(|_| std::sync::atomic::AtomicUsize::new(0));
+            batch::run_all(sources.len(), limit, |item| {
+                let send = |event| {
+                    let _ = channel.send(BatchEvent::Item { item, event });
+                };
+                let plan = Plan::New {
+                    source: sources[item].clone(),
+                    preset,
+                    track: items[item].track,
+                };
+                let end = convert_one(&app, plan, &slot.cancel[item], &mut |update| {
+                    send(ConvertEvent::Update(update));
+                });
+                let counted = match &end {
+                    convert_job::JobEnd::Finished { output } => {
+                        if let Ok(mut latest) = app.state::<BatchOutputs>().0.lock()
+                            && latest.0 == id
+                        {
+                            latest.1[item] = Some(output.clone());
+                        }
+                        0
+                    }
+                    convert_job::JobEnd::Failed { .. } => 1,
+                    convert_job::JobEnd::Cancelled { .. } => 2,
+                };
+                tally[counted].fetch_add(1, Ordering::SeqCst);
+                send(ConvertEvent::End((&end).into()));
+            });
+            let [succeeded, failed, cancelled] = tally.map(|count| count.into_inner());
+            let close = slot.release();
+            let _ = channel.send(BatchEvent::Done {
+                succeeded,
+                failed,
+                cancelled,
+            });
+            if close {
+                let _ = window.close();
+            }
+        })
+        .map(|_| id)
+        .map_err(|_| "The conversion could not be started.".to_string())
+}
+
+/// The source of each item, in order. Refuses an empty or oversized batch, a file named
+/// twice, and items of a selection other than `generation`.
+fn batch_sources(
+    selection: &InputSelection,
+    generation: u64,
+    items: &[BatchItem],
+) -> Result<Vec<PathBuf>, String> {
+    if items.is_empty() {
+        return Err("Choose at least one file to convert.".into());
+    }
+    if items.len() > inputs::MAX_OFFERED_ITEMS {
+        return Err("A batch can hold at most 1,000 files.".into());
+    }
+    let mut seen = std::collections::HashSet::new();
+    if !items.iter().all(|item| seen.insert(item.index)) {
+        return Err("A file appears twice in this batch.".into());
+    }
+    items
+        .iter()
+        .map(|item| {
+            selection
+                .source(item.index, generation)
+                .map_err(String::from)
+        })
+        .collect()
+}
+
+/// Asks item `item` of batch `job` to stop; `false` if it has already ended.
+#[tauri::command]
+fn cancel_batch_item(
+    window: tauri::WebviewWindow,
+    job: u64,
+    item: usize,
+    jobs: tauri::State<'_, convert_job::ActiveJob>,
+) -> Result<bool, String> {
+    if window.label() != MAIN_WINDOW {
+        return Err("Conversion is only available in the main window.".into());
+    }
+    Ok(jobs.cancel_item(job, item))
+}
+
+/// Opens File Explorer with the file item `item` of batch `job` converted to selected.
+#[tauri::command]
+fn show_batch_output(
+    window: tauri::WebviewWindow,
+    job: u64,
+    item: usize,
+    outputs: tauri::State<'_, BatchOutputs>,
+) -> Result<(), String> {
+    if window.label() != MAIN_WINDOW {
+        return Err("Conversion is only available in the main window.".into());
+    }
+    let path = outputs
+        .0
+        .lock()
+        .ok()
+        .and_then(|latest| {
+            (latest.0 == job)
+                .then(|| latest.1.get(item).cloned().flatten())
+                .flatten()
+        })
+        .ok_or("There is no converted file to show.")?;
+    reveal_in_explorer(&path).map_err(|_| "File Explorer could not be opened.".to_string())
 }
 
 /// Records `plan` as a running job: a new one, or a recorded one queued again after its
@@ -847,6 +1045,7 @@ fn main() -> Result<(), tauri::Error> {
         .manage(media_inspect::EngineCache::default())
         .manage(convert_job::ActiveJob::default())
         .manage(LastOutput::default())
+        .manage(BatchOutputs::default())
         .setup(|app| {
             // Settles any rename a crash interrupted before the page can start another.
             let journal = app.path().app_local_data_dir()?.join("rename-journal");
@@ -879,6 +1078,10 @@ fn main() -> Result<(), tauri::Error> {
             inspect_inputs,
             start_conversion,
             retry_conversion,
+            conversion_limits,
+            start_batch,
+            cancel_batch_item,
+            show_batch_output,
             cancel_conversion,
             show_conversion_output,
             list_jobs,
@@ -1084,6 +1287,62 @@ mod tests {
         settle(&selection, token, offer(&["c.mp4", "d.mp4"]), "chosen");
         let refused = selection.source(1, inspected).expect_err("older selection");
         assert!(refused.contains("chosen files changed"), "{refused}");
+    }
+
+    #[test]
+    fn a_batch_names_each_chosen_file_once_from_one_selection() {
+        let selection = in_convert();
+        let token = selection.begin().expect("begin").expect("in Convert");
+        settle(
+            &selection,
+            token,
+            offer(&["a.mp4", "b.mp4", "c.mp4"]),
+            "chosen",
+        );
+        let (_, generation) = selection.snapshot().expect("snapshot");
+        let items = |indices: &[usize]| -> Vec<BatchItem> {
+            indices
+                .iter()
+                .map(|&index| BatchItem { index, track: None })
+                .collect()
+        };
+        assert_eq!(
+            batch_sources(&selection, generation, &items(&[2, 0])),
+            Ok(vec![PathBuf::from("c.mp4"), PathBuf::from("a.mp4")])
+        );
+        let refused = |indices: &[usize], generation| {
+            batch_sources(&selection, generation, &items(indices)).unwrap_err()
+        };
+        assert!(refused(&[], generation).contains("at least one"));
+        assert!(refused(&[1, 1], generation).contains("twice"));
+        assert!(refused(&[0, 3], generation).contains("no longer chosen"));
+        assert!(refused(&[0], generation + 1).contains("chosen files changed"));
+        let oversized = vec![0; inputs::MAX_OFFERED_ITEMS + 1];
+        assert!(refused(&oversized, generation).contains("at most 1,000"));
+    }
+
+    #[test]
+    fn batch_events_name_the_item_and_never_a_path() {
+        let finished = convert_job::JobEnd::Finished {
+            output: PathBuf::from(r"C:\Music\a.mp3"),
+        };
+        let event = BatchEvent::Item {
+            item: 4,
+            event: ConvertEvent::End((&finished).into()),
+        };
+        assert_eq!(
+            serde_json::to_value(event).unwrap(),
+            serde_json::json!({"kind": "item", "item": 4, "event": {"kind": "finished", "name": "a.mp3"}})
+        );
+        let done = BatchEvent::Done {
+            succeeded: 2,
+            failed: 1,
+            cancelled: 0,
+        };
+        assert_eq!(
+            serde_json::to_value(done).unwrap(),
+            serde_json::json!({"kind": "done", "succeeded": 2, "failed": 1, "cancelled": 0})
+        );
     }
 
     #[test]
