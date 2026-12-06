@@ -423,10 +423,12 @@ fn to_srgb(image: &mut DynamicImage, gamma: f64) {
     }
 }
 
-/// Whether a JPEG holds everything its headers promise: every segment in full, and in
-/// every scan the coded data of every block, up to the end-of-image marker. The JPEG
-/// decoder notices neither a file cut short nor a scan whose data stops before its last
-/// block; it fills what is missing with grey. So the coded data is walked here: each
+/// Whether a JPEG holds everything its headers promise: every segment in full, in every
+/// scan the coded data of every block, and scans that send every coefficient of every
+/// colour component in full, up to the end-of-image marker. The JPEG decoder notices
+/// neither a file cut short, nor a scan whose data stops before its last block, nor scans
+/// that never come; it fills what is missing with grey. libjpeg's encoder refuses scan
+/// scripts that leave anything unsent, so whole files send everything. So the coded data is walked here: each
 /// block's Huffman codes are read, without computing any pixels, and the data must not run
 /// into a marker or the end of the file first. What libjpeg tolerates is tolerated here:
 /// bytes after a scan's last block or after the end-of-image marker, and coefficient runs
@@ -440,7 +442,6 @@ fn walk_jpeg(bytes: &[u8]) -> Option<()> {
     let mut tables = HuffmanTables::default();
     let mut frame: Option<JpegFrame> = None;
     let mut restart_interval = 0;
-    let mut scans = 0;
     let mut at = 2; // After the start-of-image marker.
     loop {
         while bytes.get(at..at + 2) == Some(&[0xFF, 0xFF]) {
@@ -451,7 +452,7 @@ fn walk_jpeg(bytes: &[u8]) -> Option<()> {
         };
         at += 2;
         match marker {
-            0xD9 => return (scans > 0).then_some(()),
+            0xD9 => return frame?.complete().then_some(()),
             0x01 | 0xD0..=0xD7 => continue,
             _ => {}
         }
@@ -477,7 +478,6 @@ fn walk_jpeg(bytes: &[u8]) -> Option<()> {
                     .as_mut()?
                     .walk_scan(segment, &tables, restart_interval, &mut coded)?;
                 at = coded.next_marker()?;
-                scans += 1;
             }
             _ => {}
         }
@@ -619,6 +619,9 @@ struct JpegComponent {
     /// For progressive frames: which coefficients (1 to 63) of each block are not zero
     /// so far, which decides how many bits a refinement scan holds for the block.
     nonzero: Vec<u64>,
+    /// For each coefficient, the lowest bit sent so far (the scans' point transform):
+    /// 0 once it is sent in full, `u8::MAX` before any scan sends it.
+    sent: [u8; 64],
 }
 
 struct JpegFrame {
@@ -672,6 +675,7 @@ impl JpegFrame {
                     blocks_wide: (width * across).div_ceil(most_across).div_ceil(8),
                     blocks_high: (height * down).div_ceil(most_down).div_ceil(8),
                     nonzero: Vec::new(),
+                    sent: [u8::MAX; 64],
                 }
             })
             .collect();
@@ -681,6 +685,13 @@ impl JpegFrame {
             mcus_high: height.div_ceil(8 * most_down),
             components,
         })
+    }
+
+    /// Whether scans have sent every coefficient of every component in full.
+    fn complete(&self) -> bool {
+        self.components
+            .iter()
+            .all(|component| component.sent.iter().all(|&bit| bit == 0))
     }
 
     /// Reads the coded data of every block of the scan the `segment` header describes.
@@ -719,6 +730,14 @@ impl JpegFrame {
                 return None;
             }
             members.push((index, dc, ac));
+        }
+        // What the scan sends, once its data is read; a short scan fails the whole walk.
+        let (first_sent, last_sent, bit) = match pass {
+            ScanPass::Sequential => (0, 63, 0),
+            _ => (start as usize, end as usize, approximation & 0x0F),
+        };
+        for &(index, ..) in &members {
+            self.components[index].sent[first_sent..=last_sent].fill(bit);
         }
         let &[(first, ..)] = members.as_slice() else {
             // Several components: interleaved, in whole MCUs.
@@ -1994,6 +2013,38 @@ mod tests {
         );
     }
 
+    /// A flat 16x16 colour JPEG with each of its three components in its own sequential
+    /// scan, and where each scan starts. Every block holds only a zero DC difference and an
+    /// end-of-block code, of one bit each.
+    fn separate_scans_jpeg() -> (Vec<u8>, Vec<usize>) {
+        fn segment(jpeg: &mut Vec<u8>, marker: u8, body: &[u8]) {
+            jpeg.extend_from_slice(&[0xFF, marker]);
+            jpeg.extend_from_slice(&(body.len() as u16 + 2).to_be_bytes());
+            jpeg.extend_from_slice(body);
+        }
+        let mut jpeg = vec![0xFF, 0xD8];
+        let mut quantization = vec![0];
+        quantization.extend_from_slice(&[1; 64]);
+        segment(&mut jpeg, 0xDB, &quantization);
+        let frame = [8, 0, 16, 0, 16, 3, 1, 0x11, 0, 2, 0x11, 0, 3, 0x11, 0];
+        segment(&mut jpeg, 0xC0, &frame);
+        for class in [0x00, 0x10] {
+            // One code, of one bit, for symbol 0: a zero DC size, or end of block.
+            let mut table = vec![class, 1];
+            table.extend_from_slice(&[0; 15]);
+            table.push(0);
+            segment(&mut jpeg, 0xC4, &table);
+        }
+        let mut scans = Vec::new();
+        for id in 1..=3 {
+            scans.push(jpeg.len());
+            segment(&mut jpeg, 0xDA, &[1, id, 0x00, 0, 63, 0]);
+            jpeg.push(0x00); // Four blocks of two zero bits.
+        }
+        jpeg.extend_from_slice(&[0xFF, 0xD9]);
+        (jpeg, scans)
+    }
+
     #[test]
     fn jpegs_whose_scans_end_early_are_refused() {
         let grey = DynamicImage::ImageLuma8(DynamicImage::ImageRgb8(photo(45, 37)).to_luma8());
@@ -2054,6 +2105,32 @@ mod tests {
                 gap.extend_from_slice(&whole[next..]);
                 assert!(!jpeg_is_complete(&gap), "{name}, scan {number} with a gap");
             }
+        }
+        // Files that end, with an end marker, before a whole scan: some coefficients
+        // of some component are never sent.
+        for (name, whole) in &jpegs {
+            let scans: Vec<usize> = (2..whole.len() - 1)
+                .filter(|&at| whole[at - 1] != 0xFF && whole[at] == 0xFF && whole[at + 1] == 0xDA)
+                .collect();
+            for (number, &scan) in scans.iter().enumerate() {
+                let mut missing = whole[..scan].to_vec();
+                missing.extend_from_slice(&[0xFF, 0xD9]);
+                assert!(
+                    !jpeg_is_complete(&missing),
+                    "{name} without scan {number} on"
+                );
+            }
+        }
+        // Colour components in separate sequential scans, as libjpeg's scan scripts allow.
+        let (separate, scans) = separate_scans_jpeg();
+        assert!(jpeg_is_complete(&separate));
+        let flat = decode(&separate).unwrap();
+        assert_eq!((flat.image.width(), flat.image.height()), (16, 16));
+        for &scan in &scans[1..] {
+            let mut missing = separate[..scan].to_vec();
+            missing.extend_from_slice(&[0xFF, 0xD9]);
+            assert!(!jpeg_is_complete(&missing));
+            assert_eq!(decode(&missing).unwrap_err(), ImageError::Unreadable);
         }
         // A restart marker that comes too early ends that interval's data.
         let restarts = fixture("restarts.jpg");
