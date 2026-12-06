@@ -45,7 +45,7 @@ The Compress, Merge and Split sections don't do anything yet. To save space on a
 | Progress, Cancel and Show in folder for each file, and Cancel all | ✅ Available |
 | A smaller MP3 and a fixed 128 kbit/s M4A, with a note when a result is larger than its original | ✅ Available |
 | List of recent conversions with Retry, kept after a crash | ✅ Available |
-| Unfinished files from a crash are cleaned up at the next start | ✅ Available |
+| Unfinished files Convertit made before a crash are removed at the next start it can remove them | ✅ Available |
 | Converted files never replace existing ones | ✅ Available |
 | Preview a bulk rename and spot name clashes before anything changes | ✅ Available |
 | Apply a bulk rename and undo it | ✅ Available |
