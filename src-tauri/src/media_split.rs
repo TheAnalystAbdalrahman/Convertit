@@ -158,13 +158,35 @@ fn label(ms: u64) -> String {
     format!("{hours}{seconds:02}{}s", fraction(ms))
 }
 
-/// The name of a part of `stem`: `talk 1m05s-2m10s.m4a`.
+/// Longest file-name component NTFS accepts, in UTF-16 code units.
+const MAX_NAME_UTF16: usize = 255;
+/// What the output planner may add to a name: ` (9999)`, and `_` before a reserved device
+/// name.
+const PLANNER_ROOM: usize = 8;
+
+/// The name of a part of `stem`: `talk 1m05s-2m10s.m4a`. A long stem is shortened so the
+/// name, with anything the output planner adds, stays within what Windows accepts, and the
+/// range is always kept whole.
 pub fn part_name(stem: &str, part: Part, extension: &str) -> String {
-    format!(
-        "{stem} {}-{}.{extension}",
+    let range = format!(
+        " {}-{}.{extension}",
         label(part.start_ms),
         label(part.end_ms)
-    )
+    );
+    let budget = MAX_NAME_UTF16
+        .saturating_sub(PLANNER_ROOM)
+        .saturating_sub(range.encode_utf16().count());
+    let mut used = 0;
+    let cut = stem
+        .char_indices()
+        .find(|&(_, c)| {
+            used += c.len_utf16();
+            used > budget
+        })
+        .map_or(stem.len(), |(at, _)| at);
+    // As the planner does, so it never shortens the name again.
+    let stem = stem[..cut].trim_end_matches(['.', ' ']);
+    format!("{stem}{range}")
 }
 
 /// Milliseconds as seconds for FFmpeg: `2.500`.
@@ -182,46 +204,70 @@ pub fn sync_stream(info: &MediaInfo) -> Option<u32> {
         .map(|stream| stream.index)
 }
 
-/// FFprobe's arguments to print the first packet of `stream` read after seeking to
-/// `start_ms`. FFprobe seeks as FFmpeg does, to the keyframe at or before that time, so the
-/// packet is where a fast cut starts.
-pub fn sync_point_args(
-    input: &Path,
-    stream: u32,
-    start_ms: u64,
-) -> Result<Vec<OsString>, SplitError> {
+fn probe_args(input: &Path, entries: &[&str]) -> Result<Vec<OsString>, SplitError> {
     if !input.is_absolute() {
         return Err(SplitError::UnusablePath);
     }
-    let mut args: Vec<OsString> = [
-        "-hide_banner",
-        "-v",
-        "error",
-        "-protocol_whitelist",
-        "file",
-        "-select_streams",
-        &stream.to_string(),
-        "-read_intervals",
-        &format!("{}%+#1", seconds(start_ms)),
-        "-show_entries",
-        "packet=pts_time,flags",
-        "-of",
-        "csv=p=0",
-        "-i",
-    ]
-    .into_iter()
-    .map(OsString::from)
-    .collect();
+    let head = ["-hide_banner", "-v", "error", "-protocol_whitelist", "file"];
+    let tail = ["-of", "csv=p=0", "-i"];
+    let mut args: Vec<OsString> = head
+        .iter()
+        .chain(entries)
+        .chain(&tail)
+        .map(OsString::from)
+        .collect();
     args.push(prefixed(input));
     Ok(args)
 }
 
-/// The time of the packet [`sync_point_args`] printed, `pts_time,flags`, if it has one.
-pub fn parse_sync_point(stdout: &[u8]) -> Option<f64> {
+/// The first number FFprobe printed, from `csv=p=0` output such as `2.000000,K__`.
+fn first_number(stdout: &[u8]) -> Option<f64> {
     let text = std::str::from_utf8(stdout).ok()?;
     let line = text.lines().map(str::trim).find(|line| !line.is_empty())?;
-    let time: f64 = line.split(',').next()?.parse().ok()?;
-    time.is_finite().then_some(time)
+    let number: f64 = line.split(',').next()?.parse().ok()?;
+    number.is_finite().then_some(number)
+}
+
+/// FFprobe's arguments to print when the file's timeline starts. FFmpeg's `-ss` counts
+/// from there, while FFprobe's `-read_intervals` uses the timeline itself.
+pub fn start_time_args(input: &Path) -> Result<Vec<OsString>, SplitError> {
+    probe_args(input, &["-show_entries", "format=start_time"])
+}
+
+/// When the file's timeline starts, in seconds, from [`start_time_args`]'s output. FFmpeg
+/// takes a file without one to start at zero.
+pub fn parse_start_time(stdout: &[u8]) -> f64 {
+    first_number(stdout).unwrap_or(0.0)
+}
+
+/// FFprobe's arguments to print the first packet of `stream` read after seeking to
+/// `start_ms` into a file whose timeline starts at `file_start` seconds. FFprobe seeks as
+/// FFmpeg's `-ss` does, to the keyframe at or before that time, so the packet is where a
+/// fast cut starts.
+pub fn sync_point_args(
+    input: &Path,
+    stream: u32,
+    start_ms: u64,
+    file_start: f64,
+) -> Result<Vec<OsString>, SplitError> {
+    let at = start_ms as f64 / 1000.0 + file_start;
+    probe_args(
+        input,
+        &[
+            "-select_streams",
+            &stream.to_string(),
+            "-read_intervals",
+            &format!("{at:.6}%+#1"),
+            "-show_entries",
+            "packet=pts_time,flags",
+        ],
+    )
+}
+
+/// The time, from the start of a file whose timeline starts at `file_start`, of the packet
+/// [`sync_point_args`] printed, if it has one.
+pub fn parse_sync_point(stdout: &[u8], file_start: f64) -> Option<f64> {
+    first_number(stdout).map(|time| time - file_start)
 }
 
 /// Where a fast cut of `part` really starts, in milliseconds. `sync` is the time
@@ -361,8 +407,10 @@ pub fn validate_fast(source: &MediaInfo, expected: f64, output: &MediaInfo) -> R
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::engine_locator::{self, Engine};
     use crate::media_probe::{StreamDetails, StreamInfo};
     use std::path::PathBuf;
+    use std::process::Command;
 
     const fn part(start_ms: u64, end_ms: u64) -> Part {
         Part { start_ms, end_ms }
@@ -513,6 +561,22 @@ mod tests {
             part_name("a b", part(3_723_250, 3_725_000), "mp4"),
             "a b 1h02m03.25s-1h02m05s.mp4"
         );
+        // A long stem is shortened, never the range, and never inside a character.
+        let units = |name: &str| name.encode_utf16().count();
+        for stem in [
+            "a".repeat(240),
+            "😀".repeat(200),
+            format!("{}.  ", "b".repeat(232)),
+        ] {
+            let name = part_name(&stem, part(0, 1_000), "mp4");
+            assert!(units(&name) <= MAX_NAME_UTF16 - PLANNER_ROOM, "{name}");
+            assert!(name.ends_with(" 0m00s-0m01s.mp4"), "{name}");
+            assert!(!name.contains(". 0m") && !name.contains("  0m"), "{name}");
+        }
+        assert_eq!(
+            units(&part_name(&"😀".repeat(200), part(0, 1_000), "mp4")),
+            246
+        );
         assert_eq!(clock(5_000), "0:05");
         assert_eq!(clock(65_250), "1:05.25");
         assert_eq!(clock(3_723_007), "1:02:03.007");
@@ -533,7 +597,7 @@ mod tests {
     fn the_sync_point_is_the_first_packet_after_seeking() {
         let input = PathBuf::from(r"C:\In\talk.mp4");
         assert_eq!(
-            strings(&sync_point_args(&input, 0, 2_500).unwrap()),
+            strings(&sync_point_args(&input, 0, 2_500, 0.0).unwrap()),
             [
                 "-hide_banner",
                 "-v",
@@ -543,7 +607,7 @@ mod tests {
                 "-select_streams",
                 "0",
                 "-read_intervals",
-                "2.500%+#1",
+                "2.500000%+#1",
                 "-show_entries",
                 "packet=pts_time,flags",
                 "-of",
@@ -553,14 +617,114 @@ mod tests {
             ]
         );
         assert_eq!(
-            sync_point_args(Path::new("talk.mp4"), 0, 0),
+            sync_point_args(Path::new("talk.mp4"), 0, 0, 0.0),
             Err(SplitError::UnusablePath)
         );
-        assert_eq!(parse_sync_point(b"2.000000,K__\r\n"), Some(2.0));
-        assert_eq!(parse_sync_point(b"\n-0.021333,K__\n"), Some(-0.021333));
+        assert_eq!(parse_sync_point(b"2.000000,K__\r\n", 0.0), Some(2.0));
+        assert_eq!(parse_sync_point(b"\n-0.021333,K__\n", 0.0), Some(-0.021333));
         for output in [&b""[..], b"N/A,K__\n", b"nan,K__\n", b"\xff,K__"] {
-            assert_eq!(parse_sync_point(output), None, "{output:?}");
+            assert_eq!(parse_sync_point(output, 0.0), None, "{output:?}");
         }
+
+        // FFmpeg's -ss counts from the start of the file's timeline; FFprobe's seek does
+        // not, so the start is added to the seek and taken off the packet's time.
+        let args = strings(&sync_point_args(&input, 1, 2_500, 9.978667).unwrap());
+        assert_eq!(args[6..9], ["1", "-read_intervals", "12.478667%+#1"]);
+        assert_eq!(parse_sync_point(b"12.000000,K__", 10.0), Some(2.0));
+        assert_eq!(
+            strings(&start_time_args(&input).unwrap())[5..],
+            [
+                "-show_entries",
+                "format=start_time",
+                "-of",
+                "csv=p=0",
+                "-i",
+                r"file:C:\In\talk.mp4"
+            ]
+        );
+        assert_eq!(parse_start_time(b"9.978667\r\n"), 9.978667);
+        assert_eq!(parse_start_time(b"N/A\n"), 0.0);
+        assert_eq!(parse_start_time(b""), 0.0);
+    }
+
+    /// The verified development engine, when `CONVERTIT_ENGINE_DIR` is set.
+    fn engine() -> Option<Engine> {
+        let Some(dir) = std::env::var_os(engine_locator::ENGINE_DIR_VAR) else {
+            eprintln!("skipped: CONVERTIT_ENGINE_DIR is not set");
+            return None;
+        };
+        let candidates = engine_locator::candidate_dirs(|| None, Some(dir)).unwrap();
+        let (version, pins) = engine_locator::pins().unwrap();
+        Some(engine_locator::locate_in(&candidates, &version, &pins).unwrap())
+    }
+
+    fn run(program: &Path, args: &[OsString]) -> Vec<u8> {
+        let output = Command::new(program).args(args).output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        output.stdout
+    }
+
+    /// With the pinned engine, FFprobe finds where FFmpeg starts a fast cut, also in a file
+    /// whose timeline starts at 10 seconds, and the cut ends where asked.
+    #[test]
+    fn ffprobe_finds_where_ffmpeg_starts_a_fast_cut() {
+        let Some(engine) = engine() else {
+            return;
+        };
+        let dir = std::env::temp_dir().join(format!(
+            "convertit-split-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let asked = part(2_500, 4_500);
+        for offset in ["0", "10"] {
+            // Keyframes every 2 seconds of the 25 frames a second video.
+            let source = dir.join(format!("clip {offset}.mp4"));
+            let status = Command::new(engine.ffmpeg())
+                .args(["-v", "error", "-nostdin", "-f", "lavfi", "-i"])
+                .arg("testsrc=size=160x120:rate=25:duration=6")
+                .args([
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "sine=frequency=440:sample_rate=48000:duration=6",
+                ])
+                .args(["-c:v", "mpeg4", "-g", "50", "-c:a", "aac"])
+                .args(["-output_ts_offset", offset, "-f", "mp4"])
+                .arg(&source)
+                .status()
+                .unwrap();
+            assert!(status.success());
+            let start =
+                parse_start_time(&run(&engine.ffprobe(), &start_time_args(&source).unwrap()));
+            let args = sync_point_args(&source, 0, asked.start_ms, start).unwrap();
+            let sync = parse_sync_point(&run(&engine.ffprobe(), &args), start);
+            let from = actual_start_ms(asked, sync, None);
+            // The keyframe at 2 s, give or take the AAC priming the timeline starts with.
+            assert!((1_975..=2_025).contains(&from), "offset {offset}: {from}");
+
+            let output = dir.join(format!("part {offset}.mp4"));
+            run(
+                &engine.ffmpeg(),
+                &fast_args(asked, &source, &[0, 1], "mp4", &output).unwrap(),
+            );
+            let info = |path: &Path| crate::media_inspect::inspect_file(&engine, path).unwrap();
+            let expected = 4.5 - from as f64 / 1000.0;
+            assert_eq!(
+                validate_fast(&info(&source), expected, &info(&output)),
+                Ok(())
+            );
+            let length = info(&output).duration_seconds.unwrap();
+            assert!(
+                (length - expected).abs() < 0.1,
+                "offset {offset}: {length} s, not {expected}"
+            );
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
