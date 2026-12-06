@@ -22,7 +22,7 @@ use image::{DynamicImage, ImageBuffer, ImageDecoder, ImageEncoder, ImageReader, 
 use serde::{Deserialize, Serialize};
 
 use crate::convert_job::JobEnd;
-use crate::output_file::{PublishError, ReservedOutput};
+use crate::output_file::{PublishError, ReservedOutput, drive_full};
 use crate::output_path::OutputPlanner;
 
 /// The most pixels an image may have: about a 12,000 by 8,000 photo.
@@ -1432,7 +1432,7 @@ pub fn run_image_job(
         return discard(reservation, cancel, not_created(error));
     }
     let written = write_all(reservation.temp_path(), &encoded)
-        .map_err(|_| "The result could not be written.".to_string())
+        .map_err(|error| not_written(error.kind()))
         .and_then(|()| {
             fs::read(reservation.temp_path())
                 .map_err(|_| "The result could not be read back.".to_string())
@@ -1460,6 +1460,15 @@ pub fn run_image_job(
             ) && fs::symlink_metadata(&temp)
                 .is_err_and(|error| error.kind() == io::ErrorKind::NotFound),
         },
+    }
+}
+
+/// Why the result could not be written to its temporary file: the drive's fault when it
+/// is full or read-only, and otherwise not blamed on anything in particular.
+fn not_written(kind: io::ErrorKind) -> String {
+    match drive_full(kind) {
+        Some(reason) => format!("The result could not be written. {reason}"),
+        None => "The result could not be written.".to_string(),
     }
 }
 
@@ -1495,6 +1504,22 @@ fn existing_names(dir: &Path) -> Vec<std::ffi::OsString> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_result_that_cannot_be_written_blames_the_drive_only_when_it_is_full() {
+        assert_eq!(
+            not_written(io::ErrorKind::StorageFull),
+            "The result could not be written. The drive is full. Free up some space and try again."
+        );
+        // A temporary file moved away or made read-only is not the folder's fault.
+        for kind in [io::ErrorKind::NotFound, io::ErrorKind::PermissionDenied] {
+            assert_eq!(
+                not_written(kind),
+                "The result could not be written.",
+                "{kind:?}"
+            );
+        }
+    }
     use image::{ImageBuffer, Rgb, RgbImage, Rgba, RgbaImage};
     use std::path::PathBuf;
 

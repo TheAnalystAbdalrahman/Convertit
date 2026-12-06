@@ -456,7 +456,9 @@ pub fn run_join(
         Ok(list) => list,
         Err(error) => {
             return stop(format!(
-                "The list of files to merge could not be written. {error}"
+                "The list of files to merge could not be written. {}",
+                crate::output_file::drive_full(error.kind())
+                    .map_or_else(|| error.to_string(), str::to_string)
             ));
         }
     };
@@ -906,6 +908,16 @@ fn looks_like_path(text: &str) -> bool {
 /// the part after the last `": "` is kept when the line mentions a file.
 fn engine_failure(stderr: &[u8]) -> String {
     let text = String::from_utf8_lossy(stderr);
+    // FFmpeg names a full drive by its C library message as the cause of an error, on any
+    // line before it gives up. A Windows path cannot hold ": ", so a file name with these
+    // words is not taken for it.
+    let full = text
+        .lines()
+        .any(|line| line.trim_end().ends_with(": No space left on device"));
+    if full {
+        let reason = crate::output_file::drive_full(io::ErrorKind::StorageFull);
+        return format!("The conversion stopped. {}", reason.unwrap_or_default());
+    }
     let Some(line) = text.lines().map(str::trim).rfind(|line| !line.is_empty()) else {
         return "The conversion failed.".into();
     };
@@ -1006,10 +1018,20 @@ mod tests {
         assert_eq!(engine_failure(long.as_bytes()).chars().count(), 23 + 300);
         // Paths never reach the page; only FFmpeg's cause does.
         assert_eq!(
+            engine_failure(br"[out] file:\\?\C:\Users\me\.convertit-1-2.part: Invalid argument"),
+            "The conversion failed: Invalid argument"
+        );
+        // A full drive is said plainly, wherever FFmpeg reports it.
+        assert_eq!(
             engine_failure(
-                br"[out] file:\\?\C:\Users\me\.convertit-1-2.part: No space left on device"
+                b"[out#0/mp4] Error writing trailer: No space left on device\nConversion failed!\n"
             ),
-            "The conversion failed: No space left on device"
+            "The conversion stopped. The drive is full. Free up some space and try again."
+        );
+        // Only as the cause: a file named with those words is not a full drive.
+        assert_eq!(
+            engine_failure(br"Error opening input file C:\In\No space left on device.mp3."),
+            "The conversion failed."
         );
         assert_eq!(
             engine_failure(br"Error opening C:\x\a.mp4"),
