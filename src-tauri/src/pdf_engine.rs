@@ -224,11 +224,22 @@ mod tests {
     }
 
     #[test]
-    fn embedded_pins_name_qpdf_and_its_version() {
+    fn embedded_pins_name_all_five_files_and_the_version() {
         let (version, pins) = pins().expect("embedded lock parses");
         assert_eq!(version, "12.4.3");
-        assert!(pins.iter().any(|pin| pin.name == QPDF));
-        assert!(pins.iter().any(|pin| pin.name == "qpdf30.dll"));
+        // A missing runtime pin would make the real five-file folder fail as "unexpected file".
+        let mut names: Vec<&str> = pins.iter().map(|pin| pin.name.as_str()).collect();
+        names.sort_unstable();
+        assert_eq!(
+            names,
+            [
+                "msvcp140.dll",
+                QPDF,
+                "qpdf30.dll",
+                "vcruntime140.dll",
+                "vcruntime140_1.dll"
+            ]
+        );
     }
 
     #[test]
