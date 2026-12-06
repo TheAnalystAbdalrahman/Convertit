@@ -7,13 +7,18 @@
 /** Longer lists are refused, as in Rust. */
 export const MAX_PAGES_TEXT = 1000;
 
+// Rust's `str::trim` removes Unicode White_Space, which counts U+0085 but not U+FEFF, unlike
+// JavaScript's `trim`.
+const EDGE_SPACE = /^[\t\n\v\f\r \u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]+|[\t\n\v\f\r \u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]+$/g;
+const trim = (text: string) => text.replace(EDGE_SPACE, '');
+
 /** How many pages `text` picks from a PDF with `pages` pages, or what is wrong with it. */
 export function readPages(text: string, pages: number): { count: number } | { error: string } {
   if (new TextEncoder().encode(text).length > MAX_PAGES_TEXT) return { error: 'This page list is too long.' };
-  if (text.trim() === '') return { count: pages };
+  if (trim(text) === '') return { count: pages };
   const invalid = { error: 'Type pages as numbers and ranges separated by commas, such as 1-3, 5.' };
   const page = (part: string): number | { error: string } => {
-    const digits = part.trim();
+    const digits = trim(part);
     if (!/^[0-9]+$/.test(digits)) return invalid;
     const number = Number(digits);
     if (number === 0) return { error: 'Pages are counted from 1.' };
