@@ -20,7 +20,7 @@ Converting, shrinking and renaming files shouldn't need a subscription, an accou
 ## Principles
 
 - **Offline.** No account, no upload, no telemetry. Your files never leave your computer.
-- **Safe.** Originals are never changed. Converted files get new names and never replace an existing file, and a rename never takes the name of a file that is already there.
+- **Safe.** Convert never changes the original: it saves a new file next to it and never replaces an existing file. Rename changes only the names of the files you chose, never takes the name of a file outside that batch, and can undo its last batch.
 - **One workflow.** Five tools designed to share the same steps: choose files, preview, run, check the result.
 - **Free and open.** No price and no subscription. The source is public on GitHub.
 
@@ -28,7 +28,7 @@ Converting, shrinking and renaming files shouldn't need a subscription, an accou
 
 **Version 0.1.0 · in development.** The desktop app opens with its Convert, Compress, Merge, Split and Rename sections.
 
-- **Convert.** Choose or drop media files and see each one's length and tracks. Then turn its audio into MP3, or copy AAC audio into M4A, with progress, Cancel and Show in folder.
+- **Convert.** Choose or drop MP4, M4A or WAV files and see each one's length and tracks. Then turn its audio into MP3, or copy AAC audio into M4A, with progress, Cancel and Show in folder.
 - **Rename.** Preview every new name, then rename the files and undo the last rename if you change your mind.
 
 Compress, Merge and Split don't do anything yet.
@@ -38,12 +38,12 @@ Compress, Merge and Split don't do anything yet.
 | Desktop app with navigation between Convert, Compress, Merge, Split and Rename sections | ✅ Available |
 | Choose MP4, M4A and WAV files in Convert (up to 1,000 at once) | ✅ Available |
 | Drag and drop files into Convert | ✅ Available |
-| See details of each media file (length, audio and video tracks) | ✅ Available |
+| See details of each chosen MP4, M4A or WAV file (length, audio and video tracks) | ✅ Available |
 | Turn the audio in an MP4 into MP3, or copy its AAC audio into M4A | ✅ Available |
 | Progress, Cancel and Show in folder for a conversion | ✅ Available |
-| New files never replace existing ones | ✅ Available |
+| Converted files never replace existing ones | ✅ Available |
 | Preview a bulk rename and spot name clashes before anything changes | ✅ Available |
-| Apply a bulk rename and undo it, even after a crash | ✅ Available |
+| Apply a bulk rename and undo it | ✅ Available |
 | Large batches with per-file results, resumed after a crash | 🚧 In progress |
 | Convert and compress JPEG, PNG and WebP images | 📋 Planned |
 | Merge, split and slim down PDFs | 📋 Planned |
@@ -64,12 +64,12 @@ Compress, Merge and Split don't do anything yet.
 
 ### 0.1.0 (in development, not released)
 
-- The desktop app opens with navigation between five sections: Convert, Compress, Merge, Split and Rename. No section changes or saves files yet.
+- The desktop app opens with navigation between five sections: Convert, Compress, Merge, Split and Rename.
 - Convert lets you choose MP4, M4A and WAV files with the Windows file dialog, or drop them onto the window.
 - Rename previews bulk renames: find and replace, prefix, suffix, numbering and case rules, with every new name shown and clashes, invalid names and swaps flagged before anything changes.
-- Convert shows each chosen file's length and its audio and video tracks.
+- Convert shows the length and the audio and video tracks of each chosen MP4, M4A or WAV file.
 - Convert turns the audio in an MP4 into MP3, or copies AAC audio into M4A without re-encoding. It shows progress, can cancel, checks the result, and offers Show in folder. The original is never changed, and the new file never replaces an existing one.
-- Rename applies a previewed batch and can undo the last one. If any file changed since the preview, nothing is renamed. Undo skips files that were edited or moved since the rename and says why. A rename or undo interrupted by a crash is put right the next time Convertit starts.
+- Rename applies a previewed batch and can undo the last one. If any file changed since the preview, nothing is renamed. Undo skips files that were edited or moved since the rename and says why. If Convertit closes in the middle of a rename or undo, it puts back every file it can the next time it starts, and says if any could not be.
 - Every change to `main` is built and checked on Windows automatically.
 
 ## Download
