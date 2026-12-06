@@ -423,7 +423,7 @@ mod tests {
     }
 
     #[test]
-    fn real_engine_cancelled_split_leaves_the_source_and_nothing_else() {
+    fn real_engine_cancelled_split_keeps_finished_parts_and_leaves_the_source() {
         let Some(engine) = test_pdf::engine() else {
             return;
         };
@@ -432,44 +432,80 @@ mod tests {
         // Copying 80,000 pages keeps qpdf busy for several seconds.
         fs::write(&big, test_pdf::build(80_000, true)).unwrap();
         let before = fs::read(&big).unwrap();
-        let cancel = AtomicBool::new(false);
-        let (started, cutting) = std::sync::mpsc::channel();
-        let began = std::time::Instant::now();
-        let end = std::thread::scope(|scope| {
-            // Cancels half a second after qpdf was started, while it is still running.
-            let cancel = &cancel;
-            scope.spawn(move || {
-                if cutting.recv().is_ok() {
-                    std::thread::sleep(Duration::from_millis(500));
-                    cancel.store(true, Ordering::SeqCst);
+        // A batch as the Split page starts one: a one-page part that finishes, then every
+        // page, cancelled with Cancel all while qpdf is writing it.
+        let ranges = [range(1, Some(1)), range(1, None)];
+        let jobs = convert_job::ActiveJob::default();
+        let slot = jobs.begin(ranges.len()).unwrap();
+        let ends = std::sync::Mutex::new(ranges.map(|_| None::<JobEnd>).to_vec());
+        let ended = AtomicBool::new(false);
+        let cancelled_at = std::sync::Mutex::new(None);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                // Cancels only once qpdf has written part of the whole copy, so it is still
+                // running when the cancel arrives.
+                while !ended.load(Ordering::SeqCst) {
+                    let writing = fs::read_dir(&temp.0).unwrap().any(|entry| {
+                        let entry = entry.unwrap();
+                        entry.file_name().to_string_lossy().ends_with(".part")
+                            && entry.metadata().is_ok_and(|data| data.len() > 0)
+                    });
+                    if writing && ends.lock().unwrap()[0].is_some() {
+                        *cancelled_at.lock().unwrap() = Some(std::time::Instant::now());
+                        assert!(jobs.cancel(slot.id));
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
                 }
             });
-            let end = run(
-                &engine,
-                &big,
-                range(1, None),
-                cancel,
-                &mut |_| Ok(()),
-                &mut |update| {
-                    if update == JobUpdate::Cutting {
-                        let _ = started.send(());
-                    }
-                },
-            );
-            drop(started);
-            end
+            crate::batch::run_all(ranges.len(), 1, |item| {
+                let end = run(
+                    &engine,
+                    &big,
+                    ranges[item],
+                    &slot.cancel[item],
+                    &mut |_| Ok(()),
+                    &mut |_| {},
+                );
+                ends.lock().unwrap()[item] = Some(end);
+            });
+            ended.store(true, Ordering::SeqCst);
         });
-        assert_eq!(end, JobEnd::Cancelled { cleaned: true });
-        assert!(cancel.load(Ordering::SeqCst), "cancelled before qpdf ran");
+        let finished = std::time::Instant::now();
+        slot.release();
+        let ends = ends.into_inner().unwrap();
+        let Some(JobEnd::Finished { output, .. }) = &ends[0] else {
+            panic!("{:?}", ends[0]);
+        };
+        assert_eq!(ends[1], Some(JobEnd::Cancelled { cleaned: true }));
         // qpdf was stopped, not waited for.
-        assert!(
-            began.elapsed() < Duration::from_secs(5),
-            "{:?}",
-            began.elapsed()
-        );
+        let cancelled_at = cancelled_at.into_inner().unwrap().expect("never cancelled");
+        let stopping = finished.duration_since(cancelled_at);
+        assert!(stopping < Duration::from_secs(5), "{stopping:?}");
+        // The finished part stays, whole; nothing else is left but the source.
+        assert_eq!(pages_of(&engine, output).len(), 1);
         assert!(leftovers(&temp.0).is_empty());
-        assert_eq!(fs::read_dir(&temp.0).unwrap().count(), 1);
+        let mut names: Vec<_> = walk(&temp.0);
+        names.sort();
+        let mut expected = vec![big.clone(), output.clone()];
+        expected.sort();
+        assert_eq!(names, expected);
         assert_eq!(fs::read(&big).unwrap(), before);
+    }
+
+    /// Every file under `dir`, at any depth.
+    fn walk(dir: &Path) -> Vec<PathBuf> {
+        fs::read_dir(dir)
+            .unwrap()
+            .flat_map(|entry| {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    walk(&path)
+                } else {
+                    vec![path]
+                }
+            })
+            .collect()
     }
 
     #[test]
