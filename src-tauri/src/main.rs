@@ -386,15 +386,14 @@ enum ConvertEvent {
     End(ConvertEnd),
 }
 
-/// Set when the window was asked to close during a conversion: it closes once the
-/// cancelled job has cleaned up.
-#[derive(Default)]
-struct CloseAfterJob(AtomicBool);
-
 /// Converts the chosen file at `index` with `preset`. `track` picks the audio stream when
-/// the file has several. Runs off the event loop; one conversion runs at a time.
+/// the file has several. One conversion runs at a time.
+///
+/// Synchronous on purpose: the job is claimed before this returns, so a Cancel sent right
+/// after Start always finds it. The work runs on its own thread and reports over `channel`,
+/// ending with exactly one [`ConvertEnd`].
 #[tauri::command]
-async fn start_conversion(
+fn start_conversion(
     window: tauri::WebviewWindow,
     index: usize,
     preset: media_convert::Preset,
@@ -411,41 +410,42 @@ async fn start_conversion(
         .get(index)
         .ok_or("That file is no longer chosen.")?
         .clone();
-    // Claimed here, before any waiting, so a Cancel right after Start always reaches it.
     let slot = jobs.begin()?;
-    let app = window.app_handle().clone();
-    let end = tauri::async_runtime::spawn_blocking(move || {
-        let end = match app.state::<media_inspect::EngineCache>().get() {
-            Ok(engine) => convert_job::run_job(
-                &engine,
-                &source,
-                preset,
-                track,
-                &slot.cancel,
-                &mut |update| {
-                    let _ = channel.send(ConvertEvent::Update(update));
-                },
-            ),
-            Err(message) => convert_job::JobEnd::Failed {
-                message,
-                cleaned: true,
-            },
-        };
-        drop(slot);
-        let _ = channel.send(ConvertEvent::End((&end).into()));
-        end
-    })
-    .await
-    .map_err(|_| "The conversion could not be run.".to_string())?;
-    drop(end);
-    if window
-        .state::<CloseAfterJob>()
-        .0
-        .swap(false, Ordering::SeqCst)
-    {
-        let _ = window.close();
-    }
-    Ok(())
+    std::thread::Builder::new()
+        .name("convertit-convert".into())
+        .spawn(move || {
+            let app = window.app_handle().clone();
+            let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                match app.state::<media_inspect::EngineCache>().get() {
+                    Ok(engine) => convert_job::run_job(
+                        &engine,
+                        &source,
+                        preset,
+                        track,
+                        &slot.cancel,
+                        &mut |update| {
+                            let _ = channel.send(ConvertEvent::Update(update));
+                        },
+                    ),
+                    Err(message) => convert_job::JobEnd::Failed {
+                        message,
+                        cleaned: true,
+                    },
+                }
+            }));
+            let end = run.unwrap_or_else(|_| convert_job::JobEnd::Failed {
+                message: "The conversion stopped unexpectedly.".into(),
+                cleaned: false,
+            });
+            // Released before the ending is sent, so the page can start the next job at once.
+            let close = slot.release();
+            let _ = channel.send(ConvertEvent::End((&end).into()));
+            if close {
+                let _ = window.close();
+            }
+        })
+        .map(drop)
+        .map_err(|_| "The conversion could not be started.".to_string())
 }
 
 /// Asks the running conversion to stop; `false` if none is running.
@@ -505,15 +505,11 @@ fn watch_input_drops(
 fn on_window_event(window: &tauri::Window, event: &WindowEvent) {
     if let WindowEvent::CloseRequested { api, .. } = event
         && window.label() == MAIN_WINDOW
-        && window.state::<convert_job::ActiveJob>().cancel()
+        && window.state::<convert_job::ActiveJob>().cancel_for_close()
     {
-        // Closing now would leave FFmpeg running and its temporary file behind. Cancel,
-        // and close once the job has cleaned up.
+        // Closing now would leave FFmpeg running and its temporary file behind. The job is
+        // cancelled, and its worker closes the window once it has cleaned up.
         api.prevent_close();
-        window
-            .state::<CloseAfterJob>()
-            .0
-            .store(true, Ordering::SeqCst);
         return;
     }
     let WindowEvent::DragDrop(drag) = event else {
@@ -601,7 +597,6 @@ fn main() -> Result<(), tauri::Error> {
         .manage(rename_session::RenameSelection::default())
         .manage(media_inspect::EngineCache::default())
         .manage(convert_job::ActiveJob::default())
-        .manage(CloseAfterJob::default())
         .on_window_event(on_window_event)
         .invoke_handler(tauri::generate_handler![
             get_app_info,

@@ -69,54 +69,99 @@ pub enum JobEnd {
     },
 }
 
-/// The one conversion that may run at a time, and its cancel flag.
+/// Shared state of the one conversion that may run at a time.
 #[derive(Debug, Default)]
-pub struct ActiveJob(Arc<Mutex<Option<Arc<AtomicBool>>>>);
+struct SlotState {
+    /// The running job's cancel flag; `None` when no job runs.
+    cancel: Option<Arc<AtomicBool>>,
+    /// The window asked to close during the job: close it once the job has cleaned up.
+    close_after: bool,
+}
 
-/// Marks a job as running until dropped. It owns its link to [`ActiveJob`], so it can be
+/// The one conversion that may run at a time, its cancel flag, and whether the window
+/// waits to close. One lock covers all three, so a close request and a job ending cannot
+/// interleave.
+#[derive(Debug, Default)]
+pub struct ActiveJob(Arc<Mutex<SlotState>>);
+
+/// Marks a job as running until released. It owns its link to [`ActiveJob`], so it can be
 /// claimed on the command thread and moved into the worker.
 #[derive(Debug)]
 pub struct JobSlot {
-    active: Arc<Mutex<Option<Arc<AtomicBool>>>>,
+    state: Arc<Mutex<SlotState>>,
     pub cancel: Arc<AtomicBool>,
+    released: bool,
 }
 
 impl ActiveJob {
     /// Claims the slot, or fails if a conversion is already running.
     pub fn begin(&self) -> Result<JobSlot, &'static str> {
-        let mut active = self
+        let mut state = self
             .0
             .lock()
             .map_err(|_| "The conversion state is unavailable.")?;
-        if active.is_some() {
+        if state.cancel.is_some() {
             return Err("A conversion is already running.");
         }
         let cancel = Arc::new(AtomicBool::new(false));
-        *active = Some(Arc::clone(&cancel));
+        state.cancel = Some(Arc::clone(&cancel));
+        state.close_after = false;
         Ok(JobSlot {
-            active: Arc::clone(&self.0),
+            state: Arc::clone(&self.0),
             cancel,
+            released: false,
         })
     }
 
     /// Asks the running conversion to stop. Returns `false` when none is running, so
     /// cancelling after completion does nothing.
     pub fn cancel(&self) -> bool {
-        match self.0.lock() {
-            Ok(active) => active.as_ref().is_some_and(|cancel| {
-                cancel.store(true, Ordering::SeqCst);
-                true
-            }),
-            Err(_) => false,
+        self.stop(false)
+    }
+
+    /// Like [`cancel`](Self::cancel), and also asks for the window to close once the job
+    /// has cleaned up. Returns `false` when no job runs, so the window can close now.
+    pub fn cancel_for_close(&self) -> bool {
+        self.stop(true)
+    }
+
+    fn stop(&self, close: bool) -> bool {
+        let Ok(mut state) = self.0.lock() else {
+            return false;
+        };
+        let Some(cancel) = state.cancel.as_ref() else {
+            return false;
+        };
+        cancel.store(true, Ordering::SeqCst);
+        state.close_after |= close;
+        true
+    }
+}
+
+impl JobSlot {
+    /// Ends the job. Returns whether the window asked to close while it ran.
+    pub fn release(mut self) -> bool {
+        self.release_once()
+    }
+
+    fn release_once(&mut self) -> bool {
+        if std::mem::replace(&mut self.released, true) {
+            return false;
+        }
+        match self.state.lock() {
+            Ok(mut state) => {
+                state.cancel = None;
+                std::mem::take(&mut state.close_after)
+            }
+            // A poisoned lock means a panic elsewhere; closing is the safe answer.
+            Err(_) => true,
         }
     }
 }
 
 impl Drop for JobSlot {
     fn drop(&mut self) {
-        if let Ok(mut active) = self.active.lock() {
-            *active = None;
-        }
+        self.release_once();
     }
 }
 
@@ -283,6 +328,11 @@ fn existing_names(dir: &Path) -> Vec<OsString> {
         .unwrap_or_default()
 }
 
+/// Whether `text` holds something that looks like a local path or a file URL.
+fn looks_like_path(text: &str) -> bool {
+    text.contains("file:") || text.contains(":\\") || text.contains(":/") || text.contains(r"\\")
+}
+
 /// FFmpeg's last error line, which names the cause, or a general message. FFmpeg puts the
 /// file it was working on before the cause (`file:C:\x\a.part: Permission denied`), so only
 /// the part after the last `": "` is kept when the line mentions a file.
@@ -291,12 +341,16 @@ fn engine_failure(stderr: &[u8]) -> String {
     let Some(line) = text.lines().map(str::trim).rfind(|line| !line.is_empty()) else {
         return "The conversion failed.".into();
     };
-    let names_a_file = line.contains("file:") || line.contains(":\\") || line.contains(":/");
+    let names_a_file = looks_like_path(line);
     let cause = match line.rsplit_once(": ") {
         Some((_, cause)) if names_a_file => cause,
         _ if names_a_file => return "The conversion failed.".into(),
         _ => line,
     };
+    // The path can also come last, as in `Error opening input: C:\x\a.mp4`.
+    if looks_like_path(cause) {
+        return "The conversion failed.".into();
+    }
     let cause: String = cause.chars().take(300).collect();
     format!("The conversion failed: {cause}")
 }
@@ -324,6 +378,24 @@ mod tests {
             !slot.cancel.load(Ordering::SeqCst),
             "a new job starts uncancelled"
         );
+        assert!(!slot.release(), "nobody asked to close");
+
+        // A close request during a job cancels it and is answered when the job ends.
+        let slot = job.begin().unwrap();
+        assert!(job.cancel_for_close());
+        assert!(slot.cancel.load(Ordering::SeqCst));
+        assert!(job.begin().is_err(), "still running until released");
+        assert!(slot.release(), "the window waits to close");
+        assert!(!job.cancel_for_close(), "no job: the window closes at once");
+        let slot = job.begin().unwrap();
+        assert!(
+            !slot.release(),
+            "a close request never carries over to the next job"
+        );
+
+        // Dropping a slot without releasing it (a panic) also frees it.
+        drop(job.begin().unwrap());
+        assert!(job.begin().is_ok());
     }
 
     #[test]
@@ -344,6 +416,14 @@ mod tests {
         );
         assert_eq!(
             engine_failure(br"Error opening C:\x\a.mp4"),
+            "The conversion failed."
+        );
+        assert_eq!(
+            engine_failure(br"Error opening input: C:\Users\me\clip.mp4"),
+            "The conversion failed."
+        );
+        assert_eq!(
+            engine_failure(br"Error opening input file: file:C:\x\a.mp4"),
             "The conversion failed."
         );
     }
