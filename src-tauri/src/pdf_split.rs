@@ -270,6 +270,61 @@ mod tests {
         PageRange { first, last }
     }
 
+    /// A small deterministic generator, so property checks need no extra crate and fail
+    /// the same way every run.
+    struct Numbers(u64);
+
+    impl Numbers {
+        fn below(&mut self, end: u32) -> u32 {
+            // xorshift64
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            (self.0 % u64::from(end)) as u32
+        }
+    }
+
+    #[test]
+    fn any_range_resolves_inside_the_pdf_or_says_why_not() {
+        let mut numbers = Numbers(0x9E37_79B9_7F4A_7C15);
+        for _ in 0..20_000 {
+            let pages = 1 + numbers.below(50);
+            let first = numbers.below(60);
+            let last = match numbers.below(3) {
+                0 => None,
+                _ => Some(numbers.below(60)),
+            };
+            let range = range(first, last);
+            match resolve(range, pages) {
+                Ok((from, to)) => {
+                    // A resolved range is never empty, reversed or past the end.
+                    assert!(
+                        1 <= from && from <= to && to <= pages,
+                        "{range:?} of {pages}"
+                    );
+                    assert_eq!(from, first);
+                    assert_eq!(to, last.unwrap_or(pages));
+                    let name = part_name("a", from, to);
+                    let expected = if from == to {
+                        format!("a page {from}.pdf")
+                    } else {
+                        format!("a pages {from}-{to}.pdf")
+                    };
+                    assert_eq!(name, expected);
+                }
+                Err(RangeError::Zero(_)) => assert!(first == 0 || last == Some(0)),
+                Err(RangeError::Reversed(_)) => {
+                    assert!(first > 0 && last.is_some_and(|last| last > 0 && last < first))
+                }
+                Err(RangeError::PastEnd { page, pages: of }) => {
+                    assert_eq!(of, pages);
+                    assert!(page > pages && (page == first || Some(page) == last));
+                }
+                Err(other) => panic!("{other:?} for one range"),
+            }
+        }
+    }
+
     #[test]
     fn ranges_are_checked_before_and_against_the_page_count() {
         assert_eq!(check_ranges(&[]), Err(RangeError::None));
@@ -357,6 +412,119 @@ mod tests {
             &mut |update| updates.push(update),
         );
         (end, updates)
+    }
+
+    fn leftovers(dir: &Path) -> Vec<String> {
+        fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| name.ends_with(".part"))
+            .collect()
+    }
+
+    #[test]
+    fn real_engine_cancelled_split_leaves_the_source_and_nothing_else() {
+        let Some(engine) = test_pdf::engine() else {
+            return;
+        };
+        let temp = TempDir::new("split-cancel");
+        let big = temp.0.join("big.pdf");
+        // Copying 80,000 pages keeps qpdf busy for several seconds.
+        fs::write(&big, test_pdf::build(80_000, true)).unwrap();
+        let before = fs::read(&big).unwrap();
+        let cancel = AtomicBool::new(false);
+        let (started, cutting) = std::sync::mpsc::channel();
+        let began = std::time::Instant::now();
+        let end = std::thread::scope(|scope| {
+            // Cancels half a second after qpdf was started, while it is still running.
+            let cancel = &cancel;
+            scope.spawn(move || {
+                if cutting.recv().is_ok() {
+                    std::thread::sleep(Duration::from_millis(500));
+                    cancel.store(true, Ordering::SeqCst);
+                }
+            });
+            let end = run(
+                &engine,
+                &big,
+                range(1, None),
+                cancel,
+                &mut |_| Ok(()),
+                &mut |update| {
+                    if update == JobUpdate::Cutting {
+                        let _ = started.send(());
+                    }
+                },
+            );
+            drop(started);
+            end
+        });
+        assert_eq!(end, JobEnd::Cancelled { cleaned: true });
+        assert!(cancel.load(Ordering::SeqCst), "cancelled before qpdf ran");
+        // qpdf was stopped, not waited for.
+        assert!(
+            began.elapsed() < Duration::from_secs(5),
+            "{:?}",
+            began.elapsed()
+        );
+        assert!(leftovers(&temp.0).is_empty());
+        assert_eq!(fs::read_dir(&temp.0).unwrap().count(), 1);
+        assert_eq!(fs::read(&big).unwrap(), before);
+    }
+
+    #[test]
+    fn real_engine_gives_every_repeated_range_its_own_file() {
+        let Some(engine) = test_pdf::engine() else {
+            return;
+        };
+        let temp = TempDir::new("split-repeat");
+        let source = temp.0.join("a.pdf");
+        fs::write(&source, test_pdf::sized(&[(201, 0), (202, 0), (203, 0)])).unwrap();
+        // The same range, an equal one written another way, and overlapping ones: no two
+        // outputs share a name, and none replaces another.
+        let ranges = [
+            range(1, Some(2)),
+            range(1, Some(2)),
+            range(2, Some(3)),
+            range(2, None),
+            range(3, Some(3)),
+            range(3, None),
+        ];
+        let mut outputs = Vec::new();
+        for range in ranges {
+            let mut updates = Vec::new();
+            let end = run(
+                &engine,
+                &source,
+                range,
+                &AtomicBool::new(false),
+                &mut |_| Ok(()),
+                &mut |update| updates.push(update),
+            );
+            let JobEnd::Finished { output, .. } = end else {
+                panic!("{range:?}: {end:?}")
+            };
+            outputs.push(output.file_name().unwrap().to_string_lossy().into_owned());
+        }
+        assert_eq!(
+            outputs,
+            [
+                "a pages 1-2.pdf",
+                "a pages 1-2 (1).pdf",
+                "a pages 2-3.pdf",
+                "a pages 2-3 (1).pdf",
+                "a page 3.pdf",
+                "a page 3 (1).pdf",
+            ]
+        );
+        let widths: Vec<_> = outputs
+            .iter()
+            .map(|name| pages_of(&engine, &temp.0.join(name)))
+            .collect();
+        assert_eq!(widths[1], [(201.0, 0), (202.0, 0)]);
+        assert_eq!(widths[3], [(202.0, 0), (203.0, 0)]);
+        assert_eq!(widths[5], [(203.0, 0)]);
+        assert_eq!(fs::read_dir(&temp.0).unwrap().count(), 1 + ranges.len());
     }
 
     #[test]
