@@ -1,9 +1,22 @@
 /** Convert job model: what can be converted, and how a running job reads on the page. */
-import type { FileDetail } from './inspection';
+import { IMAGE_FORMAT_NAMES, type FileDetail, type ImageFormat } from './inspection';
 
-export type Preset = 'mp3' | 'm4aCopy' | 'mp3Small' | 'm4aSmall';
+export type AudioPreset = 'mp3' | 'm4aCopy' | 'mp3Small' | 'm4aSmall';
+export type ImageQuality = 'high' | 'balanced' | 'small';
 
-export const PRESETS: { value: Preset; label: string; hint: string }[] = [
+export interface ImagePreset {
+  format: ImageFormat;
+  quality: ImageQuality;
+}
+
+/** What a conversion makes: an audio preset's name, or an image format and quality. */
+export type Preset = AudioPreset | ImagePreset;
+
+export function isImagePreset(preset: Preset): preset is ImagePreset {
+  return typeof preset === 'object';
+}
+
+export const PRESETS: { value: AudioPreset; label: string; hint: string }[] = [
   { value: 'mp3', label: 'MP3', hint: 'Plays everywhere. Re-encoded at high quality.' },
   {
     value: 'm4aCopy',
@@ -17,6 +30,25 @@ export const PRESETS: { value: Preset; label: string; hint: string }[] = [
     hint: 'Re-encoded to AAC at a fixed 128 kbit/s.',
   },
 ];
+
+export const IMAGE_FORMATS: { value: ImageFormat; label: string; hint: string }[] = [
+  { value: 'jpeg', label: 'JPEG', hint: 'For photos. Transparent areas become white.' },
+  { value: 'png', label: 'PNG', hint: 'Lossless, keeps transparency. Often larger.' },
+  { value: 'webp', label: 'WebP', hint: 'Small files that keep transparency.' },
+];
+
+export const QUALITIES: { value: ImageQuality; label: string; hint: string }[] = [
+  { value: 'high', label: 'High quality', hint: 'Hard to tell from the original.' },
+  { value: 'balanced', label: 'Balanced', hint: 'Good quality at a smaller size.' },
+  { value: 'small', label: 'Small size', hint: 'Smallest files; detail may soften.' },
+];
+
+/** Such as "MP3" or "WebP, small size". */
+export function presetLabel(preset: Preset): string {
+  if (!isImagePreset(preset)) return PRESETS.find((item) => item.value === preset)?.label ?? preset;
+  const quality = QUALITIES.find((item) => item.value === preset.quality)?.label ?? preset.quality;
+  return `${IMAGE_FORMAT_NAMES[preset.format] ?? preset.format}, ${quality.toLowerCase()}`;
+}
 
 export interface Progress {
   outSeconds: number | null;
@@ -43,6 +75,10 @@ export type JobState =
 export function blocker(detail: FileDetail | undefined, preset: Preset, track: number | null) {
   if (!detail) return 'Wait until this file has been read.';
   if ('error' in detail) return detail.error;
+  if ('image' in detail) {
+    return isImagePreset(preset) ? null : 'This is an image. Choose JPEG, PNG or WebP.';
+  }
+  if (isImagePreset(preset)) return 'This is not an image. Choose an audio format.';
   const tracks = detail.summary.audio;
   if (tracks.length === 0) return 'This file has no audio track to convert.';
   const chosen = tracks.find((item) => item.index === track) ?? tracks[0];

@@ -275,8 +275,13 @@ async fn choose_input_files(
             .dialog()
             .file()
             .set_parent(&parent)
-            .set_title("Choose media files")
+            .set_title("Choose media files or images")
+            .add_filter(
+                "Media and images (MP4, M4A, WAV, JPEG, PNG, WebP)",
+                &inputs::CONVERT_EXTENSIONS,
+            )
             .add_filter("Media (MP4, M4A, WAV)", &inputs::MEDIA_EXTENSIONS)
+            .add_filter("Images (JPEG, PNG, WebP)", &inputs::IMAGE_EXTENSIONS)
             .blocking_pick_files()
             .filter(|files| !files.is_empty())?;
         if let Err(message) = inputs::check_offered_count(picked.len()) {
@@ -334,9 +339,11 @@ enum InspectUpdate {
     EngineUnavailable {
         message: String,
     },
+    /// One file: `summary` for media, `image` for an image, or `error`.
     File {
         index: usize,
         summary: Option<media_inspect::MediaSummary>,
+        image: Option<image_convert::ImageSummary>,
         error: Option<String>,
     },
     Done,
@@ -344,7 +351,8 @@ enum InspectUpdate {
     Superseded,
 }
 
-/// Inspects selection `generation` with FFprobe, one file at a time, off the event loop.
+/// Inspects selection `generation` one file at a time, off the event loop: media with
+/// FFprobe, and images by reading their headers.
 /// Results go to `channel` as they arrive. A newer selection stops the run, or prevents it
 /// when it was committed before the run began.
 #[tauri::command]
@@ -380,17 +388,36 @@ async fn inspect_inputs(
                 let _ = channel.send(InspectUpdate::Superseded);
                 return Ok(());
             }
-            let update = match media_inspect::inspect_file(&engine, path) {
-                Ok(info) => InspectUpdate::File {
-                    index,
-                    summary: Some((&info).into()),
-                    error: None,
-                },
-                Err(error) => InspectUpdate::File {
-                    index,
-                    summary: None,
-                    error: Some(error),
-                },
+            let update = if inputs::has_image_extension(path) {
+                match image_convert::inspect(path) {
+                    Ok(image) => InspectUpdate::File {
+                        index,
+                        summary: None,
+                        image: Some(image),
+                        error: None,
+                    },
+                    Err(error) => InspectUpdate::File {
+                        index,
+                        summary: None,
+                        image: None,
+                        error: Some(error.to_string()),
+                    },
+                }
+            } else {
+                match media_inspect::inspect_file(&engine, path) {
+                    Ok(info) => InspectUpdate::File {
+                        index,
+                        summary: Some((&info).into()),
+                        image: None,
+                        error: None,
+                    },
+                    Err(error) => InspectUpdate::File {
+                        index,
+                        summary: None,
+                        image: None,
+                        error: Some(error),
+                    },
+                }
             };
             let _ = channel.send(update);
         }

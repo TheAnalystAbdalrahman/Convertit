@@ -1,6 +1,6 @@
 import { assert, test } from 'vitest';
 import type { FileDetail } from './inspection';
-import { advance, blocker, type JobState, runningText } from './job';
+import { advance, blocker, type JobState, presetLabel, runningText } from './job';
 
 const file = (audio: { index: number; codec: string | null }[]): FileDetail => ({
   summary: {
@@ -69,4 +69,20 @@ test('the smaller presets take any audio, and a larger result says so', () => {
     ended.stage === 'ended' && ended.message,
     'Saved a.mp3 next to the original. It is larger than the original.',
   );
+});
+
+test('images take image formats, and media files take audio formats', () => {
+  const picture: FileDetail = { image: { format: 'png', width: 4, height: 3 } };
+  const webp = { format: 'webp', quality: 'small' } as const;
+  assert.strictEqual(blocker(picture, webp, null), null);
+  assert.strictEqual(blocker(picture, 'mp3', null), 'This is an image. Choose JPEG, PNG or WebP.');
+  assert.strictEqual(
+    blocker(file([{ index: 1, codec: 'aac' }]), webp, 1),
+    'This is not an image. Choose an audio format.',
+  );
+  assert.strictEqual(blocker(undefined, webp, null), 'Wait until this file has been read.');
+  assert.strictEqual(blocker({ error: 'Damaged.' }, webp, null), 'Damaged.');
+  assert.strictEqual(presetLabel('m4aSmall'), 'M4A, 128 kbit/s');
+  assert.strictEqual(presetLabel(webp), 'WebP, small size');
+  assert.strictEqual(presetLabel({ format: 'jpeg', quality: 'high' }), 'JPEG, high quality');
 });

@@ -2,7 +2,7 @@
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, assert, beforeEach, test, vi } from 'vitest';
-import type { HistoryJob, HistoryView } from './history';
+import { describeJob, type HistoryJob, type HistoryView } from './history';
 import type { ConvertEvent } from './job';
 
 const invoke = vi.fn();
@@ -153,4 +153,10 @@ test('a history that cannot be read reports it', async () => {
   invoke.mockRejectedValue('Another Convertit window is converting files. Close it to convert here.');
   await render();
   assert.include(container.querySelector('[role="alert"]')?.textContent, 'Another Convertit window');
+});
+
+test('image jobs name their format and quality', () => {
+  const picture = job({ name: 'photo.png', preset: { format: 'webp', quality: 'small' }, output: 'photo.webp' });
+  assert.strictEqual(describeJob(picture), 'WebP, small size · Converted to photo.webp');
+  assert.strictEqual(describeJob(job({ preset: 'mp3Small', state: 'failed', message: 'Damaged.' })), 'MP3, smaller · Failed. Damaged.');
 });
