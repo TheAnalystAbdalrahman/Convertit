@@ -4,6 +4,9 @@ What ships:
 - Rust crates linked into convertit.exe: the normal (not dev or build) dependencies reachable
   from the convertit package for x86_64-pc-windows-msvc, read from `cargo metadata --locked`.
   Procedural macros are counted too, although they only run at build time.
+- Native code inside those crates: C and C++ sources, assembly and prebuilt libraries carry
+  their own notices, which a crate's declared licence does not cover. Each crate holding such
+  files must be reviewed by hand and listed in NATIVE_REVIEWED.
 - npm packages bundled into the frontend: every package-lock.json entry not marked dev.
 
 Engines (FFmpeg, a PDF engine) are separate programs with their own obligations; they are not
@@ -18,6 +21,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import subprocess
 import sys
@@ -34,6 +38,22 @@ PERMISSIVE = {
 }
 # File-level copyleft: allowed, but a release must also say where each package's source is.
 WEAK_COPYLEFT = {'MPL-2.0'}
+
+NATIVE_SUFFIXES = {'.a', '.asm', '.c', '.cc', '.cpp', '.cxx', '.dll', '.lib', '.o', '.obj', '.s'}
+# Crates whose package holds native code, reviewed by hand: what reaches convertit.exe, and the
+# notices a release must ship for it. Keyed by name and version, so an update is reviewed again.
+NATIVE_REVIEWED = {
+    'brotli-decompressor 6.4.2': 'Not compiled: scripts/dict_corpus/harness.c is a test harness.',
+    'walkdir 2.5.1': 'Not compiled: compare/nftw.c is a comparison program.',
+    'libwebp-sys 0.9.6': (
+        'Compiles the vendored libwebp C library (BSD-3-Clause, Google) into convertit.exe. '
+        'Ship vendor/COPYING and vendor/PATENTS from the crate.'
+    ),
+    'webview2-com-sys 0.39.1': (
+        "Links Microsoft's WebView2LoaderStatic.lib from the WebView2 SDK into convertit.exe. "
+        "Ship the WebView2 SDK's licence, which the crate does not include."
+    ),
+}
 
 
 class LicenceError(ValueError):
@@ -110,8 +130,8 @@ def choose(expression: str | None) -> str | None:
     return found
 
 
-def rust_packages(metadata: dict) -> list[tuple[str, str, str | None]]:
-    """(name, version, licence) of each crate convertit.exe links, itself left out."""
+def _shipped(metadata: dict) -> list[dict]:
+    """The package entry of each crate convertit.exe links, itself left out."""
     packages = {package['id']: package for package in metadata['packages']}
     nodes = {node['id']: node for node in metadata['resolve']['nodes']}
     root = metadata['resolve']['root']
@@ -126,21 +146,45 @@ def rust_packages(metadata: dict) -> list[tuple[str, str, str | None]]:
             if any(kind['kind'] is None for kind in dep['dep_kinds']):
                 stack.append(dep['pkg'])
     seen.discard(root)
-    return sorted((packages[i]['name'], packages[i]['version'], packages[i]['license']) for i in seen)
+    return [packages[i] for i in seen]
+
+
+def rust_packages(metadata: dict) -> list[tuple[str, str, str | None]]:
+    """(name, version, licence) of each crate convertit.exe links, itself left out."""
+    return sorted((package['name'], package['version'], package['license']) for package in _shipped(metadata))
+
+
+def native_code(metadata: dict) -> dict[str, list[str]]:
+    """For each shipped crate whose package holds native code, 'name version' and those files."""
+    found = {}
+    for package in _shipped(metadata):
+        folder = Path(package['manifest_path']).parent
+        files = []
+        for directory, subdirectories, names in os.walk(folder):
+            subdirectories.sort()
+            files += [
+                (Path(directory) / name).relative_to(folder).as_posix()
+                for name in sorted(names)
+                if Path(name).suffix.lower() in NATIVE_SUFFIXES
+            ]
+        if files:
+            found[f"{package['name']} {package['version']}"] = files
+    return dict(sorted(found.items()))
 
 
 def npm_packages(lock: dict) -> list[tuple[str, str, str | None]]:
     """(name, version, licence) of each package the frontend bundles, the app itself left out."""
     found = []
     for path, entry in lock['packages'].items():
-        if not path or entry.get('dev') or entry.get('devOptional'):
+        # devOptional entries are kept: an optional dependency of a shipped package can be bundled.
+        if not path or entry.get('dev'):
             continue
         name = path.rsplit('node_modules/', 1)[-1]
         found.append((name, entry.get('version', '?'), entry.get('license')))
     return sorted(found)
 
 
-def inventory(rust: list, npm: list) -> tuple[str, list[str]]:
+def inventory(rust: list, npm: list, native: dict[str, list[str]]) -> tuple[str, list[str]]:
     """The inventory as Markdown, and one problem line per package that cannot ship."""
     problems: list[str] = []
     lines = ['# Third-party licences', '']
@@ -160,6 +204,14 @@ def inventory(rust: list, npm: list) -> tuple[str, list[str]]:
         for chosen in sorted(groups, key=lambda key: (-len(groups[key]), key)):
             lines.append(f'| {chosen} | {len(groups[chosen])} | {", ".join(groups[chosen])} |')
         lines.append('')
+    lines += ['## Native code in Rust crates', '', '| Crate | Files | Review |', '|---|---|---|']
+    for crate, files in native.items():
+        review = NATIVE_REVIEWED.get(crate)
+        if review is None:
+            problems.append(f'{crate}: holds native code not yet reviewed, such as {files[0]}')
+            review = 'Not reviewed.'
+        lines.append(f'| {crate} | {len(files)} | {review} |')
+    lines.append('')
     return '\n'.join(lines), problems
 
 
@@ -174,7 +226,7 @@ def main(argv: list[str] | None = None) -> int:
         ).stdout.decode('utf-8')
     )
     lock = json.loads((ROOT / 'package-lock.json').read_text(encoding='utf-8'))
-    text, problems = inventory(rust_packages(metadata), npm_packages(lock))
+    text, problems = inventory(rust_packages(metadata), npm_packages(lock), native_code(metadata))
     sys.stdout.reconfigure(encoding='utf-8')
     print(text)
     for problem in problems:

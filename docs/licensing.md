@@ -27,7 +27,8 @@ Fixtures are for tests only and are not part of the installed app.
 ### What is counted
 
 - **Rust crates** linked into `convertit.exe`: every normal dependency reachable from the `convertit` package when building for `x86_64-pc-windows-msvc`. Dev and build dependencies are left out, since they never ship. Procedural macros are counted, though they only run at build time.
-- **npm packages** bundled into the frontend: every `package-lock.json` entry not marked as a dev dependency.
+- **Native code** inside those crates: C and C++ sources, assembly and prebuilt libraries. A crate's declared licence does not cover the native code it bundles, which carries its own notices.
+- **npm packages** bundled into the frontend: every `package-lock.json` entry not marked as a dev dependency. Entries marked `devOptional` are counted, since an optional dependency of a shipped package can be bundled.
 
 ### What was found
 
@@ -39,6 +40,19 @@ At the time of writing, 245 crates and 4 npm packages ship. Every one is allowed
 
 No package is under the GPL, the LGPL, the AGPL or a non-commercial licence.
 
+### Native code
+
+Four shipped crates hold native files. Two of them build that code into `convertit.exe`:
+
+| Crate | What reaches the app | Extra notices a release must ship |
+|---|---|---|
+| `libwebp-sys` 0.9.6 | Its `build.rs` compiles the vendored libwebp C library from Google. The crate declares MIT, but libwebp is under its own BSD-3-Clause licence, with an additional patent grant. | `vendor/COPYING` and `vendor/PATENTS` from the crate. |
+| `webview2-com-sys` 0.39.1 | Links `WebView2LoaderStatic.lib`, Microsoft's WebView2 loader from the WebView2 SDK. | The WebView2 SDK's licence. The crate does not include it, so it must be taken from the SDK version the crate bundles. |
+| `brotli-decompressor` 6.4.2 | Nothing: `scripts/dict_corpus/harness.c` is a test harness that is not compiled. | None. |
+| `walkdir` 2.5.1 | Nothing: `compare/nftw.c` is a comparison program that is not compiled. | None. |
+
+These reviews are recorded in `NATIVE_REVIEWED` in `scripts/licence_inventory.py`, keyed by crate name and version.
+
 ### Reproduce the check
 
 From the repository root, with Rust and Python 3.9 or later:
@@ -48,13 +62,13 @@ python scripts/licence_inventory.py
 python scripts/licence_inventory.py --check
 ```
 
-The first command prints the inventory as Markdown tables, with each licence and the packages under it. The second also exits with status 1 if any package has no licence, an unreadable licence, or one that is not on the allowed list. CI runs it on every pull request, so a new dependency under a licence not on the list fails the build.
+The first command prints the inventory as Markdown tables, with each licence and the packages under it. The second also exits with status 1 if a package has no licence, an unreadable licence, or one that is not on the allowed list. It also fails if a crate holds native code that has not been reviewed, including a reviewed crate at a new version. CI runs it on every pull request, so a new dependency of either kind fails the build until it is reviewed.
 
 For a package offered under several licences, such as "MIT OR Apache-2.0", the check records the one Convertit uses: a permissive one where offered, otherwise MPL-2.0.
 
 The allowed lists live in `scripts/licence_inventory.py`. Adding a licence to them is a decision for review, not a fix for a failing build.
 
-The check reads the licence each package declares in its metadata. It does not open licence files, and it cannot tell whether a declaration is wrong.
+The check reads the licence each package declares in its metadata. It does not open licence files, and it cannot tell whether a declaration is wrong. It finds native code by file type only: a person decides what is compiled and which notices it needs.
 
 ## 4. Engines
 
@@ -80,6 +94,7 @@ A Windows release, and every installer built for it, must include:
 1. Convertit's `LICENSE`.
 2. A third-party notices file with the copyright notice and full licence text of every crate and npm package listed by `scripts/licence_inventory.py` for the exact release commit.
 3. For each MPL-2.0 crate, where its source can be obtained.
-4. For each engine: its licence and notice texts, its exact version and checksum, and its source offer, as its section above requires.
+4. The extra notices for native code inside crates, listed under "Native code" above.
+5. For each engine: its licence and notice texts, its exact version and checksum, and its source offer, as its section above requires.
 
 Before tagging a release, run `python scripts/licence_inventory.py --check` on the release commit and confirm that every engine section above names the exact build being shipped. The beta (#28, #29) and 1.0 (#34) release issues depend on this.
