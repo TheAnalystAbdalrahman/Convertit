@@ -232,7 +232,7 @@ pub fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::pdf_info::test_pdf::{self, TempDir};
+    use crate::pdf_info::test_pdf::{self, TempDir, pages_of};
     use std::sync::atomic::AtomicBool;
 
     #[test]
@@ -272,36 +272,6 @@ mod tests {
             merge_args(&sources, Path::new(r"\\?\C:\docs\out.part.")),
             Err(PdfError::UnsupportedName)
         );
-    }
-
-    /// Each page's width and rotation in `path`, in page order, read with qpdf's JSON.
-    fn pages_of(engine: &PdfEngine, path: &Path) -> Vec<(f64, i64)> {
-        let args: Vec<OsString> = vec![
-            "--json".into(),
-            "--json-key=pages".into(),
-            "--json-key=qpdf".into(),
-            pdf_info::engine_path(path).unwrap().into(),
-        ];
-        let limits = Limits {
-            timeout: Duration::from_secs(30),
-            max_stdout: 16 * 1024 * 1024,
-            max_stderr: 1024 * 1024,
-        };
-        let output = engine_process::run_engine(&engine.qpdf(), &args, &limits).unwrap();
-        assert!(matches!(output.status.code(), Some(0 | 3)), "{output:?}");
-        let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-        let objects = &json["qpdf"][1];
-        json["pages"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|page| {
-                let key = format!("obj:{}", page["object"].as_str().unwrap());
-                let value = &objects[&key]["value"];
-                let width = value["/MediaBox"][2].as_f64().unwrap();
-                (width, value["/Rotate"].as_i64().unwrap_or(0))
-            })
-            .collect()
     }
 
     fn merge(

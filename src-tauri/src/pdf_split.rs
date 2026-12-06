@@ -264,7 +264,7 @@ pub fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::pdf_info::test_pdf::{self, TempDir};
+    use crate::pdf_info::test_pdf::{self, TempDir, pages_of};
 
     fn range(first: u32, last: Option<u32>) -> PageRange {
         PageRange { first, last }
@@ -377,12 +377,14 @@ mod tests {
         assert_eq!(output, temp.0.join("report ü pages 2-3.pdf"));
         assert_eq!(updates, vec![JobUpdate::Cutting, JobUpdate::Validating]);
         assert_eq!(pdf_info::page_count(&engine, &output).unwrap().pages, 2);
+        assert_eq!(pages_of(&engine, &output), [(202.0, 90), (203.0, 0)]);
 
         let (end, _) = split(&engine, &source, range(3, None));
         let JobEnd::Finished { output, .. } = end else {
             panic!("{end:?}")
         };
         assert_eq!(output, temp.0.join("report ü pages 3-4.pdf"));
+        assert_eq!(pages_of(&engine, &output), [(203.0, 0), (204.0, 0)]);
         // The same range again takes the next free name.
         let (end, _) = split(&engine, &source, range(2, Some(3)));
         let JobEnd::Finished { output, .. } = end else {
@@ -394,6 +396,7 @@ mod tests {
             panic!("{end:?}")
         };
         assert_eq!(output, temp.0.join("report ü page 4.pdf"));
+        assert_eq!(pages_of(&engine, &output), [(204.0, 0)]);
 
         let (end, updates) = split(&engine, &source, range(5, None));
         assert_eq!(
