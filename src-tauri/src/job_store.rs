@@ -159,12 +159,21 @@ pub struct Details {
 }
 
 /// What a job converts to: an audio preset, stored as its name as before images were
-/// supported, or an image format and quality, stored as an object.
+/// supported, an image format and quality, stored as an object, or a merge of several
+/// files (#30), stored as `"merge"`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum JobPreset {
     Media(Preset),
     Image(ImagePreset),
+    Merge(MergePreset),
+}
+
+/// The one way Convertit merges files: their streams copied one after another.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum MergePreset {
+    Merge,
 }
 
 impl From<Preset> for JobPreset {
@@ -185,6 +194,9 @@ impl From<ImagePreset> for JobPreset {
 pub struct JobRecord {
     pub id: String,
     pub source: Fingerprint,
+    /// The files a merge joins after `source`, in order. Empty for a conversion.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub also: Vec<Fingerprint>,
     pub preset: JobPreset,
     pub track: Option<u32>,
     pub state: JobState,
@@ -337,7 +349,25 @@ impl JobStore {
         preset: impl Into<JobPreset>,
         track: Option<u32>,
     ) -> Result<String, JobError> {
-        let preset = preset.into();
+        self.queue_job(source, Vec::new(), preset.into(), track)
+    }
+
+    /// Records a new queued merge of `source` and then `also`, in order, and returns its ID.
+    pub fn queue_merge(
+        &mut self,
+        source: Fingerprint,
+        also: Vec<Fingerprint>,
+    ) -> Result<String, JobError> {
+        self.queue_job(source, also, JobPreset::Merge(MergePreset::Merge), None)
+    }
+
+    fn queue_job(
+        &mut self,
+        source: Fingerprint,
+        also: Vec<Fingerprint>,
+        preset: JobPreset,
+        track: Option<u32>,
+    ) -> Result<String, JobError> {
         let now = now_ms();
         let id = (0..)
             .map(|n| format!("{now:013}-{n}"))
@@ -347,6 +377,7 @@ impl JobStore {
         jobs.push(JobRecord {
             id: id.clone(),
             source,
+            also,
             preset,
             track,
             state: JobState::Queued,
@@ -410,7 +441,7 @@ impl JobStore {
             .map_err(|error| JobError::Write(error.kind()))
     }
 
-    /// Queues a failed, cancelled or interrupted job again if its source is unchanged.
+    /// Queues a failed, cancelled or interrupted job again if its sources are unchanged.
     pub fn retry(&mut self, id: &str) -> Result<(), JobError> {
         let job = self.get(id).ok_or(JobError::UnknownJob)?;
         if !job.state.can_become(JobState::Queued) {
@@ -422,7 +453,9 @@ impl JobStore {
         if job.partial.is_some() {
             return Err(JobError::CleanupPending);
         }
-        job.source.check().map_err(JobError::SourceChanged)?;
+        for source in std::iter::once(&job.source).chain(&job.also) {
+            source.check().map_err(JobError::SourceChanged)?;
+        }
         self.change_state(id, JobState::Queued, |job| {
             job.message = None;
             job.output = None;
@@ -664,6 +697,49 @@ mod tests {
             JobPreset::Media(Preset::Mp3)
         );
         assert_eq!(store.get(&picture).unwrap().preset, image);
+        assert!(store.get(&picture).unwrap().also.is_empty());
+        assert!(!text.contains("also"), "{text}");
+    }
+
+    #[test]
+    fn merges_record_every_file_in_order_and_retry_checks_them_all() {
+        let merge = JobPreset::Merge(MergePreset::Merge);
+        assert_eq!(serde_json::to_string(&merge).unwrap(), r#""merge""#);
+        assert_eq!(
+            serde_json::from_str::<JobPreset>(r#""merge""#).unwrap(),
+            merge
+        );
+
+        let dir = Dir::new();
+        let (mut store, _) = dir.store();
+        let (a, b, c) = (
+            dir.source("a.m4a", "a"),
+            dir.source("b.m4a", "b"),
+            dir.source("c.m4a", "c"),
+        );
+        let id = store
+            .queue_merge(b.clone(), vec![a.clone(), c.clone(), a.clone()])
+            .unwrap();
+        drop(store);
+        let (mut store, _) = dir.store();
+        let job = store.get(&id).unwrap();
+        assert_eq!(job.preset, merge);
+        assert_eq!(job.source, b);
+        assert_eq!(job.also, [a.clone(), c.clone(), a.clone()]);
+        assert_eq!(job.track, None);
+
+        // Interrupted by the reopen; a later file that changed stops the retry.
+        fs::write(&c.path, "c, edited").unwrap();
+        let Err(JobError::SourceChanged(message)) = store.retry(&id) else {
+            panic!("a merge with an edited file was retried");
+        };
+        assert!(message.contains("c.m4a"), "{message}");
+        // Every file is checked, in order.
+        fs::remove_file(&a.path).unwrap();
+        let Err(JobError::SourceChanged(message)) = store.retry(&id) else {
+            panic!("a merge with a deleted file was retried");
+        };
+        assert!(message.contains("a.m4a"), "{message}");
     }
 
     #[test]

@@ -30,8 +30,10 @@ pub struct JobHistory {
 pub struct JobView {
     pub id: String,
     pub name: String,
-    /// An audio preset's name, or an image preset's format and quality.
+    /// An audio preset's name, an image preset's format and quality, or `"merge"`.
     pub preset: JobPreset,
+    /// How many files a merge joined after `name`; 0 for a conversion.
+    pub also: usize,
     pub state: JobState,
     pub updated_ms: u64,
     pub message: Option<String>,
@@ -47,6 +49,7 @@ impl JobView {
             id: job.id.clone(),
             name: file_name(&job.source.path),
             preset: job.preset,
+            also: job.also.len(),
             state: job.state,
             updated_ms: job.updated_ms,
             message: job.message.clone(),
@@ -511,6 +514,7 @@ mod tests {
             panic!("three jobs");
         };
         assert_eq!(done.name, "song ü.mp4");
+        assert_eq!(done.also, 0);
         assert_eq!(done.output.as_deref(), Some("song ü.mp3"));
         assert!(!done.can_retry);
         assert!(failed.can_retry);

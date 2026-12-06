@@ -48,7 +48,6 @@ pub enum JobUpdate {
         track: u32,
     },
     /// FFmpeg is about to merge the files.
-    #[cfg_attr(not(test), allow(dead_code))]
     Merging,
     Progress(Progress),
     /// FFmpeg finished; FFprobe is checking the output.
@@ -372,8 +371,6 @@ pub fn run_job(
 /// to the system temp folder and removed when the job ends. The result must have the first
 /// file's streams and the sources' total length before it is published; otherwise, and on
 /// cancellation, it is removed. `reserved` and `report` work as in [`run_job`].
-// The Merge page (#30) calls it next.
-#[cfg_attr(not(test), allow(dead_code))]
 pub fn run_join(
     engine: &Engine,
     sources: &[PathBuf],
@@ -536,10 +533,8 @@ pub fn run_join(
 }
 
 /// The concat list FFmpeg reads, in the system temp folder; removed when dropped.
-#[cfg_attr(not(test), allow(dead_code))]
 struct ListFile(PathBuf);
 
-#[cfg_attr(not(test), allow(dead_code))]
 impl ListFile {
     fn create(contents: &str) -> io::Result<Self> {
         use std::io::Write;
