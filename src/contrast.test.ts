@@ -5,11 +5,13 @@ import css from './styles.css?raw';
 interface Rule {
   selectors: string[];
   declarations: Map<string, string>;
+  order: number;
 }
 
 function rulesOf(text: string): Rule[] {
   const plain = text.replace(/\/\*[\s\S]*?\*\//g, '');
-  return [...plain.matchAll(/([^{}]+)\{([^{}]*)\}/g)].map(([, head, body]) => ({
+  return [...plain.matchAll(/([^{}]+)\{([^{}]*)\}/g)].map(([, head, body], order) => ({
+    order,
     selectors: head
       .split(',')
       .map((selector) => selector.trim())
@@ -95,7 +97,7 @@ function ratio(a: string, b: string): number {
  *   background set without a text colour.
  * Pseudo-elements hold no text here, so their colours are only checked to be readable.
  */
-function contrastProblems(text: string): string[] {
+function contrastProblems(text: string, classLists: string[][] = []): string[] {
   const rules = rulesOf(text);
   const properties = propertiesOf(rules);
   const problems: string[] = [];
@@ -103,17 +105,29 @@ function contrastProblems(text: string): string[] {
   const backgrounds = new Set<string>();
   const pairs: [string, string, string][] = [];
   const outlines: [string, string][] = [];
+  // Outlines in the text colour, resolved once the inherited text colours are known.
+  const currentOutlines: [string[], string][] = [];
+  const colourOf = (rule: Rule, name: string) => {
+    const value = rule.declarations.get(name);
+    return value === undefined ? [] : coloursIn(value, properties).filter((each) => each !== null);
+  };
   for (const rule of rules) {
     const where = rule.selectors.join(', ');
     const decorative = rule.selectors.every((selector) => selector.includes('::'));
-    const colour = (name: string) => {
-      const value = rule.declarations.get(name);
-      return value === undefined ? [] : coloursIn(value, properties).filter((each) => each !== null);
-    };
-    const foreground = colour('color');
-    const background = [...colour('background'), ...colour('background-color')];
+    const foreground = colourOf(rule, 'color');
+    const background = [...colourOf(rule, 'background'), ...colourOf(rule, 'background-color')];
     for (const name of ['outline', 'outline-color']) {
-      for (const each of colour(name)) outlines.push([each, where]);
+      const value = rule.declarations.get(name)?.toLowerCase();
+      if (value === undefined) continue;
+      const given = colourOf(rule, name);
+      given.forEach((each) => outlines.push([each, where]));
+      // currentColor, or a style with no colour, draws the outline in the text colour.
+      const styled =
+        name === 'outline' && /\b(solid|dashed|dotted|double|groove|ridge|inset|outset|auto)\b/.test(value);
+      const system = coloursIn(value, properties).includes(null);
+      if (value.includes('currentcolor') || (styled && given.length === 0 && !system)) {
+        currentOutlines.push([foreground, where]);
+      }
     }
     if (decorative) continue;
     // What the root sets, everything inherits.
@@ -127,6 +141,40 @@ function contrastProblems(text: string): string[] {
   }
   for (const front of texts)
     for (const back of backgrounds) pairs.push([front, back, 'text on an inherited background']);
+  for (const [own, where] of currentOutlines) {
+    for (const each of own.length > 0 ? own : texts) outlines.push([each, where]);
+  }
+  // Classes rendered together, such as `btn btn-quiet`, take each colour from the rule that wins
+  // the cascade among those matching them, in each state a rule names, such as `:disabled`.
+  for (const list of classLists) {
+    const matching = rules
+      .flatMap((rule) =>
+        rule.selectors.map((selector) => {
+          const parts = /^((?:\.[\w-]+)+)((?::[\w-]+|\[[^\]]+\])*)$/.exec(selector);
+          if (!parts) return null;
+          const classes = parts[1].slice(1).split('.');
+          if (!classes.every((name) => list.includes(name))) return null;
+          const states = parts[2].match(/:[\w-]+|\[[^\]]+\]/g) ?? [];
+          return { rule, state: states.join(''), specificity: classes.length + states.length };
+        }),
+      )
+      .filter((match) => match !== null);
+    for (const state of new Set(['', ...matching.map((match) => match.state)])) {
+      const applied = matching
+        .filter((match) => match.state === '' || match.state === state)
+        .sort((a, b) => a.specificity - b.specificity || a.rule.order - b.rule.order);
+      const last = (names: string[]) =>
+        applied.reduce<string[] | null>((found, { rule }) => {
+          const given = names.flatMap((name) => (rule.declarations.has(name) ? colourOf(rule, name) : []));
+          return given.length > 0 ? given : found;
+        }, null);
+      const front = last(['color']);
+      const back = last(['background', 'background-color']);
+      if (front === null && back === null) continue;
+      const where = `.${list.join('.')}${state}`;
+      for (const each of front ?? texts) for (const behind of back ?? backgrounds) pairs.push([each, behind, where]);
+    }
+  }
   for (const [front, back, where] of pairs) {
     const found = ratio(front, back);
     if (found < 4.5) problems.push(`${where}: text ${front} on ${back} is ${found.toFixed(2)}:1, below 4.5:1`);
@@ -142,11 +190,51 @@ function contrastProblems(text: string): string[] {
 
 const ROOT = ':root { --ink: #000; --sky: #dceeff; --blue: #4da2ff; color: var(--ink); background: var(--sky); }';
 
+/** The class lists the components render with more than one class, such as `btn btn-quiet`. */
+const CLASS_LISTS = [
+  ...new Set(
+    Object.values(import.meta.glob<string>('./**/*.tsx', { query: '?raw', import: 'default', eager: true })).flatMap(
+      (source) => [...source.matchAll(/className="([^"]+)"/g)].map(([, names]) => names.trim()),
+    ),
+  ),
+]
+  .map((names) => names.split(/\s+/))
+  .filter((names) => names.length > 1);
+
 test('the stylesheet meets WCAG AA contrast for text and focus rings', () => {
   const rules = rulesOf(css);
   assert.isAtLeast(rules.length, 50);
   assert.isTrue(rules.some((rule) => rule.declarations.has('outline')));
-  assert.deepEqual(contrastProblems(css), []);
+  assert.deepInclude(CLASS_LISTS, ['btn', 'btn-quiet']);
+  assert.deepEqual(contrastProblems(css, CLASS_LISTS), []);
+});
+
+test('classes rendered together are checked with the colours that win the cascade', () => {
+  const buttons = `${ROOT} .btn { color: #fff; background: #000; } .btn:disabled { color: #000; background: #e9e9e9; }`;
+  const quiet = '.btn-quiet { color: var(--ink); background: #fff; }';
+  assert.deepEqual(contrastProblems(`${buttons} ${quiet}`, [['btn', 'btn-quiet']]), []);
+  // Without its own text colour, a quiet button keeps .btn's white text on its white background.
+  assert.deepEqual(contrastProblems(`${buttons} .btn-quiet { background: #fff; }`, [['btn', 'btn-quiet']]), [
+    '.btn.btn-quiet: text #ffffff on #ffffff is 1.00:1, below 4.5:1',
+  ]);
+  // A state that wins the cascade is checked as its own pair.
+  assert.deepEqual(
+    contrastProblems(`${buttons} ${quiet} .btn:disabled { color: #999; }`, [['btn', 'btn-quiet']]).filter((problem) =>
+      problem.startsWith('.btn.btn-quiet:disabled'),
+    ),
+    ['.btn.btn-quiet:disabled: text #999999 on #e9e9e9 is 2.35:1, below 4.5:1'],
+  );
+});
+
+test('an outline in the text colour is checked in that colour', () => {
+  for (const outline of ['3px solid currentColor', '3px solid']) {
+    assert.deepEqual(contrastProblems(`${ROOT} .pill { color: #4da2ff; background: #000; outline: ${outline}; }`), [
+      '.pill: outline #4da2ff on #dceeff is 2.23:1, below 3:1',
+    ]);
+  }
+  // Without its own colour, it is checked in each inherited text colour.
+  assert.deepEqual(contrastProblems(`${ROOT} .zone:focus { outline: 3px solid currentColor; }`), []);
+  assert.deepEqual(contrastProblems(`${ROOT} .zone:focus { outline: none; }`), []);
 });
 
 test('an outline is checked whatever order its parts are written in', () => {
