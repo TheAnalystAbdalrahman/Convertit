@@ -13,6 +13,9 @@ use tauri_plugin_dialog::DialogExt;
 mod convert_job;
 mod engine_locator;
 mod engine_process;
+// Conversions record their jobs here, and recover them at startup, in the next PR (#18).
+#[cfg_attr(not(test), allow(dead_code))]
+mod job_store;
 mod media_convert;
 mod media_inspect;
 mod media_probe;

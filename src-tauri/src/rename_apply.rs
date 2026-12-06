@@ -185,7 +185,7 @@ impl JournalStore {
 /// Renames `from` over `to` and returns only once the rename is on disk, so a journal is
 /// never newer on disk than the renames it records, even after a power loss.
 #[cfg(windows)]
-fn replace_durably(from: &Path, to: &Path) -> io::Result<()> {
+pub(crate) fn replace_durably(from: &Path, to: &Path) -> io::Result<()> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Storage::FileSystem::{
         MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
@@ -213,7 +213,7 @@ fn replace_durably(from: &Path, to: &Path) -> io::Result<()> {
 }
 
 #[cfg(not(windows))]
-fn replace_durably(from: &Path, to: &Path) -> io::Result<()> {
+pub(crate) fn replace_durably(from: &Path, to: &Path) -> io::Result<()> {
     fs::rename(from, to)
 }
 
