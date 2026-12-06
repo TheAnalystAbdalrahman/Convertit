@@ -30,6 +30,9 @@ export function mergeAdvance(state: MergeState, event: ConvertEvent): MergeState
   if (state.stage !== 'running') return state;
   switch (event.kind) {
     case 'started':
+    case 'cutting':
+    case 'cutAt':
+      // A merge never reports these.
       return state;
     case 'merging':
       return { stage: 'running', step: 'merging', fraction: null };

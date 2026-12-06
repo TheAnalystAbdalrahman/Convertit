@@ -1,6 +1,6 @@
 import { assert, test } from 'vitest';
 import type { FileDetail } from './inspection';
-import { advance, blocker, type JobState, presetLabel, runningText } from './job';
+import { advance, blocker, clock, type JobState, presetLabel, runningText } from './job';
 
 const file = (audio: { index: number; codec: string | null }[]): FileDetail => ({
   summary: {
@@ -87,5 +87,27 @@ test('images take image formats, and media files take audio formats', () => {
   assert.strictEqual(presetLabel('m4aSmall'), 'M4A, 128 kbit/s');
   assert.strictEqual(presetLabel(webp), 'WebP, small size');
   assert.strictEqual(presetLabel('merge'), 'Merge');
+  const part = { startMs: 2_500, endMs: 4_500 };
+  assert.strictEqual(presetLabel({ part, cut: 'fast' }), 'Split 0:02.5 to 0:04.5, fast');
+  assert.strictEqual(
+    presetLabel({ part: { startMs: 0, endMs: 3_723_007 }, cut: { accurate: 'mp3Small' } }),
+    'Split 0:00 to 1:02:03.007, accurate, MP3, smaller',
+  );
   assert.strictEqual(presetLabel({ format: 'jpeg', quality: 'high' }), 'JPEG, high quality');
+});
+
+test('times read as Rust writes them', () => {
+  assert.strictEqual(clock(5_000), '0:05');
+  assert.strictEqual(clock(65_250), '1:05.25');
+  assert.strictEqual(clock(3_723_007), '1:02:03.007');
+});
+
+test('a retried cut reports cutting and keeps going past where it started', () => {
+  let state: JobState = { stage: 'starting', name: 'talk.mp4', fraction: null };
+  state = advance(state, { kind: 'cutting' });
+  assert.deepEqual(state, { stage: 'converting', name: 'talk.mp4', fraction: null });
+  state = advance(state, { kind: 'validating' });
+  assert.deepEqual(advance(state, { kind: 'cutAt', startMs: 2_000, endMs: 4_550 }), state);
+  state = advance(state, { kind: 'finished', name: 'talk 0m02.5s-0m04.5s.mp4' });
+  assert.strictEqual(state.stage, 'ended');
 });
