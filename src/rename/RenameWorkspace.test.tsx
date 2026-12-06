@@ -40,6 +40,7 @@ function preview(list: PreviewRow[], unlistedFolders = 0): Preview {
     rows: list,
     canApply: unlistedFolders === 0 && list.some((row) => row.status === 'ready'),
     unlistedFolders,
+    version: 4,
   };
 }
 
@@ -204,6 +205,7 @@ test('Rename files applies the previewed rules, then offers Undo', async () => {
   await act(async () => buttonNamed('Rename files')!.click());
   const applied = invoke.mock.calls.find((call) => call[0] === 'apply_renames')!;
   assert.deepEqual(applied[1].rules[0].kind, 'replace');
+  assert.strictEqual(applied[1].version, 4);
   assert.strictEqual(outcome(), 'Renamed 2 files. You can undo this.');
   assert.ok(buttonNamed('Undo last rename (2 files)'));
 });
@@ -230,11 +232,11 @@ test('Undo reports the files that kept their new names', async () => {
 
 test('what startup recovery did is shown once', async () => {
   backend({
-    rename_status: { undo: null, recovery: 'A rename was interrupted last time. Every file has its old name again.' },
+    rename_status: { undo: null, recovery: 'A rename or undo was interrupted last time.' },
   });
   act(() => root.render(<RenameWorkspace desktop />));
   await settle();
-  assert.strictEqual(outcome(), 'A rename was interrupted last time. Every file has its old name again.');
+  assert.strictEqual(outcome(), 'A rename or undo was interrupted last time.');
 });
 
 test('Rename files waits until the preview matches the rules', async () => {
@@ -251,4 +253,16 @@ test('Rename files waits until the preview matches the rules', async () => {
   assert.ok(buttonNamed('Rename files')!.disabled);
   await settle();
   assert.notOk(buttonNamed('Rename files')!.disabled);
+});
+
+test('Rename files is off while new files are being chosen', async () => {
+  backend({ rename_status: { undo: null, recovery: null } });
+  act(() => root.render(<RenameWorkspace desktop />));
+  await choose(preview(rows(2)));
+  assert.notOk(buttonNamed('Rename files')!.disabled);
+  invoke.mockImplementation((command: string) =>
+    command === 'choose_rename_files' ? new Promise(() => {}) : Promise.resolve(null),
+  );
+  await act(async () => buttonNamed('Choose files')!.click());
+  assert.ok(buttonNamed('Rename files')!.disabled);
 });

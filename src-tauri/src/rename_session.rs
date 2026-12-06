@@ -6,10 +6,11 @@
 //! builds the preview again from the same rules and files, so the page never names a path.
 
 use std::collections::BTreeMap;
-use std::fs;
+use std::fs::{self, File, OpenOptions};
+use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, MutexGuard};
 
 use serde::{Deserialize, Serialize};
 use tauri::Manager;
@@ -33,7 +34,9 @@ pub const MAX_FOLDER_ENTRIES: usize = 100_000;
 /// Files chosen for Rename. Separate from Convert's selection.
 #[derive(Default)]
 pub struct RenameSelection {
-    paths: Mutex<Vec<PathBuf>>,
+    /// The paths and their version, bumped whenever they change. A preview names the
+    /// version it was built for, and Rename files applies only to that version.
+    paths: Mutex<(Vec<PathBuf>, u64)>,
     picking: AtomicBool,
 }
 
@@ -48,52 +51,88 @@ impl Drop for Picking<'_> {
 
 impl RenameSelection {
     pub fn replace(&self, paths: Vec<PathBuf>) -> Result<(), String> {
-        *self
+        let mut current = self
             .paths
             .lock()
-            .map_err(|_| "The Rename selection could not be updated.".to_string())? = paths;
+            .map_err(|_| "The Rename selection could not be updated.".to_string())?;
+        *current = (paths, current.1.wrapping_add(1));
         Ok(())
     }
 
-    pub fn snapshot(&self) -> Result<Vec<PathBuf>, String> {
+    /// The chosen paths and their version.
+    pub fn snapshot(&self) -> Result<(Vec<PathBuf>, u64), String> {
         self.paths
             .lock()
-            .map(|paths| paths.clone())
+            .map(|current| current.clone())
             .map_err(|_| "The Rename selection could not be read.".to_string())
     }
 
     /// Follows the files to their new paths, unless another pick replaced them meanwhile.
-    fn follow(&self, moved: &[(PathBuf, PathBuf)]) {
-        if let Ok(mut paths) = self.paths.lock() {
-            for path in paths.iter_mut() {
+    fn follow(&self, version: u64, moved: &[(PathBuf, PathBuf)]) {
+        if let Ok(mut current) = self.paths.lock()
+            && current.1 == version
+        {
+            for path in current.0.iter_mut() {
                 if let Some((_, to)) = moved.iter().find(|(from, _)| from == path) {
                     *path = to.clone();
                 }
             }
+            current.1 = version.wrapping_add(1);
         }
     }
 }
 
-/// The rename journal, opened and recovered once at startup.
+/// The rename journal. One Convertit process at a time uses it: the first to open its lock
+/// file recovers any batch a crash interrupted, and keeps the lock until it exits.
 pub struct RenameJournal {
+    dir: PathBuf,
     store: JournalStore,
-    /// Held while a batch is applied or undone, so two never overlap.
-    busy: Mutex<()>,
-    /// What startup recovery did, told to the page once.
+    /// The open lock file once this process has the journal. Also held while a batch is
+    /// applied or undone, so two never overlap.
+    claim: Mutex<Option<File>>,
+    /// What recovery did, told to the page once.
     recovery: Mutex<Option<String>>,
 }
 
+const IN_USE: &str = "Another Convertit window is using Rename. Close it to rename files here.";
+
 impl RenameJournal {
-    /// Opens the journal folder and settles any batch a crash interrupted. Runs before the
-    /// window can rename anything.
+    /// Opens the journal folder and, unless another Convertit process has it, settles any
+    /// batch a crash interrupted. Runs before the window can rename anything.
     pub fn open(dir: PathBuf) -> Self {
-        let store = JournalStore::new(dir);
-        let report = rename_apply::recover(&store);
-        Self {
-            store,
-            busy: Mutex::new(()),
-            recovery: Mutex::new(recovery_text(&report)),
+        let journal = Self {
+            store: JournalStore::new(dir.clone()),
+            dir,
+            claim: Mutex::new(None),
+            recovery: Mutex::new(None),
+        };
+        // Released at once: the lock file stays open inside `claim`.
+        drop(journal.claim());
+        journal
+    }
+
+    /// Takes the journal for one operation. The first claim that gets the lock file runs
+    /// recovery, so a batch another process is still running is never rolled back.
+    fn claim(&self) -> Result<MutexGuard<'_, Option<File>>, String> {
+        let mut held = self.claim.try_lock().map_err(|_| BUSY_RENAMING)?;
+        if held.is_none() {
+            fs::create_dir_all(&self.dir).map_err(|_| IN_USE)?;
+            let lock = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                // No sharing: a second process cannot open it while this one holds it.
+                .share_mode(0)
+                .open(self.dir.join(".lock"))
+                .map_err(|_| IN_USE)?;
+            let report = rename_apply::recover(&self.store);
+            if let Ok(mut recovery) = self.recovery.lock() {
+                *recovery = recovery_text(&report);
+            }
+            *held = Some(lock);
         }
+        Ok(held)
     }
 }
 
@@ -108,14 +147,17 @@ fn recovery_text(report: &[Recovered]) -> Option<String> {
         .iter()
         .flat_map(|batch| batch.problems.iter().map(String::as_str))
         .collect();
+    // An interrupted rename goes back to the old names, an interrupted undo to the new ones.
     if problems.is_empty() {
         return Some(
-            "A rename was interrupted last time. Every file has its old name again.".into(),
+            "A rename or undo was interrupted last time. Every file has the name it had \
+             before that step."
+                .into(),
         );
     }
     let more = problems.len().saturating_sub(LISTED_PROBLEMS);
     let mut text = format!(
-        "A rename was interrupted last time and could not be fully put back. {}",
+        "A rename or undo was interrupted last time and could not be fully put back. {}",
         problems[..problems.len().min(LISTED_PROBLEMS)].join(" ")
     );
     if more > 0 {
@@ -242,6 +284,8 @@ pub struct PreviewOutput {
     pub can_apply: bool,
     /// Folders that could not be listed; their collisions with outside files are unknown.
     pub unlisted_folders: usize,
+    /// The version of the selection this preview describes; Rename files sends it back.
+    pub version: u64,
 }
 
 fn row_output(row: rename_preview::RowPreview) -> RowOutput {
@@ -317,6 +361,7 @@ pub fn preview_paths(rules: &[Rule], paths: &[PathBuf]) -> PreviewOutput {
         rows: rows.into_iter().map(row_output).collect(),
         can_apply,
         unlisted_folders,
+        version: 0,
     }
 }
 
@@ -385,6 +430,23 @@ fn apply_paths(
     Ok((applied.renamed, moved))
 }
 
+/// Applies `rules` to the selection if it is still at `version`, the one the page previewed,
+/// and follows the files to their new names.
+fn apply_selected(
+    store: &JournalStore,
+    selection: &RenameSelection,
+    rules: &[Rule],
+    version: u64,
+) -> Result<usize, String> {
+    let (paths, current) = selection.snapshot()?;
+    if current != version {
+        return Err("The chosen files changed. Check the preview again.".into());
+    }
+    let (renamed, moved) = apply_paths(store, rules, &paths)?;
+    selection.follow(version, &moved);
+    Ok(renamed)
+}
+
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RenameStatus {
@@ -403,6 +465,15 @@ pub fn rename_status(
     if window.label() != MAIN_WINDOW {
         return Err("Rename is only available in the main window.".into());
     }
+    // While this process renames, the claim is busy and the journal is its own to read.
+    if let Err(message) = journal.claim()
+        && message == IN_USE
+    {
+        return Ok(RenameStatus {
+            undo: None,
+            recovery: Some(message),
+        });
+    }
     let recovery = journal
         .recovery
         .lock()
@@ -414,11 +485,13 @@ pub fn rename_status(
     })
 }
 
-/// Checks the preview of `rules` again and renames the chosen files. Only names change.
+/// Checks the preview of `rules` again and renames the chosen files, if they are still the
+/// `version` the page previewed. Only names change.
 #[tauri::command]
 pub async fn apply_renames(
     window: tauri::WebviewWindow,
     rules: Vec<RuleInput>,
+    version: u64,
 ) -> Result<usize, String> {
     if window.label() != MAIN_WINDOW {
         return Err("Rename is only available in the main window.".into());
@@ -427,11 +500,13 @@ pub async fn apply_renames(
     let app = window.app_handle().clone();
     tauri::async_runtime::spawn_blocking(move || {
         let journal = app.state::<RenameJournal>();
-        let _busy = journal.busy.try_lock().map_err(|_| BUSY_RENAMING)?;
-        let selection = app.state::<RenameSelection>();
-        let (renamed, moved) = apply_paths(&journal.store, &rules, &selection.snapshot()?)?;
-        selection.follow(&moved);
-        Ok(renamed)
+        let _claim = journal.claim()?;
+        apply_selected(
+            &journal.store,
+            &app.state::<RenameSelection>(),
+            &rules,
+            version,
+        )
     })
     .await
     .map_err(|_| "The rename could not be run.".to_string())?
@@ -454,10 +529,12 @@ pub async fn undo_renames(window: tauri::WebviewWindow) -> Result<UndoOutput, St
     let app = window.app_handle().clone();
     tauri::async_runtime::spawn_blocking(move || {
         let journal = app.state::<RenameJournal>();
-        let _busy = journal.busy.try_lock().map_err(|_| BUSY_RENAMING)?;
+        let _claim = journal.claim()?;
         let batch = rename_apply::undoable(&journal.store).ok_or("There is no rename to undo.")?;
+        let selection = app.state::<RenameSelection>();
+        let (_, version) = selection.snapshot()?;
         let report = rename_apply::undo(&journal.store, &batch.batch)?;
-        app.state::<RenameSelection>().follow(&report.moved);
+        selection.follow(version, &report.moved);
         Ok(UndoOutput {
             restored: report.restored,
             skipped: report.skipped,
@@ -528,10 +605,13 @@ pub async fn preview_renames(
     selection: tauri::State<'_, RenameSelection>,
 ) -> Result<PreviewOutput, String> {
     let rules = to_rules(&rules)?;
-    let paths = selection.snapshot()?;
-    tauri::async_runtime::spawn_blocking(move || preview_paths(&rules, &paths))
-        .await
-        .map_err(|_| "The preview could not be built.".to_string())
+    let (paths, version) = selection.snapshot()?;
+    tauri::async_runtime::spawn_blocking(move || PreviewOutput {
+        version,
+        ..preview_paths(&rules, &paths)
+    })
+    .await
+    .map_err(|_| "The preview could not be built.".to_string())
 }
 
 #[cfg(test)]
@@ -671,10 +751,15 @@ mod tests {
         let selection = RenameSelection::default();
         selection.replace(paths.clone()).unwrap();
 
-        let (renamed, moved) = apply_paths(&store, &[Rule::Prefix("x-".into())], &paths).unwrap();
+        let (_, version) = selection.snapshot().unwrap();
+        let renamed =
+            apply_selected(&store, &selection, &[Rule::Prefix("x-".into())], version).unwrap();
         assert_eq!(renamed, 2);
-        selection.follow(&moved);
-        let now = selection.snapshot().unwrap();
+        let (now, after) = selection.snapshot().unwrap();
+        assert_ne!(
+            after, version,
+            "a preview of the old names no longer applies"
+        );
         let names: Vec<_> = now.iter().map(|path| path.file_name().unwrap()).collect();
         assert_eq!(names, ["x-a.txt", "x-b.txt"]);
         assert!(now.iter().all(|path| path.is_file()));
@@ -683,9 +768,49 @@ mod tests {
         let batch = rename_apply::undoable(&store).unwrap().batch;
         let report = rename_apply::undo(&store, &batch).unwrap();
         assert_eq!(report.restored, 2);
-        selection.follow(&report.moved);
-        assert_eq!(selection.snapshot().unwrap(), paths);
+        selection.follow(after, &report.moved);
+        assert_eq!(selection.snapshot().unwrap().0, paths);
         assert!(paths.iter().all(|path| path.is_file()));
+    }
+
+    #[test]
+    fn rename_files_applies_only_to_the_files_that_were_previewed() {
+        let tmp = TempDir::new();
+        let store = JournalStore::new(tmp.0.join("journal"));
+        let selection = RenameSelection::default();
+        selection.replace(vec![tmp.file("a.txt")]).unwrap();
+        let (_, previewed) = selection.snapshot().unwrap();
+        // A new pick lands while Rename files is on its way.
+        let newer = vec![tmp.file("b.txt")];
+        selection.replace(newer.clone()).unwrap();
+        let message = apply_selected(&store, &selection, &[Rule::Prefix("x-".into())], previewed)
+            .unwrap_err();
+        assert!(message.contains("chosen files changed"), "{message}");
+        assert!(newer[0].is_file() && tmp.0.join("a.txt").is_file());
+        assert!(rename_apply::undoable(&store).is_none());
+        // An undo that finishes after a new pick leaves the new selection alone.
+        let (_, current) = selection.snapshot().unwrap();
+        selection.follow(
+            previewed,
+            &[(newer[0].clone(), tmp.0.join("elsewhere.txt"))],
+        );
+        assert_eq!(selection.snapshot().unwrap(), (newer, current));
+    }
+
+    #[test]
+    fn one_process_at_a_time_uses_the_journal() {
+        let tmp = TempDir::new();
+        let dir = tmp.0.join("journal");
+        let first = RenameJournal::open(dir.clone());
+        // Another Convertit process opening the same folder neither recovers nor renames.
+        let second = RenameJournal::open(dir);
+        assert_eq!(second.claim().err().as_deref(), Some(IN_USE));
+        // The first process's own operations do not overlap either.
+        let held = first.claim().unwrap();
+        assert_eq!(first.claim().err().as_deref(), Some(BUSY_RENAMING));
+        drop(held);
+        drop(first);
+        assert!(second.claim().is_ok());
     }
 
     #[test]
@@ -716,7 +841,9 @@ mod tests {
             batch: "1".into(),
             problems: Vec::new(),
         }];
-        assert!(recovery_text(&clean).unwrap().contains("old name again"));
+        let text = recovery_text(&clean).unwrap();
+        assert!(text.contains("rename or undo"), "{text}");
+        assert!(text.contains("the name it had before that step"), "{text}");
         let stuck = [Recovered {
             batch: "1".into(),
             problems: (1..=5).map(|n| format!("Problem {n}.")).collect(),

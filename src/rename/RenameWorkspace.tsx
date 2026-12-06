@@ -356,12 +356,15 @@ export function RenameWorkspace({ desktop, visible = true }: { desktop: boolean;
   }
 
   async function applyRenames() {
-    if (busy || !previewRules) return;
+    if (busy || picking || !previewRules || !preview) return;
     setBusy('applying');
     setOutcome('Renaming…');
     setSkipped([]);
     try {
-      const renamed = await invoke<number>('apply_renames', { rules: previewRules });
+      const renamed = await invoke<number>('apply_renames', {
+        rules: previewRules,
+        version: preview.version,
+      });
       setOutcome(`Renamed ${files(renamed)}. You can undo this.`);
     } catch (error) {
       setOutcome(errorText(error, 'The files could not be renamed.'));
@@ -516,7 +519,9 @@ export function RenameWorkspace({ desktop, visible = true }: { desktop: boolean;
           <button
             type="button"
             className="btn"
-            disabled={!desktop || busy !== null || !preview?.canApply || previewRules !== rules}
+            disabled={
+              !desktop || picking || busy !== null || !preview?.canApply || previewRules !== rules
+            }
             onClick={() => void applyRenames()}
           >
             {busy === 'applying' ? 'Renaming…' : 'Rename files'}

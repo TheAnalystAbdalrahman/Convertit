@@ -63,6 +63,8 @@ export interface Preview {
   rows: PreviewRow[];
   canApply: boolean;
   unlistedFolders: number;
+  /** The version of the native selection this preview describes. */
+  version: number;
 }
 
 export const STATUS_LABELS: Record<RowStatus, string> = {
