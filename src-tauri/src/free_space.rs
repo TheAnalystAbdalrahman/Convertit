@@ -11,9 +11,18 @@ use std::path::Path;
 
 use crate::media_convert::Preset;
 
-/// Room left over after the estimate, for the container, the job history and other
-/// programs writing at the same time.
-pub const SPARE_BYTES: u64 = 32 * 1024 * 1024;
+/// The least room left over after the estimate, for the job history and other programs
+/// writing at the same time.
+const MIN_SPARE: u64 = 1024 * 1024;
+/// The most room asked for beyond the estimate.
+const MAX_SPARE: u64 = 32 * 1024 * 1024;
+
+/// Room left over after an estimate of `needed` bytes: a tenth of it, at least 1 MiB and at
+/// most 32 MiB, so a small output on a nearly full drive is not refused for room it does
+/// not need.
+fn spare(needed: u64) -> u64 {
+    (needed / 10).clamp(MIN_SPARE, MAX_SPARE)
+}
 
 /// The free space on the drive holding `dir` that this user may use, in bytes.
 #[cfg(windows)]
@@ -46,18 +55,16 @@ pub fn available(_dir: &Path) -> io::Result<u64> {
     Err(io::ErrorKind::Unsupported.into())
 }
 
-/// Whether `free` bytes leave room for `needed` plus [`SPARE_BYTES`]; the message says
-/// how much is needed and how much is free when they do not.
+/// Whether `free` bytes leave room for `needed` plus some to spare; the message says how
+/// much is needed and how much is free when they do not.
 pub fn check_room(needed: u64, free: u64) -> Result<(), String> {
-    if needed
-        .checked_add(SPARE_BYTES)
-        .is_some_and(|total| total <= free)
-    {
+    let total = needed.checked_add(spare(needed));
+    if total.is_some_and(|total| total <= free) {
         return Ok(());
     }
     Err(format!(
         "There is not enough free space on the drive. This needs about {}, and {} is free. Free up some space and try again.",
-        size(needed.saturating_add(SPARE_BYTES)),
+        size(total.unwrap_or(u64::MAX)),
         size(free)
     ))
 }
@@ -71,40 +78,28 @@ pub fn check(dir: &Path, needed: Option<u64>) -> Result<(), String> {
     }
 }
 
-/// The most an audio preset writes for `seconds` of audio from a source of `source_len`
-/// bytes: the highest bit rate its encoder settings reach, or the whole source for a
-/// copy. `None` when what it needs is unknown.
+/// The most an audio preset writes for `seconds` of audio: the highest bit rate its
+/// encoder settings reach. A copy of AAC audio with `channels` at `sample_rate` is bounded
+/// by AAC itself: a frame of 1,024 samples holds at most 6,144 bits a channel, so a
+/// channel never takes more than 6 bits a sample, whatever the rest of the file holds.
+/// `None` when what it needs is unknown, and the check is then skipped.
 pub fn audio_estimate(
     preset: Preset,
     seconds: Option<f64>,
-    source_len: Option<u64>,
+    channels: Option<u32>,
+    sample_rate: Option<u32>,
 ) -> Option<u64> {
-    let kbit_per_second = match preset {
+    let bits_per_second = match preset {
         // LAME's VBR quality 2 stays within MP3's 320 kbit/s ceiling.
-        Preset::Mp3 => 320.0,
+        Preset::Mp3 => 320_000.0,
         // Quality 6 averages about 115 kbit/s; its peaks stay well below 192.
-        Preset::Mp3Small => 192.0,
+        Preset::Mp3Small => 192_000.0,
         // A fixed 128 kbit/s, with room for the container.
-        Preset::M4aSmall => 160.0,
-        // A copy of one audio track is never larger than the file it comes from.
-        Preset::M4aCopy => return source_len,
+        Preset::M4aSmall => 160_000.0,
+        Preset::M4aCopy => 6.0 * f64::from(channels?) * f64::from(sample_rate?),
     };
     let seconds = seconds.filter(|seconds| seconds.is_finite() && *seconds >= 0.0)?;
-    Some((seconds * kbit_per_second * 1000.0 / 8.0).ceil() as u64)
-}
-
-/// The most a fast cut of `part_seconds` writes from a source of `source_len` bytes that
-/// lasts `source_seconds`: its share of the source, with a tenth more for a bit rate that
-/// varies along the file. `None` when what it needs is unknown.
-pub fn copy_estimate(
-    part_seconds: f64,
-    source_seconds: Option<f64>,
-    source_len: Option<u64>,
-) -> Option<u64> {
-    let total = source_seconds.filter(|seconds| seconds.is_finite() && *seconds > 0.0)?;
-    let share = (part_seconds / total).clamp(0.0, 1.0);
-    let bytes = source_len? as f64 * (share * 1.1).min(1.0);
-    Some(bytes.ceil() as u64)
+    Some((seconds * bits_per_second / 8.0).ceil() as u64)
 }
 
 /// A size as Windows Explorer shows it: "512 KB", "12.5 MB", "1.2 GB".
@@ -129,12 +124,19 @@ mod tests {
 
     #[test]
     fn room_is_checked_with_some_to_spare() {
-        assert_eq!(check_room(0, SPARE_BYTES), Ok(()));
-        assert_eq!(check_room(100, 100 + SPARE_BYTES), Ok(()));
+        let mb = 1024 * 1024;
+        // A tenth to spare, at least 1 MiB and at most 32 MiB.
+        assert_eq!(spare(0), mb);
+        assert_eq!(spare(100 * mb), 10 * mb);
+        assert_eq!(spare(10 * 1024 * mb), 32 * mb);
+        assert_eq!(check_room(0, mb), Ok(()));
+        assert_eq!(check_room(100, 100 + mb), Ok(()));
+        // A small output fits on a nearly full drive.
+        assert_eq!(check_room(mb, 16 * mb), Ok(()));
         assert_eq!(
-            check_room(1, SPARE_BYTES),
+            check_room(1, mb),
             Err(
-                "There is not enough free space on the drive. This needs about 32 MB, and 32 MB is free. Free up some space and try again."
+                "There is not enough free space on the drive. This needs about 1.0 MB, and 1.0 MB is free. Free up some space and try again."
                     .into()
             )
         );
@@ -162,36 +164,36 @@ mod tests {
     fn outputs_are_estimated_on_the_large_side() {
         // An hour of MP3 at up to 320 kbit/s.
         assert_eq!(
-            audio_estimate(Preset::Mp3, Some(3600.0), None),
+            audio_estimate(Preset::Mp3, Some(3600.0), None, None),
             Some(144_000_000)
         );
         assert_eq!(
-            audio_estimate(Preset::Mp3Small, Some(10.0), None),
+            audio_estimate(Preset::Mp3Small, Some(10.0), None, None),
             Some(240_000)
         );
         assert_eq!(
-            audio_estimate(Preset::M4aSmall, Some(10.0), None),
+            audio_estimate(Preset::M4aSmall, Some(10.0), None, None),
             Some(200_000)
         );
+        assert_eq!(audio_estimate(Preset::Mp3, None, None, None), None);
         assert_eq!(
-            audio_estimate(Preset::M4aCopy, Some(10.0), Some(5_000)),
-            Some(5_000)
+            audio_estimate(Preset::Mp3, Some(f64::NAN), None, None),
+            None
         );
-        assert_eq!(audio_estimate(Preset::Mp3, None, Some(5_000)), None);
-        assert_eq!(audio_estimate(Preset::Mp3, Some(f64::NAN), None), None);
-
+        // Copying ten seconds of stereo AAC at 48 kHz: at most 576 kbit/s, however large the
+        // video beside it.
         assert_eq!(
-            copy_estimate(30.0, Some(60.0), Some(1_000_000)),
-            Some(550_000)
+            audio_estimate(Preset::M4aCopy, Some(10.0), Some(2), Some(48_000)),
+            Some(720_000)
         );
-        // Never more than the whole source.
         assert_eq!(
-            copy_estimate(59.0, Some(60.0), Some(1_000_000)),
-            Some(1_000_000)
+            audio_estimate(Preset::M4aCopy, Some(10.0), None, Some(48_000)),
+            None
         );
-        assert_eq!(copy_estimate(30.0, None, Some(1_000_000)), None);
-        assert_eq!(copy_estimate(30.0, Some(0.0), Some(1_000_000)), None);
-        assert_eq!(copy_estimate(30.0, Some(60.0), None), None);
+        assert_eq!(
+            audio_estimate(Preset::M4aCopy, Some(10.0), Some(2), None),
+            None
+        );
     }
 
     #[test]
