@@ -10,16 +10,16 @@ use tauri::ipc::Channel;
 use tauri::{DragDropEvent, Manager, WindowEvent};
 use tauri_plugin_dialog::DialogExt;
 
-mod media_inspect;
-mod media_probe;
-mod output_path;
-mod rename_preview;
-mod rename_session;
 mod convert_job;
 mod engine_locator;
 mod engine_process;
 mod media_convert;
+mod media_inspect;
+mod media_probe;
 mod output_file;
+mod output_path;
+mod rename_preview;
+mod rename_session;
 
 const MAIN_WINDOW: &str = "main";
 const BUSY: &str = "Wait until the file dialog is closed and earlier files have been checked.";
