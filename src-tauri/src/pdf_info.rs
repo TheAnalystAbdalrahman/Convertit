@@ -27,7 +27,7 @@
 // The PDF tools (#21, #22, #26) are the first callers. Until they land, only tests use this.
 #![cfg_attr(not(test), allow(dead_code))]
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::io;
 use std::os::windows::ffi::OsStrExt;
@@ -66,6 +66,9 @@ pub enum PdfError {
     NotLocal,
     /// The path is too long for qpdf to open.
     PathTooLong,
+    /// A name in the path would mean something else without the verbatim prefix: it ends in
+    /// a dot or a space, or it is a device name such as `NUL`.
+    UnsupportedName,
     /// The PDF needs a password to open.
     PasswordRequired,
     /// The PDF uses a security handler or encryption revision qpdf does not support.
@@ -88,6 +91,9 @@ impl fmt::Display for PdfError {
             Self::NotLocal => f.write_str("Only files on a local drive can be read."),
             Self::PathTooLong => f.write_str(
                 "This file's path is too long for the PDF engine. Move it to a folder with a shorter path.",
+            ),
+            Self::UnsupportedName => f.write_str(
+                "The PDF engine cannot open this file because its name, or a folder's name, ends in a dot or a space or is reserved by Windows. Rename it and try again.",
             ),
             Self::PasswordRequired => {
                 f.write_str("This PDF is protected by a password, so Convertit cannot open it.")
@@ -117,9 +123,44 @@ impl fmt::Display for PdfError {
 
 impl std::error::Error for PdfError {}
 
+/// Windows' reserved device names, without the `COM`/`LPT` ones that [`is_device_name`]
+/// checks by pattern.
+const DEVICE_NAMES: [&str; 6] = ["CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"];
+
+/// Whether `stem`, a name without its extension, names a device in a plain path.
+fn is_device_name(stem: &str) -> bool {
+    let upper = stem.to_uppercase();
+    if DEVICE_NAMES.contains(&upper.as_str()) {
+        return true;
+    }
+    ["COM", "LPT"].iter().any(|port| {
+        upper.strip_prefix(port).is_some_and(|rest| {
+            let mut chars = rest.chars();
+            matches!(
+                (chars.next(), chars.next()),
+                (Some('0'..='9' | '¹' | '²' | '³'), None)
+            )
+        })
+    })
+}
+
+/// Whether a plain path still names `name` itself. Windows strips trailing dots and spaces
+/// from plain path components and reads device names, with or without an extension, as
+/// devices; a verbatim path does neither. Such a name is refused rather than changed.
+fn keeps_its_meaning(name: &OsStr) -> bool {
+    let name = name.to_string_lossy();
+    let stem = name
+        .split('.')
+        .next()
+        .unwrap_or_default()
+        .trim_end_matches(' ');
+    !name.ends_with(['.', ' ']) && !is_device_name(stem)
+}
+
 /// The form of `path` qpdf can open: a local drive path, verbatim prefix removed, shorter
 /// than [`MAX_ENGINE_PATH`]. It starts with a drive letter, never with `-` or `@`, so qpdf
-/// cannot read it as an option or an argument file.
+/// cannot read it as an option or an argument file. It names the same file as `path`: names
+/// that a plain path would change are refused.
 pub fn engine_path(path: &Path) -> Result<PathBuf, PdfError> {
     if !engine_locator::is_local_drive_path(path) {
         return Err(PdfError::NotLocal);
@@ -134,7 +175,8 @@ pub fn engine_path(path: &Path) -> Result<PathBuf, PdfError> {
                 _ => return Err(PdfError::NotLocal),
             },
             Component::RootDir => {}
-            Component::Normal(name) => plain.push(name),
+            Component::Normal(name) if keeps_its_meaning(name) => plain.push(name),
+            Component::Normal(_) => return Err(PdfError::UnsupportedName),
             _ => return Err(PdfError::NotLocal),
         }
     }
@@ -203,9 +245,13 @@ fn classify_error(stderr: &str) -> PdfError {
     if message == "invalid password" {
         return PdfError::PasswordRequired;
     }
-    // "unsupported encryption filter", "Unsupported /R or /V in encryption dictionary; ...",
-    // "unknown encryption filter for streams (...)" and the like.
-    if message.to_ascii_lowercase().contains("encryption") {
+    // "unsupported encryption filter", "Unsupported /R or /V in encryption dictionary; ..."
+    // and "unknown encryption filter for streams (...)". A dictionary that is merely
+    // incomplete, "some encryption dictionary parameters are missing ...", is damage.
+    let lower = message.to_ascii_lowercase();
+    if (lower.starts_with("unsupported ") && lower.contains("encryption"))
+        || lower.starts_with("unknown encryption filter")
+    {
         return PdfError::UnsupportedEncryption;
     }
     let no_header = stderr.lines().any(|line| {
@@ -331,6 +377,44 @@ mod tests {
     }
 
     #[test]
+    fn names_a_plain_path_would_change_are_refused() {
+        for bad in [
+            r"\\?\C:\docs\report.pdf.",
+            r"\\?\C:\docs\report.pdf ",
+            r"\\?\C:\docs.\report.pdf",
+            r"\\?\C:\docs \report.pdf",
+            r"\\?\C:\docs\NUL",
+            r"\\?\C:\docs\nul.pdf",
+            r"\\?\C:\docs\Con .pdf",
+            r"\\?\C:\aux\report.pdf",
+            r"\\?\C:\docs\com1.pdf",
+            r"\\?\C:\docs\LPT9.pdf",
+            r"\\?\C:\docs\com¹.pdf",
+            r"\\?\C:\docs\conout$.pdf",
+        ] {
+            assert_eq!(
+                engine_path(Path::new(bad)),
+                Err(PdfError::UnsupportedName),
+                "{bad}"
+            );
+        }
+        for good in [
+            r"C:\docs\.hidden.pdf",
+            r"C:\docs\console.pdf",
+            r"C:\docs\com10.pdf",
+            r"C:\docs\lpt.pdf",
+            r"C:\docs\a. b.pdf",
+            r"C:\docs\nulled\x.pdf",
+        ] {
+            assert_eq!(
+                engine_path(Path::new(good)),
+                Ok(PathBuf::from(good)),
+                "{good}"
+            );
+        }
+    }
+
+    #[test]
     fn page_counts_and_repairs_are_read() {
         assert_eq!(
             classify(Some(0), b"12\r\n", b""),
@@ -374,7 +458,7 @@ mod tests {
 
     #[test]
     fn errors_are_told_apart_by_the_message_after_the_path() {
-        let cases: [(&str, PdfError); 9] = [
+        let cases: [(&str, PdfError); 11] = [
             (
                 "qpdf: C:\\a.pdf (encryption dictionary, offset 266): unsupported encryption filter\n",
                 PdfError::UnsupportedEncryption,
@@ -382,6 +466,14 @@ mod tests {
             (
                 "qpdf: C:\\a.pdf (encryption dictionary, offset 285): Unsupported /R or /V in encryption dictionary; R = 9 (max 6), V = 9 (max 5)\n",
                 PdfError::UnsupportedEncryption,
+            ),
+            (
+                "qpdf: C:\\a.pdf: unknown encryption filter for streams (\"/FooCF\")\n",
+                PdfError::UnsupportedEncryption,
+            ),
+            (
+                "qpdf: C:\\a.pdf (encryption dictionary, offset 242): some encryption dictionary parameters are missing or the wrong type\n",
+                PdfError::Damaged,
             ),
             (
                 "qpdf: C:\\a.pdf: invalid password\n",
@@ -542,6 +634,10 @@ mod tests {
                 "<< /Filter /Standard /V 9 /R 9 /Length 40 /O <00> /U <00> /P -4 >>",
             ),
         );
+        let incomplete = write(
+            "incomplete.pdf",
+            &test_pdf::with_encryption("<< /Filter /Standard >>"),
+        );
         let verbatim = PathBuf::from(format!(r"\\?\{}", three.display()));
 
         let read = |path: &Path| page_count(&engine, path);
@@ -555,6 +651,7 @@ mod tests {
         assert_eq!(read(&verbatim), clean(3));
         assert_eq!(read(&handler), Err(PdfError::UnsupportedEncryption));
         assert_eq!(read(&revision), Err(PdfError::UnsupportedEncryption));
+        assert_eq!(read(&incomplete), Err(PdfError::Damaged));
         assert_eq!(
             read(&no_xref),
             Ok(PdfInfo {
