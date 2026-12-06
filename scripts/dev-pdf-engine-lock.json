@@ -1,0 +1,21 @@
+{
+  "purpose": "Development-only qpdf engine; distribution and notices are tracked in issue #9",
+  "source": {
+    "release": "https://github.com/qpdf/qpdf/releases/tag/v12.4.3",
+    "tag": "v12.4.3",
+    "asset": "qpdf-12.4.3-msvc64.zip"
+  },
+  "archive": {
+    "bytes": 28114690,
+    "sha256": "ca71e0cf021ba87613d791ac4c5ce735c10b6e21aee3ed1dae40a87f48cb7e30"
+  },
+  "version": "12.4.3",
+  "total_file_bytes": 8314432,
+  "files": [
+    {"name": "msvcp140.dll", "bytes": 652136, "sha256": "59d325227321d52b9a523ea401ce6787a5d59f78229a0ff3a6f124e5d3445685"},
+    {"name": "qpdf.exe", "bytes": 19456, "sha256": "7426cec9dcbbe47d828205c0ef8d2c67596e8dd52cf6295125cf627f94c98766"},
+    {"name": "qpdf30.dll", "bytes": 7415808, "sha256": "cbddc7c6535c196424165a4f33c1a89c104eb90d77911b8cfbb6ab46d36077e4"},
+    {"name": "vcruntime140.dll", "bytes": 176488, "sha256": "eb1ee979bf02324712346e5bdbfc59c785388bc50d18cc2688aae4b0734915a0"},
+    {"name": "vcruntime140_1.dll", "bytes": 50544, "sha256": "a14b4a42a2c6df04d6d53a8340816023d953406f7f3d94996c7cab30c414ff63"}
+  ]
+}

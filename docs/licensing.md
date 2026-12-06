@@ -83,9 +83,24 @@ The redistributable build is **not decided**. The development candidate, an LGPL
 - a reviewed build configuration: no `--enable-gpl` or `--enable-nonfree` unless the app's licensing is reconsidered;
 - a redistribution review against FFmpeg's legal guidance, plus a separate review of codec patents.
 
-### PDF engine (#9)
+### PDF engine: qpdf (#9)
 
-Not chosen yet; qpdf is the leading candidate. Before a release can include it, #9 must pin the version and record its licence, source and checksum. Its notice entry is then added to this section.
+qpdf is the PDF engine, as planned. The development pin is qpdf 12.4.3, the qpdf project's own Windows x64 build: see [fixtures/QPDF.md](../fixtures/QPDF.md) and `scripts/dev-pdf-engine-lock.json`. It is five files. Some third-party libraries are built into them:
+
+| Part | Licence | Notices a release must ship |
+|---|---|---|
+| qpdf: `qpdf.exe` and `qpdf30.dll` | Apache-2.0 | qpdf's copyright, as `qpdf --copyright` prints it, and the Apache-2.0 text. |
+| OpenSSL 3, built into `qpdf30.dll` | Apache-2.0 | OpenSSL's copyright and licence. |
+| zlib 1.4, built into `qpdf30.dll` | Zlib | zlib's notice. |
+| libjpeg-turbo 3.2.1, built into `qpdf30.dll` | IJG, BSD-3-Clause and Zlib | libjpeg-turbo's notices. |
+| Microsoft C++ runtime: `msvcp140.dll`, `vcruntime140.dll` and `vcruntime140_1.dll` | Microsoft's terms for Visual C++ redistributable files | Whatever those terms require. They allow the files to ship with an app. |
+
+None of these is copyleft, so no source offer is needed. The archive holds only qpdf's own licence page, not the notices of the libraries built into it.
+
+Before a release can include qpdf:
+- read each library's version and notices from the qpdf build for tag v12.4.3, and collect their texts;
+- confirm the Microsoft runtime terms for the Visual Studio version that built it;
+- bundle the five files into the installer and verify them there.
 
 ## 5. What a release must ship
 
