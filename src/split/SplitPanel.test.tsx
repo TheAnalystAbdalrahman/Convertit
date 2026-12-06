@@ -86,6 +86,7 @@ const hint = () => container.querySelector('.row .hint')?.textContent ?? null;
 const status = () => container.querySelector('.job-status')?.textContent;
 const results = () => [...container.querySelectorAll('.split-results li')].map((item) => item.textContent);
 const send = (event: BatchEvent) => act(() => sent!(event));
+const log = () => [...container.querySelectorAll('[role="log"] p')].map((item) => item.textContent);
 
 function type(input: HTMLInputElement | HTMLSelectElement, value: string) {
   act(() => {
@@ -141,6 +142,11 @@ test('cuts the parts typed, says where each fast cut runs, and can show each one
   assert.deepEqual(results(), [
     '0:00 to 0:02.5The part did not come out as expected.',
     '0:02.5 to 0:04.5Saved talk 0m02.5s-0m04.5s.mp4. It runs from 0:02 to 0:04.55.Show in folder',
+  ]);
+  // Each ending is read out once, in the order the parts ended.
+  assert.deepEqual(log(), [
+    'Part 2, 0:02.5 to 0:04.5: Saved talk 0m02.5s-0m04.5s.mp4. It runs from 0:02 to 0:04.55.',
+    'Part 1, 0:00 to 0:02.5: The part did not come out as expected.',
   ]);
   assert.equal(ended.mock.calls.length, 0);
   send({ kind: 'done', succeeded: 1, failed: 1, cancelled: 0 });
@@ -200,6 +206,20 @@ test('parts can be removed, and at most 20 added', () => {
   assert.equal(field('End').value, '7');
 });
 
+test('keyboard focus stays in the parts after Remove', () => {
+  respond(1);
+  render();
+  click('Add part');
+  click('Add part');
+  // The part now in that place, then the last part, then Add part once one part is left.
+  act(() => button('Remove part 2')!.focus());
+  click('Remove part 2');
+  assert.equal(document.activeElement, button('Remove part 2'));
+  click('Remove part 2');
+  assert.equal(document.activeElement, button('Add part'));
+  assert.equal(container.querySelectorAll('.split-parts li').length, 1);
+});
+
 test('a refused split says why, and a Cancel before Rust answers is sent once it does', async () => {
   invoke.mockImplementation(async (command: string) => {
     if (command === 'start_split') throw 'Splitting is only available in the main window.';
@@ -225,6 +245,7 @@ test('a refused split says why, and a Cancel before Rust answers is sent once it
   send({ kind: 'item', item: 0, event: { kind: 'cancelled', cleaned: true } });
   send({ kind: 'done', succeeded: 0, failed: 0, cancelled: 1 });
   assert.deepEqual(results(), ['0:00 to 0:05Cancelled. No output was kept.']);
+  assert.deepEqual(log(), ['Part 1, 0:00 to 0:05: Cancelled. No output was kept.']);
   assert.equal(status(), 'Done: 0 saved, 1 cancelled.');
 });
 

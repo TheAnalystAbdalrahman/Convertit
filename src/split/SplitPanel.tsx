@@ -1,5 +1,5 @@
 import { Channel, invoke } from '@tauri-apps/api/core';
-import { useEffect, useId, useRef, useState } from 'react';
+import { useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
 import { describeDetail, trackLabel, type FileDetail } from '../convert/inspection';
 import { clock, type AudioPreset, type CutMode } from '../convert/job';
 import { applyEvent, type BatchEvent, isActive } from '../convert/queue';
@@ -27,6 +27,8 @@ function errorText(error: unknown, fallback: string) {
 interface Run {
   name: string;
   rows: PartRow[];
+  /** The parts that have ended, in the order they ended, for screen readers. */
+  ended: number[];
   job: number | null;
   done: boolean;
 }
@@ -65,6 +67,10 @@ export function SplitPanel({
   const [fileIndex, setFileIndex] = useState(0);
   const [fields, setFields] = useState<Field[]>([{ key: 0, start: '0:00', end: '' }]);
   const keys = useRef(1);
+  const partList = useRef<HTMLOListElement>(null);
+  const addButton = useRef<HTMLButtonElement>(null);
+  // The place of a part just removed: focus goes to the Remove button now there.
+  const removed = useRef<number | null>(null);
   const [accurate, setAccurate] = useState(false);
   const [preset, setPreset] = useState<AudioPreset>('mp3');
   const [picked, setPicked] = useState<number | null>(null);
@@ -127,9 +133,21 @@ export function SplitPanel({
   }
 
   function removePart(at: number) {
+    removed.current = at;
     setFields((current) => current.filter((_, i) => i !== at));
     changed();
   }
+
+  // Keyboard focus stays in the list after Remove: on the part now in that place, or the
+  // last one, or Add part when the one part left cannot be removed.
+  useLayoutEffect(() => {
+    const at = removed.current;
+    removed.current = null;
+    if (at === null) return;
+    const rows = partList.current?.querySelectorAll('li') ?? [];
+    const remove = rows[Math.min(at, rows.length - 1)]?.querySelector('button');
+    (remove && !remove.disabled ? remove : addButton.current)?.focus();
+  }, [fields]);
 
   function update(current: number, change: (state: Run) => Run) {
     setBatch((state) => (state && current === run.current ? change(state) : state));
@@ -147,7 +165,7 @@ export function SplitPanel({
     setNotice('');
     setCancelling(false);
     setStopping(new Set());
-    setBatch({ name, rows, job: null, done: false });
+    setBatch({ name, rows, ended: [], job: null, done: false });
     const channel = new Channel<BatchEvent>((message) => {
       if (message.kind === 'done') {
         update(current, (state) => ({ ...state, done: true }));
@@ -155,14 +173,16 @@ export function SplitPanel({
         return;
       }
       const { item, event } = message;
-      update(current, (state) => ({
-        ...state,
-        rows: state.rows.map((row, at) => {
-          if (at !== item) return row;
-          if (event.kind === 'cutAt') return { ...row, cutAt: { startMs: event.startMs, endMs: event.endMs } };
-          return { ...row, row: applyEvent(row.row, event) };
-        }),
-      }));
+      update(current, (state) => {
+        const was = state.rows[item];
+        if (!was) return state;
+        const now =
+          event.kind === 'cutAt'
+            ? { ...was, cutAt: { startMs: event.startMs, endMs: event.endMs } }
+            : { ...was, row: applyEvent(was.row, event) };
+        const ended = was.row.outcome === null && now.row.outcome !== null ? [...state.ended, item] : state.ended;
+        return { ...state, rows: state.rows.map((row, at) => (at === item ? now : row)), ended };
+      });
     });
     const cut: CutMode = accurate ? { accurate: preset } : 'fast';
     const mine = { run: current, cancel: false };
@@ -331,7 +351,7 @@ export function SplitPanel({
           <p className="hint">
             {`Times are seconds, m:ss or h:mm:ss, such as 90, 1:05 or 1:05.5.${length === null ? '' : ` The file is ${clock(length)} long.`}`}
           </p>
-          <ol>
+          <ol ref={partList}>
             {fields.map((field, at) => (
               <li key={field.key}>
                 <span className="part-number">{`Part ${at + 1}`}</span>
@@ -341,6 +361,7 @@ export function SplitPanel({
                     type="text"
                     inputMode="decimal"
                     spellCheck={false}
+                    aria-label={`Part ${at + 1} start`}
                     value={field.start}
                     onChange={(event) => edit(at, { start: event.target.value })}
                   />
@@ -351,6 +372,7 @@ export function SplitPanel({
                     type="text"
                     inputMode="decimal"
                     spellCheck={false}
+                    aria-label={`Part ${at + 1} end`}
                     placeholder={length === null ? undefined : clock(length)}
                     value={field.end}
                     onChange={(event) => edit(at, { end: event.target.value })}
@@ -368,7 +390,13 @@ export function SplitPanel({
               </li>
             ))}
           </ol>
-          <button type="button" className="btn btn-quiet" disabled={fields.length >= MAX_PARTS} onClick={addPart}>
+          <button
+            type="button"
+            className="btn btn-quiet"
+            ref={addButton}
+            disabled={fields.length >= MAX_PARTS}
+            onClick={addPart}
+          >
             Add part
           </button>
         </fieldset>
@@ -431,6 +459,12 @@ export function SplitPanel({
       <p role="status" className="job-status">
         {batch ? splitStatus(batch.rows, batch.done) : ''}
       </p>
+      {/* Each part's ending is read out once, with where a fast cut really runs. */}
+      <div role="log" className="visually-hidden">
+        {batch?.ended.map((item) => (
+          <p key={item}>{`Part ${item + 1}, ${rangeText(batch.rows[item].part)}: ${partStatus(batch.rows[item])}`}</p>
+        ))}
+      </div>
       <p role="alert" className="warning" hidden={!notice}>
         {notice}
       </p>
