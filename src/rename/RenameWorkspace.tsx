@@ -376,7 +376,7 @@ export function RenameWorkspace({ desktop, visible = true }: { desktop: boolean;
   }
 
   async function undoRenames() {
-    if (busy) return;
+    if (busy || picking) return;
     setBusy('undoing');
     setOutcome('Putting the old names back…');
     setSkipped([]);
@@ -530,7 +530,7 @@ export function RenameWorkspace({ desktop, visible = true }: { desktop: boolean;
             <button
               type="button"
               className="btn btn-quiet"
-              disabled={busy !== null}
+              disabled={busy !== null || picking}
               onClick={() => void undoRenames()}
             >
               {busy === 'undoing' ? 'Undoing…' : `Undo last rename (${files(undoCount)})`}

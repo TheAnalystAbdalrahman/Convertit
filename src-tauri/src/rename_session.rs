@@ -111,6 +111,20 @@ impl RenameJournal {
         journal
     }
 
+    /// Replaces the selection once no rename or undo runs in this process, so an operation
+    /// always follows the files of the selection it started with.
+    fn replace_selection(
+        &self,
+        selection: &RenameSelection,
+        paths: Vec<PathBuf>,
+    ) -> Result<(), String> {
+        let _idle = self
+            .claim
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        selection.replace(paths)
+    }
+
     /// Takes the journal for one operation. The first claim that gets the lock file runs
     /// recovery, so a batch another process is still running is never rolled back.
     fn claim(&self) -> Result<MutexGuard<'_, Option<File>>, String> {
@@ -592,7 +606,14 @@ pub async fn choose_rename_files(
         Some(Ok(accepted)) => {
             let count = accepted.paths.len();
             let skipped = accepted.skipped.summary();
-            selection.replace(accepted.paths)?;
+            let app = window.app_handle().clone();
+            // Waits off the event loop for a running rename or undo to finish.
+            tauri::async_runtime::spawn_blocking(move || {
+                app.state::<RenameJournal>()
+                    .replace_selection(&app.state::<RenameSelection>(), accepted.paths)
+            })
+            .await
+            .map_err(|_| "The Rename selection could not be updated.".to_string())??;
             Ok(RenamePick::Chosen { count, skipped })
         }
     }
@@ -795,6 +816,41 @@ mod tests {
             &[(newer[0].clone(), tmp.0.join("elsewhere.txt"))],
         );
         assert_eq!(selection.snapshot().unwrap(), (newer, current));
+    }
+
+    #[test]
+    fn a_new_pick_waits_for_a_running_undo_to_follow_its_files() {
+        let tmp = TempDir::new();
+        let journal = RenameJournal::open(tmp.0.join("journal"));
+        let selection = RenameSelection::default();
+        let a = tmp.file("a.txt");
+        let b = tmp.file("b.txt");
+        selection.replace(vec![a.clone(), b.clone()]).unwrap();
+        let (_, version) = selection.snapshot().unwrap();
+        let rules = [Rule::Replace {
+            find: "a".into(),
+            replace: "c".into(),
+            case_sensitive: true,
+        }];
+        apply_selected(&journal.store, &selection, &rules, version).unwrap();
+        let renamed = selection.snapshot().unwrap().0;
+
+        std::thread::scope(|scope| {
+            // An undo is running: it holds the claim from its snapshot to its follow.
+            let claim = journal.claim().unwrap();
+            let (_, version) = selection.snapshot().unwrap();
+            let picked = scope.spawn(|| journal.replace_selection(&selection, vec![b.clone()]));
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            assert!(!picked.is_finished(), "the pick waits for the undo");
+            let batch = rename_apply::undoable(&journal.store).unwrap().batch;
+            let report = rename_apply::undo(&journal.store, &batch).unwrap();
+            selection.follow(version, &report.moved);
+            assert_eq!(selection.snapshot().unwrap().0, [a.clone(), b.clone()]);
+            drop(claim);
+            picked.join().unwrap().unwrap();
+        });
+        assert_ne!(renamed[0], a);
+        assert_eq!(selection.snapshot().unwrap().0, [b]);
     }
 
     #[test]

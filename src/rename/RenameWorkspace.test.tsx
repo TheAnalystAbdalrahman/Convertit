@@ -266,3 +266,15 @@ test('Rename files is off while new files are being chosen', async () => {
   await act(async () => buttonNamed('Choose files')!.click());
   assert.ok(buttonNamed('Rename files')!.disabled);
 });
+
+test('Undo is off while new files are being chosen', async () => {
+  backend({ rename_status: { undo: 2, recovery: null } });
+  act(() => root.render(<RenameWorkspace desktop />));
+  await settle();
+  assert.notOk(buttonNamed('Undo last rename (2 files)')!.disabled);
+  invoke.mockImplementation((command: string) =>
+    command === 'choose_rename_files' ? new Promise(() => {}) : Promise.resolve(null),
+  );
+  await act(async () => buttonNamed('Choose files')!.click());
+  assert.ok(buttonNamed('Undo last rename (2 files)')!.disabled);
+});
