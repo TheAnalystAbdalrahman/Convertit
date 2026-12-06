@@ -2,6 +2,7 @@ import { Channel, invoke, isTauri } from '@tauri-apps/api/core';
 import { StrictMode, useCallback, useEffect, useRef, useState } from 'react';
 import { flushSync } from 'react-dom';
 import { createRoot } from 'react-dom/client';
+import { CompressPanel } from './compress/CompressPanel';
 import { ConvertPanel } from './convert/ConvertPanel';
 import { JobHistory } from './convert/JobHistory';
 import { describeDetail, detailOf, type FileDetail, type InspectUpdate } from './convert/inspection';
@@ -43,7 +44,7 @@ type PickOutcome =
   | { kind: 'cancelled' | 'stale' };
 
 const IGNORED_DROP =
-  'Dropped files were ignored. Files can only be dropped in Convert, Merge or Split, and the chosen files are unchanged.';
+  'Dropped files were ignored. Files can only be dropped in Convert, Compress, Merge or Split, and the chosen files are unchanged.';
 
 const ACTIVATE_FAILED =
   'Could not enable dropping or choosing files. Switch tools and back to try again.';
@@ -51,13 +52,15 @@ const LEAVE_FAILED =
   'Could not leave this tool safely, so it is still showing. Try again, or restart Convertit.';
 
 /** The tools that share the chosen files; other tools have their own. */
-type InputTool = 'convert' | 'merge' | 'split';
+type InputTool = 'convert' | 'compress' | 'merge' | 'split';
 
 /** The tool's name when it shares the chosen files, or `null`. */
 function inputTool(tool: Tool): InputTool | null {
   switch (tool.name) {
     case 'Convert':
       return 'convert';
+    case 'Compress':
+      return 'compress';
     case 'Merge':
       return 'merge';
     case 'Split':
@@ -73,6 +76,7 @@ function usesInputs(tool: Tool) {
 
 const DROP_HINTS: Record<InputTool, string> = {
   convert: 'Drop MP4, M4A or WAV files, or JPEG, PNG or WebP images, here, or',
+  compress: 'Drop the PDF files to compress here, or',
   merge: 'Drop the MP4, M4A, WAV or PDF files to merge here, or',
   split: 'Drop the MP4, M4A, WAV or PDF file to split here, or',
 };
@@ -295,6 +299,17 @@ function InputPicker({
           onEnded={onJobEnded}
         />
       </div>
+      <div hidden={tool !== 'compress'}>
+        <CompressPanel
+          desktop={desktop}
+          selection={selection}
+          generation={generation}
+          names={names}
+          details={details}
+          unreadable={unreadable}
+          onEnded={onJobEnded}
+        />
+      </div>
       <div hidden={tool !== 'merge'}>
         <MergePanel
           desktop={desktop}
@@ -340,6 +355,7 @@ function App() {
   const transitionRef = useRef(desktop);
   const [transitioning, setTransitioning] = useState(desktop);
   const isConvert = active.name === 'Convert';
+  const isCompress = active.name === 'Compress';
   const isMerge = active.name === 'Merge';
   const isSplit = active.name === 'Split';
   const hasInputs = usesInputs(active);
@@ -382,7 +398,7 @@ function App() {
     // Ignore clicks while Rust has not answered, so invokes can never arrive out of order.
     if (transitionRef.current || tool === active) return;
     const entering = usesInputs(tool);
-    // Rust accepts drops in Convert, Merge and Split, so moving between them changes nothing there.
+    // Rust accepts drops in Convert, Compress, Merge and Split, so moving between them changes nothing there.
     if (!desktop || hasInputs === entering) {
       setActive(tool);
       setDropNotice('');
@@ -406,7 +422,7 @@ function App() {
       }
       return;
     }
-    // Leaving Convert, Merge or Split: only show the other tool once Rust has stopped accepting drops.
+    // Leaving Convert, Compress, Merge or Split: only show the other tool once Rust has stopped accepting drops.
     // On failure stay (picker disabled) so a drop can't land behind another tool.
     try {
       await invoke('set_input_workspace', { convert: false });
@@ -495,11 +511,13 @@ function App() {
           <p className="note">
             {isConvert
               ? 'Converted files are saved next to the originals, which are never changed.'
-              : isMerge
-                ? 'The merged file is saved next to the first file. The originals are never changed.'
-                : isSplit
-                  ? 'Each part is saved next to the original, which is never changed.'
-                  : 'Not available in this build. Convertit does not open, change or save any files yet.'}
+              : isCompress
+                ? 'Smaller copies are saved next to the originals, which are never changed.'
+                : isMerge
+                  ? 'The merged file is saved next to the first file. The originals are never changed.'
+                  : isSplit
+                    ? 'Each part is saved next to the original, which is never changed.'
+                    : 'Not available in this build. Convertit does not open, change or save any files yet.'}
           </p>
         )}
       </main>
