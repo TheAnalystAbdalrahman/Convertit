@@ -21,21 +21,25 @@ pub enum Preset {
     Mp3,
     /// The selected AAC track copied into M4A without re-encoding.
     M4aCopy,
+    /// A smaller MP3: LAME VBR quality 6 (about 115 kbit/s for stereo).
+    Mp3Small,
+    /// M4A with AAC re-encoded at a fixed 128 kbit/s.
+    M4aSmall,
 }
 
 impl Preset {
     pub fn extension(self) -> &'static str {
         match self {
-            Self::Mp3 => "mp3",
-            Self::M4aCopy => "m4a",
+            Self::Mp3 | Self::Mp3Small => "mp3",
+            Self::M4aCopy | Self::M4aSmall => "m4a",
         }
     }
 
     /// The codec FFprobe reports for the output's one audio stream.
     fn output_codec(self) -> &'static str {
         match self {
-            Self::Mp3 => "mp3",
-            Self::M4aCopy => "aac",
+            Self::Mp3 | Self::Mp3Small => "mp3",
+            Self::M4aCopy | Self::M4aSmall => "aac",
         }
     }
 
@@ -43,8 +47,8 @@ impl Preset {
     /// supports mono and stereo only, so FFmpeg downmixes anything wider to stereo.
     fn output_channels(self, channels: u32) -> u32 {
         match self {
-            Self::Mp3 => channels.min(2),
-            Self::M4aCopy => channels,
+            Self::Mp3 | Self::Mp3Small => channels.min(2),
+            Self::M4aCopy | Self::M4aSmall => channels,
         }
     }
 }
@@ -142,6 +146,8 @@ pub fn ffmpeg_args(
     let codec: &[&str] = match preset {
         Preset::Mp3 => &["-c:a", "libmp3lame", "-q:a", "2", "-f", "mp3"],
         Preset::M4aCopy => &["-c:a", "copy", "-f", "ipod"],
+        Preset::Mp3Small => &["-c:a", "libmp3lame", "-q:a", "6", "-f", "mp3"],
+        Preset::M4aSmall => &["-c:a", "aac", "-b:a", "128k", "-f", "ipod"],
     };
     let common = [
         "-map",
@@ -428,6 +434,9 @@ mod tests {
             })
         );
         assert_eq!(check_compatible(Preset::Mp3, &two.streams[2]), Ok(()));
+        // Re-encoding presets take any audio codec.
+        assert_eq!(check_compatible(Preset::M4aSmall, &two.streams[2]), Ok(()));
+        assert_eq!(check_compatible(Preset::Mp3Small, &two.streams[2]), Ok(()));
     }
 
     #[test]
@@ -460,6 +469,30 @@ mod tests {
             .collect();
         assert!(text.windows(2).any(|w| w == ["-c:a", "copy"]));
         assert!(text.windows(2).any(|w| w == ["-f", "ipod"]));
+
+        // The smaller presets re-encode at a lower, fixed quality.
+        let codec = |preset| -> Vec<String> {
+            let args = ffmpeg_args(preset, &input, 1, &output).unwrap();
+            let text: Vec<_> = args
+                .iter()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect();
+            let from = text.iter().position(|a| a == "-c:a").unwrap();
+            text[from..text.len() - 2].to_vec()
+        };
+        assert_eq!(
+            codec(Preset::Mp3Small),
+            ["-c:a", "libmp3lame", "-q:a", "6", "-f", "mp3"]
+        );
+        assert_eq!(
+            codec(Preset::M4aSmall),
+            ["-c:a", "aac", "-b:a", "128k", "-f", "ipod"]
+        );
+        assert_eq!(Preset::M4aSmall.extension(), "m4a");
+        assert_eq!(
+            serde_json::to_value(Preset::Mp3Small).unwrap(),
+            serde_json::json!("mp3Small")
+        );
 
         assert_eq!(
             ffmpeg_args(Preset::Mp3, Path::new("in.mp4"), 1, &output),

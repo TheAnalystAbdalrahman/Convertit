@@ -55,9 +55,11 @@ pub enum JobUpdate {
     rename_all_fields = "camelCase"
 )]
 pub enum JobEnd {
-    /// The checked output, under its final name.
+    /// The checked output, under its final name. `larger` says it takes more space than
+    /// the source, which can happen when a source is already small.
     Finished {
         output: PathBuf,
+        larger: bool,
     },
     /// `cleaned` is false if the temporary output could not be removed.
     Cancelled {
@@ -333,7 +335,13 @@ pub fn run_job(
     let mut planner = OutputPlanner::new(dir, existing_names(dir));
     let candidates = std::iter::from_fn(|| planner.plan(source, preset.extension()).ok());
     match reserved.publish_first_free(candidates) {
-        Ok(output) => JobEnd::Finished { output },
+        Ok(output) => {
+            let larger = matches!(
+                (fs::metadata(&output), fs::metadata(source)),
+                (Ok(made), Ok(original)) if made.len() > original.len()
+            );
+            JobEnd::Finished { output, larger }
+        }
         // A failed publication removes the reserved file when it can prove the file is its
         // own; after these two errors it cannot, so the file stays.
         Err(error) => JobEnd::Failed {
@@ -675,7 +683,7 @@ mod tests {
         let mut outputs: Vec<PathBuf> = ends
             .iter()
             .filter_map(|end| match end {
-                JobEnd::Finished { output } => Some(output.clone()),
+                JobEnd::Finished { output, .. } => Some(output.clone()),
                 _ => None,
             })
             .collect();
@@ -703,6 +711,92 @@ mod tests {
         assert_eq!(after, before);
     }
 
+    /// Makes `seconds` of pink noise at `output` with FFmpeg, using `codec_args`.
+    fn noise(engine: &Engine, output: &Path, seconds: u32, codec_args: &[&str]) {
+        let source =
+            format!("anoisesrc=color=pink:amplitude=0.3:sample_rate=44100:duration={seconds}");
+        let made = Command::new(engine.ffmpeg())
+            .args([
+                "-hide_banner",
+                "-v",
+                "error",
+                "-nostdin",
+                "-f",
+                "lavfi",
+                "-i",
+            ])
+            .arg(&source)
+            .args(["-ac", "2"])
+            .args(codec_args)
+            .arg(output)
+            .status()
+            .unwrap();
+        assert!(made.success());
+    }
+
+    /// Whether FFmpeg decodes all of `path` without an error, as a player would.
+    fn plays(engine: &Engine, path: &Path) -> bool {
+        Command::new(engine.ffmpeg())
+            .args(["-hide_banner", "-v", "error", "-nostdin", "-xerror", "-i"])
+            .arg(path)
+            .args(["-f", "null", "-"])
+            .status()
+            .unwrap()
+            .success()
+    }
+
+    /// #25: every audio preset makes a playable file of the source's length from WAV, MP4
+    /// and M4A sources, the smaller MP3 is smaller, and a result that ends up larger than
+    /// its source says so.
+    #[test]
+    fn audio_presets_compress_and_report_a_larger_result() {
+        let Some((engine, corpus)) = setup() else {
+            return;
+        };
+        let tmp = TempDir::new("compress");
+        let wav = tmp.0.join("noise.wav");
+        noise(&engine, &wav, 20, &["-c:a", "pcm_s16le"]);
+        let mp4 = tmp.0.join("clip.mp4");
+        fs::copy(corpus.join("one_aac.mp4"), &mp4).unwrap();
+        // Already small: AAC at 32 kbit/s.
+        let small = tmp.0.join("small.m4a");
+        noise(&engine, &small, 20, &["-c:a", "aac", "-b:a", "32k"]);
+        let idle = AtomicBool::new(false);
+        let size = |path: &Path| fs::metadata(path).unwrap().len();
+
+        let mut sizes = Vec::new();
+        for preset in [Preset::Mp3, Preset::Mp3Small, Preset::M4aSmall] {
+            for source in [&wav, &mp4] {
+                let (end, _) = convert(&engine, source, preset, None, &idle);
+                let JobEnd::Finished { output, larger } = end else {
+                    panic!("{preset:?} of {source:?}: {end:?}");
+                };
+                // The corpus MP4 is tiny, so some results are larger: the flag must say so.
+                assert_eq!(larger, size(&output) > size(source), "{output:?}");
+                assert!(plays(&engine, &output), "{output:?}");
+                if source == &wav {
+                    sizes.push(size(&output));
+                }
+            }
+        }
+        // Every preset is far smaller than WAV, and the smaller MP3 beats the standard one.
+        // AAC at a fixed 128 kbit/s is not always smaller than VBR MP3, so no claim is made.
+        assert!(sizes.iter().all(|&made| made < size(&wav) / 4), "{sizes:?}");
+        assert!(sizes[1] < sizes[0], "{sizes:?}");
+
+        let (end, _) = convert(&engine, &small, Preset::Mp3, None, &idle);
+        let JobEnd::Finished { output, larger } = end else {
+            panic!("{end:?}");
+        };
+        assert!(
+            larger,
+            "{} is not larger than {}",
+            size(&output),
+            size(&small)
+        );
+        assert!(plays(&engine, &output));
+    }
+
     #[test]
     fn converts_the_corpus_and_keeps_sources() {
         let Some((engine, corpus)) = setup() else {
@@ -721,7 +815,8 @@ mod tests {
         assert_eq!(
             end,
             JobEnd::Finished {
-                output: tmp.0.join("one_aac.mp3")
+                output: tmp.0.join("one_aac.mp3"),
+                larger: false,
             }
         );
         assert!(matches!(updates.first(), Some(JobUpdate::Started { .. })));
@@ -737,7 +832,8 @@ mod tests {
         assert_eq!(
             end,
             JobEnd::Finished {
-                output: tmp.0.join("one_aac (1).mp3")
+                output: tmp.0.join("one_aac (1).mp3"),
+                larger: false,
             }
         );
 

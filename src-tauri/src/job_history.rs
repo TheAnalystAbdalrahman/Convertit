@@ -145,7 +145,7 @@ impl JobHistory {
 /// when the job removed or published it.
 pub fn ending(end: &JobEnd) -> (JobState, Details) {
     match end {
-        JobEnd::Finished { output } => (
+        JobEnd::Finished { output, .. } => (
             JobState::Succeeded,
             Details {
                 output: Some(output.clone()),
@@ -535,6 +535,7 @@ mod tests {
         let output = PathBuf::from(r"C:\music\a.mp3");
         let (state, details) = ending(&JobEnd::Finished {
             output: output.clone(),
+            larger: false,
         });
         assert_eq!(state, JobState::Succeeded);
         assert_eq!(details.output, Some(output));
