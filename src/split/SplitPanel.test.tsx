@@ -2,6 +2,7 @@
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, assert, beforeEach, test, vi } from 'vitest';
+import { axeProblems } from '../testing/axe';
 import type { FileDetail } from '../convert/inspection';
 import type { BatchEvent } from '../convert/queue';
 
@@ -31,7 +32,9 @@ beforeEach(() => {
   sent = null;
 });
 
-afterEach(() => {
+afterEach(async () => {
+  // Whatever state a test ends in, axe-core finds nothing wrong with it.
+  assert.deepEqual(await axeProblems(container), []);
   act(() => root.unmount());
   container.remove();
 });
