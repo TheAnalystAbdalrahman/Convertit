@@ -3,6 +3,7 @@ name = "convertit"
 version = "0.1.0"
 description = "Offline desktop file toolkit"
 edition = "2024"
+license = "MIT"
 publish = false
 
 [build-dependencies]
