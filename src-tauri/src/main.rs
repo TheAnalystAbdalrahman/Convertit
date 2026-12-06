@@ -27,6 +27,7 @@ mod output_file;
 mod output_path;
 mod pdf_engine;
 mod pdf_info;
+mod pdf_merge;
 mod rename_apply;
 mod rename_preview;
 mod rename_session;
@@ -672,6 +673,7 @@ fn convert_one(
             },
             report,
             &|| app.state::<media_inspect::EngineCache>().get(),
+            &|| app.state::<pdf_engine::PdfEngineCache>().get(),
         );
         // If this cannot be saved, the next launch marks the job interrupted and removes
         // any output it left.
@@ -694,7 +696,8 @@ fn convert_one(
 
 /// Converts `source` with `preset`: audio with the media engine, which `engine` finds,
 /// and images without it. `track` applies to audio only; images report no progress. A
-/// merge joins `also` after `source`, also with the media engine.
+/// merge joins `also` after `source`: PDFs, by the first file's type, with the PDF engine,
+/// which `pdf_engine` finds, and media with the media engine.
 // Each part of a job is passed separately.
 #[allow(clippy::too_many_arguments)]
 fn run_preset(
@@ -706,6 +709,7 @@ fn run_preset(
     reserved: &mut dyn FnMut(&output_file::ReservedOutput) -> Result<(), String>,
     report: &mut dyn FnMut(convert_job::JobUpdate),
     engine: &dyn Fn() -> Result<engine_locator::Engine, String>,
+    pdf_engine: &dyn Fn() -> Result<pdf_engine::PdfEngine, String>,
 ) -> convert_job::JobEnd {
     match preset {
         job_store::JobPreset::Media(preset) => match engine() {
@@ -736,6 +740,18 @@ fn run_preset(
                 cleaned: true,
             },
         },
+        job_store::JobPreset::Merge(_) if inputs::has_pdf_extension(source) => {
+            let sources: Vec<PathBuf> = std::iter::once(source.to_path_buf())
+                .chain(also.iter().cloned())
+                .collect();
+            match pdf_engine() {
+                Ok(qpdf) => pdf_merge::run(&qpdf, &sources, cancel, reserved, report),
+                Err(message) => convert_job::JobEnd::Failed {
+                    message,
+                    cleaned: true,
+                },
+            }
+        }
         job_store::JobPreset::Merge(_) => match engine() {
             Ok(engine) => {
                 let sources: Vec<PathBuf> = std::iter::once(source.to_path_buf())
@@ -1413,6 +1429,7 @@ mod tests {
             &mut |_| Ok(()),
             &mut |_| panic!("images report no progress"),
             &|| panic!("images do not need the media engine"),
+            &|| panic!("images do not need the PDF engine"),
         );
         let convert_job::JobEnd::Finished { output, .. } = end else {
             panic!("the image did not convert: {end:?}");
@@ -1427,6 +1444,7 @@ mod tests {
             &mut |_| Ok(()),
             &mut |_| {},
             &|| Err("The media engine is missing.".into()),
+            &|| panic!("media jobs do not need the PDF engine"),
         );
         assert!(matches!(
             end,
@@ -1443,11 +1461,30 @@ mod tests {
             &mut |_| Ok(()),
             &mut |_| {},
             &|| Err("The media engine is missing.".into()),
+            &|| panic!("media jobs do not need the PDF engine"),
         );
         assert!(matches!(
             end,
             convert_job::JobEnd::Failed { ref message, cleaned: true }
                 if message == "The media engine is missing."
+        ));
+        // A merge whose first file is a PDF needs the PDF engine instead.
+        let pdf = dir.join("first.PDF");
+        let end = run_preset(
+            job_store::JobPreset::Merge(job_store::MergePreset::Merge),
+            &pdf,
+            std::slice::from_ref(&source),
+            None,
+            &AtomicBool::new(false),
+            &mut |_| Ok(()),
+            &mut |_| {},
+            &|| panic!("PDF merges do not need the media engine"),
+            &|| Err("The PDF engine is missing.".into()),
+        );
+        assert!(matches!(
+            end,
+            convert_job::JobEnd::Failed { ref message, cleaned: true }
+                if message == "The PDF engine is missing."
         ));
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -1787,6 +1824,7 @@ mod tests {
                 &mut |_| Ok(()),
                 &mut |_| {},
                 &|| Ok(engine.clone()),
+                &|| panic!("media jobs do not need the PDF engine"),
             );
             let (state, details) = job_history::ending(&end);
             history
