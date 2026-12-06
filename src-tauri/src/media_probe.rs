@@ -17,12 +17,13 @@ const MAX_CODEC_LEN: usize = 64;
 const MAX_LANGUAGE_LEN: usize = 16;
 const MAX_CONTAINER_LEN: usize = 256;
 
-const MAX_DETAIL_LEN: usize = 64;
+/// Long enough for any channel layout FFmpeg names, up to 64 channels.
+const MAX_DETAIL_LEN: usize = 512;
 /// Side data longer than this, as compact JSON, is not kept: a stream's display matrix
 /// and HDR metadata take a few hundred bytes.
 const MAX_SIDE_DATA_LEN: usize = 4096;
 
-const SHOW_ENTRIES: &str = "format=format_name,duration:stream=index,codec_type,codec_name,channels,duration,profile,sample_rate,channel_layout,width,height,pix_fmt,sample_aspect_ratio,r_frame_rate,time_base,extradata_size,extradata_hash,color_range,color_space,color_transfer,color_primaries,chroma_location,field_order:stream_tags=language:stream_disposition=attached_pic:stream_side_data_list";
+const SHOW_ENTRIES: &str = "format=format_name,duration:stream=index,codec_type,codec_name,channels,duration,profile,sample_rate,channel_layout,width,height,pix_fmt,sample_aspect_ratio,r_frame_rate,time_base,extradata_size,extradata_hash,color_range,color_space,color_transfer,color_primaries,chroma_location,field_order:stream_tags=language,alpha_mode:stream_disposition=attached_pic:stream_side_data_list";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProbeError {
@@ -154,6 +155,11 @@ pub struct StreamDetails {
     /// picture, or HDR mastering metadata, as compact JSON: empty when there is none, and
     /// `None` when it is too long to keep, so that it cannot be compared.
     pub side_data: Option<String>,
+    /// WebM's `alpha_mode` tag: `1` when a VP8 or VP9 stream carries transparency.
+    pub alpha_mode: Option<String>,
+    /// Whether FFprobe printed a detail too long to keep. Such a stream's details are
+    /// incomplete, so it cannot be shown to match another.
+    pub truncated: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -219,6 +225,7 @@ struct RawDisposition {
 #[derive(Deserialize, Default)]
 struct RawTags {
     language: Option<String>,
+    alpha_mode: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -253,6 +260,7 @@ pub fn parse_probe_output(stdout: &[u8]) -> Result<MediaInfo, ProbeError> {
                 stream.index
             )));
         }
+        let mut truncated = false;
         streams.push(StreamInfo {
             index: stream.index,
             kind: stream_kind(stream.codec_type.as_deref()),
@@ -262,27 +270,28 @@ pub fn parse_probe_output(stdout: &[u8]) -> Result<MediaInfo, ProbeError> {
                 .filter(|language| !language.eq_ignore_ascii_case("und")),
             duration_seconds: stream.duration.as_deref().and_then(parse_duration),
             details: StreamDetails {
-                profile: bounded(stream.profile, MAX_DETAIL_LEN),
+                profile: detail(stream.profile, &mut truncated),
                 sample_rate: stream
                     .sample_rate
                     .and_then(|rate| rate.trim().parse().ok())
                     .filter(|&rate| rate > 0),
-                channel_layout: bounded(stream.channel_layout, MAX_DETAIL_LEN),
+                channel_layout: detail(stream.channel_layout, &mut truncated),
                 width: stream.width.filter(|&width| width > 0),
                 height: stream.height.filter(|&height| height > 0),
-                pixel_format: bounded(stream.pix_fmt, MAX_DETAIL_LEN),
+                pixel_format: detail(stream.pix_fmt, &mut truncated),
                 sample_aspect_ratio: stream.sample_aspect_ratio.as_deref().and_then(parse_ratio),
                 frame_rate: stream.r_frame_rate.as_deref().and_then(parse_ratio),
                 time_base: stream.time_base.as_deref().and_then(parse_ratio),
                 extradata_size: stream.extradata_size.unwrap_or(0),
                 extradata_hash: stream.extradata_hash.filter(|hash| is_sha256(hash)),
                 attached_picture: stream.disposition.attached_pic == Some(1),
-                color_range: bounded(stream.color_range, MAX_DETAIL_LEN),
-                color_space: bounded(stream.color_space, MAX_DETAIL_LEN),
-                color_transfer: bounded(stream.color_transfer, MAX_DETAIL_LEN),
-                color_primaries: bounded(stream.color_primaries, MAX_DETAIL_LEN),
-                chroma_location: bounded(stream.chroma_location, MAX_DETAIL_LEN),
-                field_order: bounded(stream.field_order, MAX_DETAIL_LEN),
+                color_range: detail(stream.color_range, &mut truncated),
+                color_space: detail(stream.color_space, &mut truncated),
+                color_transfer: detail(stream.color_transfer, &mut truncated),
+                color_primaries: detail(stream.color_primaries, &mut truncated),
+                chroma_location: detail(stream.chroma_location, &mut truncated),
+                field_order: detail(stream.field_order, &mut truncated),
+                alpha_mode: detail(stream.tags.alpha_mode, &mut truncated),
                 side_data: match stream.side_data_list {
                     None => Some(String::new()),
                     // serde_json orders object keys, so equal side data prints equally.
@@ -290,6 +299,7 @@ pub fn parse_probe_output(stdout: &[u8]) -> Result<MediaInfo, ProbeError> {
                         Some(list.to_string()).filter(|json| json.len() <= MAX_SIDE_DATA_LEN)
                     }
                 },
+                truncated,
             },
         });
     }
@@ -317,6 +327,19 @@ fn bounded(value: Option<String>, max_len: usize) -> Option<String> {
     value
         .map(|value| value.trim().to_string())
         .filter(|value| !value.is_empty() && value.len() <= max_len)
+}
+
+/// A non-empty detail, trimmed. One longer than [`MAX_DETAIL_LEN`] is dropped and noted in
+/// `truncated`, so that it counts as unknown rather than absent.
+fn detail(value: Option<String>, truncated: &mut bool) -> Option<String> {
+    let value = value
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())?;
+    if value.len() > MAX_DETAIL_LEN {
+        *truncated = true;
+        return None;
+    }
+    Some(value)
 }
 
 /// Whether `hash` is FFprobe's `SHA256:` followed by 64 lowercase hex digits.
@@ -429,6 +452,35 @@ mod tests {
     }
 
     #[test]
+    fn long_details_are_kept_or_marked_unknown() {
+        // 17-channel layouts as FFmpeg names them: 72 bytes, differing in the last name.
+        let named = |last: &str| {
+            format!("17 channels (FL+FR+FC+LFE+BL+BR+FLC+FRC+BC+SL+SR+TC+TFL+TFC+TFR+TBL+{last})")
+        };
+        let output = format!(
+            r#"{{"streams":[
+                {{"index":0,"codec_type":"audio","channel_layout":"{}"}},
+                {{"index":1,"codec_type":"audio","channel_layout":"{}"}},
+                {{"index":2,"codec_type":"video","profile":"{}","tags":{{"alpha_mode":"1"}}}}],
+                "format":{{"format_name":"wav"}}}}"#,
+            named("TBC"),
+            named("TBR"),
+            "x".repeat(MAX_DETAIL_LEN + 1)
+        );
+        let info = parse_probe_output(output.as_bytes()).unwrap();
+        let details: Vec<_> = info.streams.iter().map(|stream| &stream.details).collect();
+        assert_eq!(
+            details[0].channel_layout.as_deref(),
+            Some(named("TBC").as_str())
+        );
+        assert_ne!(details[0].channel_layout, details[1].channel_layout);
+        assert!(!details[0].truncated);
+        assert_eq!(details[2].profile, None);
+        assert!(details[2].truncated);
+        assert_eq!(details[2].alpha_mode.as_deref(), Some("1"));
+    }
+
+    #[test]
     fn reads_colour_and_side_data() {
         let output = br#"{"streams":[
             {"index":0,"codec_type":"video","color_range":"tv","color_space":"bt2020nc",
@@ -516,11 +568,11 @@ mod tests {
         let info = parse_probe_output(
             br#"{"streams":[{"index":0,"codec_type":"video","width":0,
                  "sample_rate":"N/A","r_frame_rate":"30/0","time_base":"x/y",
-                 "sample_aspect_ratio":"0:1","pix_fmt":"  ",
-                 "profile":"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"}],
+                 "sample_aspect_ratio":"0:1","pix_fmt":"  "}],
                  "format":{"format_name":"mp4"}}"#,
         )
         .unwrap();
+        // Blank and unusable values are unknown; none of them was too long to keep.
         assert_eq!(
             info.streams[0].details,
             StreamDetails {
@@ -791,5 +843,35 @@ mod tests {
         assert_eq!(tagged.color_range.as_deref(), Some("tv"));
         assert_eq!(tagged.color_space.as_deref(), Some("bt2020nc"));
         assert_ne!(plain.color_space, tagged.color_space);
+
+        // Transparent and opaque VP9 clips: only WebM's alpha_mode tag tells them apart,
+        // and the join check refuses them in either order.
+        let dir = std::env::temp_dir().join(format!("convertit-probe-a-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for (name, format) in [("clear.webm", "yuva420p"), ("solid.webm", "yuv420p")] {
+            let status = std::process::Command::new(&ffmpeg)
+                .args(["-v", "error", "-nostdin", "-f", "lavfi", "-i"])
+                .arg(format!("testsrc2=s=64x48:d=0.2,format={format}"))
+                .args(["-c:v", "libvpx-vp9", "-frames:v", "5", "-y", name])
+                .current_dir(&dir)
+                .status()
+                .unwrap();
+            assert!(status.success(), "{name}");
+        }
+        let info = |name: &str| {
+            let probed = std::process::Command::new(&ffprobe)
+                .args(probe_args(&dir.join(name)).unwrap())
+                .output()
+                .unwrap();
+            parse_probe_output(&probed.stdout).unwrap()
+        };
+        let (clear, solid) = (info("clear.webm"), info("solid.webm"));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(clear.streams[0].details.alpha_mode.as_deref(), Some("1"));
+        assert_eq!(solid.streams[0].details.alpha_mode, None);
+        use crate::media_join::check;
+        assert!(check(&[("clear.webm", &clear), ("solid.webm", &solid)]).is_err());
+        assert!(check(&[("solid.webm", &solid), ("clear.webm", &clear)]).is_err());
+        assert_eq!(check(&[("a.webm", &clear), ("b.webm", &clear)]), Ok(()));
     }
 }

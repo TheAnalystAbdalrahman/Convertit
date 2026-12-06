@@ -3,9 +3,10 @@
 //! Everything here is pure. Files can be joined by stream copy only when each has the same
 //! audio and video streams, in the same order, with the same encoding parameters: codec,
 //! profile, sample rate, channels, picture size and format, frame rate, time base, colour
-//! description, field order, side data such as rotation, and the codec's setup data
-//! (extradata). The concat demuxer matches streams by position, so each file must also
-//! hold its audio and video at the same positions as the first. Only codecs that these parameters describe fully are
+//! description, field order, transparency, side data such as rotation, and the codec's
+//! setup data (extradata). The concat demuxer matches streams by position and does not
+//! convert between containers, so each file must also be of the first file's type and
+//! hold its audio and video at the same positions. Only codecs that these parameters describe fully are
 //! joined: for others, such as ADPCM codecs whose coded sample size follows the bit rate,
 //! equal parameters do not mean one decoder setup reads every file. Anything else is
 //! explained before work starts; nothing is re-encoded. Subtitles, data streams and cover
@@ -136,6 +137,11 @@ fn number(value: Option<u32>) -> String {
 fn difference(stream: &StreamInfo, first: &StreamInfo) -> Option<String> {
     let kind = kind_name(first.kind);
     let (a, b) = (&stream.details, &first.details);
+    if a.truncated || b.truncated {
+        return Some(format!(
+            "FFprobe described its {kind} in more detail than Convertit can compare."
+        ));
+    }
     let differs = |what: &str, found: String, expected: String| {
         (found != expected).then(|| format!("its {kind} {what} is {found}, not {expected}."))
     };
@@ -219,6 +225,13 @@ fn difference(stream: &StreamInfo, first: &StreamInfo) -> Option<String> {
         )
     })
     .or_else(|| {
+        differs(
+            "transparency mode",
+            text(a.alpha_mode.as_deref()),
+            text(b.alpha_mode.as_deref()),
+        )
+    })
+    .or_else(|| {
         // Side data too long to keep cannot be shown to match.
         (a.side_data.is_none() || a.side_data != b.side_data)
             .then(|| format!("its {kind} has a different rotation or other stream information."))
@@ -271,6 +284,10 @@ pub fn check(files: &[(&str, &MediaInfo)]) -> Result<(), JoinError> {
             first: first_name.into(),
             what,
         };
+        // Containers store codec setup differently; the concat demuxer does not convert.
+        if info.container != first_info.container {
+            return Err(mismatch("it is a different type of file.".into()));
+        }
         let kinds = |streams: &[&StreamInfo]| streams.iter().map(|s| s.kind).collect::<Vec<_>>();
         if kinds(&streams) != kinds(&first) {
             return Err(mismatch(format!(
@@ -513,6 +530,42 @@ mod tests {
                 .to_string()
                 .contains("not in the same track positions")
         );
+    }
+
+    #[test]
+    fn containers_transparency_and_truncated_details_must_match() {
+        let first = media(1.0, vec![video(640, 480), audio("aac", 48_000, 2)]);
+        let mut webm = first.clone();
+        webm.container = "matroska,webm".into();
+        assert!(
+            check(&[("first.mp4", &first), ("other.webm", &webm)])
+                .unwrap_err()
+                .to_string()
+                .ends_with("it is a different type of file.")
+        );
+        let mut clear = first.clone();
+        clear.streams[0].details.alpha_mode = Some("1".into());
+        for pair in [[&first, &clear], [&clear, &first]] {
+            assert!(
+                check(&[("a.mp4", pair[0]), ("b.mp4", pair[1])])
+                    .unwrap_err()
+                    .to_string()
+                    .contains("transparency mode")
+            );
+        }
+        // A detail too long to keep makes the stream unknown, on either side.
+        let mut long = first.clone();
+        long.streams[1].details.truncated = true;
+        for pair in [[&first, &long], [&long, &first], [&long, &long]] {
+            assert!(
+                check(&[("a.mp4", pair[0]), ("b.mp4", pair[1])])
+                    .unwrap_err()
+                    .to_string()
+                    .ends_with(
+                        "FFprobe described its audio in more detail than Convertit can compare."
+                    )
+            );
+        }
     }
 
     #[test]
