@@ -106,6 +106,18 @@ jobs:
         # Runs after the release build so ../dist exists for tauri::generate_context!.
         run: cargo clippy --manifest-path src-tauri/Cargo.toml --locked --all-targets -- -D warnings
 
+      - name: Prepare the pinned qpdf engine
+        # See fixtures/QPDF.md. The archive URL comes from the lock file, and the prepare script
+        # checks the archive's size and SHA-256 before reading it, then copies only the pinned
+        # files. The Rust tests below then run the real qpdf instead of skipping those checks.
+        run: |
+          url="$(python -I -c "import json; s = json.load(open('scripts/dev-pdf-engine-lock.json'))['source']; print(s['release'].replace('/releases/tag/', '/releases/download/') + '/' + s['asset'])")"
+          archive="$RUNNER_TEMP/qpdf.zip"
+          curl --fail --silent --show-error --location --retry 3 --output "$archive" "$url"
+          engine="$(cygpath -w "$RUNNER_TEMP")\\pdf-engine"
+          python -I scripts/prepare_dev_media_engine.py --lock scripts/dev-pdf-engine-lock.json --archive "$archive" --out "$engine"
+          echo "CONVERTIT_PDF_ENGINE_DIR=$engine" >> "$GITHUB_ENV"
+
       - name: Run Rust tests
         # Also needs ../dist for tauri::generate_context!, so it runs after the build.
         run: cargo test --manifest-path src-tauri/Cargo.toml --locked
