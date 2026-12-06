@@ -302,6 +302,7 @@ pub fn run_job(
         expected,
         chosen.channels,
         chosen.details.sample_rate,
+        source_len,
     );
     if let Err(message) = free_space::check(dir, needed) {
         return stop(message);
@@ -696,7 +697,7 @@ pub fn run_cut(
     // known without reading it, so only accurate cuts are checked. Their audio is never
     // copied, so channels and sample rate are not needed.
     if let CutMode::Accurate(preset) = mode {
-        let needed = free_space::audio_estimate(preset, Some(expected), None, None);
+        let needed = free_space::audio_estimate(preset, Some(expected), None, None, None);
         if let Err(message) = free_space::check(dir, needed) {
             return stop(message);
         }

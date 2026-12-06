@@ -79,15 +79,24 @@ pub fn check(dir: &Path, needed: Option<u64>) -> Result<(), String> {
 }
 
 /// The most an audio preset writes for `seconds` of audio: the highest bit rate its
-/// encoder settings reach. A copy of AAC audio with `channels` at `sample_rate` is bounded
-/// by AAC itself: a frame of 1,024 samples holds at most 6,144 bits a channel, so a
-/// channel never takes more than 6 bits a sample, whatever the rest of the file holds.
-/// `None` when what it needs is unknown, and the check is then skipped.
+/// encoder settings reach. `None` when what it needs is unknown, and the check is then
+/// skipped.
+///
+/// A copy of AAC audio with `channels` at `sample_rate` is bounded twice. AAC itself allows
+/// a frame of 1,024 samples at most 6,144 bits a channel, so a channel never takes more
+/// than 6 bits a sample, however large the video beside it. And a copied track is never
+/// larger than the file of `source_len` bytes it comes from, which keeps an ordinary track
+/// from being held to AAC's ceiling.
+///
+/// Tags the source carries are copied too and are not counted, beyond the room
+/// [`check_room`] leaves spare. A file with unusually large tags can pass and still run
+/// out of space; the job then stops, removes what it wrote and says the drive is full.
 pub fn audio_estimate(
     preset: Preset,
     seconds: Option<f64>,
     channels: Option<u32>,
     sample_rate: Option<u32>,
+    source_len: Option<u64>,
 ) -> Option<u64> {
     let bits_per_second = match preset {
         // LAME's VBR quality 2 stays within MP3's 320 kbit/s ceiling.
@@ -99,7 +108,11 @@ pub fn audio_estimate(
         Preset::M4aCopy => 6.0 * f64::from(channels?) * f64::from(sample_rate?),
     };
     let seconds = seconds.filter(|seconds| seconds.is_finite() && *seconds >= 0.0)?;
-    Some((seconds * bits_per_second / 8.0).ceil() as u64)
+    let bound = (seconds * bits_per_second / 8.0).ceil() as u64;
+    Some(match (preset, source_len) {
+        (Preset::M4aCopy, Some(len)) => bound.min(len),
+        _ => bound,
+    })
 }
 
 /// A size as Windows Explorer shows it: "512 KB", "12.5 MB", "1.2 GB".
@@ -164,35 +177,62 @@ mod tests {
     fn outputs_are_estimated_on_the_large_side() {
         // An hour of MP3 at up to 320 kbit/s.
         assert_eq!(
-            audio_estimate(Preset::Mp3, Some(3600.0), None, None),
+            audio_estimate(Preset::Mp3, Some(3600.0), None, None, None),
             Some(144_000_000)
         );
         assert_eq!(
-            audio_estimate(Preset::Mp3Small, Some(10.0), None, None),
+            audio_estimate(Preset::Mp3Small, Some(10.0), None, None, None),
             Some(240_000)
         );
         assert_eq!(
-            audio_estimate(Preset::M4aSmall, Some(10.0), None, None),
+            audio_estimate(Preset::M4aSmall, Some(10.0), None, None, None),
             Some(200_000)
         );
-        assert_eq!(audio_estimate(Preset::Mp3, None, None, None), None);
+        assert_eq!(audio_estimate(Preset::Mp3, None, None, None, None), None);
         assert_eq!(
-            audio_estimate(Preset::Mp3, Some(f64::NAN), None, None),
+            audio_estimate(Preset::Mp3, Some(f64::NAN), None, None, None),
             None
         );
         // Copying ten seconds of stereo AAC at 48 kHz: at most 576 kbit/s, however large the
         // video beside it.
         assert_eq!(
-            audio_estimate(Preset::M4aCopy, Some(10.0), Some(2), Some(48_000)),
+            audio_estimate(Preset::M4aCopy, Some(10.0), Some(2), Some(48_000), None),
             Some(720_000)
         );
         assert_eq!(
-            audio_estimate(Preset::M4aCopy, Some(10.0), None, Some(48_000)),
+            audio_estimate(Preset::M4aCopy, Some(10.0), None, Some(48_000), None),
             None
         );
         assert_eq!(
-            audio_estimate(Preset::M4aCopy, Some(10.0), Some(2), None),
+            audio_estimate(Preset::M4aCopy, Some(10.0), Some(2), None, None),
             None
+        );
+        // Ten minutes of 128 kbit/s stereo AAC: the source's size, not AAC's ceiling of
+        // 43 MB, so it fits on a drive with 16 MiB free.
+        let copy = audio_estimate(
+            Preset::M4aCopy,
+            Some(600.0),
+            Some(2),
+            Some(48_000),
+            Some(9_787_489),
+        );
+        assert_eq!(copy, Some(9_787_489));
+        assert_eq!(check_room(copy.unwrap(), 16 * 1024 * 1024), Ok(()));
+        // A copy never exceeds AAC's ceiling, however large the video beside it.
+        assert_eq!(
+            audio_estimate(
+                Preset::M4aCopy,
+                Some(10.0),
+                Some(2),
+                Some(48_000),
+                Some(4 << 30)
+            ),
+            Some(720_000)
+        );
+        // Encoded audio does not depend on the source's size.
+        assert_eq!(
+            audio_estimate(Preset::Mp3, Some(10.0), None, None, Some(1)),
+            Some(400_000)
         );
     }
 
