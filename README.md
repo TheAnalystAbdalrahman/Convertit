@@ -51,7 +51,7 @@ Converting, shrinking and renaming files shouldn't need a subscription, an accou
 
 ## What's next
 
-1. **See what your files are.** Each chosen file will show its length and its audio and video tracks.
+1. **See what your files are.** Each chosen file will show its length and whatever audio or video tracks it has.
 2. **Your first real conversion.** You will be able to turn the audio in an MP4 into an MP3 or M4A, with progress, a Cancel button, your original left untouched and no existing file replaced.
 3. **Rename for real, with undo.** You will be able to apply a previewed bulk rename and undo it if you change your mind.
 
