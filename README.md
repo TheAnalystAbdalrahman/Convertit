@@ -15,7 +15,7 @@ Convert · Compress · Merge · Split · Rename
 
 ## Why
 
-Converting, shrinking and renaming files shouldn't need a subscription, an account or an upload to someone else's server. Convertit is a free desktop app being built to do this everyday file work on your own computer. Today you can turn the audio in MP4, M4A and WAV files into MP3 or M4A, many files at a time, and rename many files at once with undo. Images, PDFs and video are still being built. It is the first in a series of free apps, with their source public on GitHub, built to replace software people are used to paying for every month.
+Converting, shrinking and renaming files shouldn't need a subscription, an account or an upload to someone else's server. Convertit is a free desktop app being built to do this everyday file work on your own computer. Today you can turn the audio in MP4, M4A and WAV files into MP3 or M4A (keeping the original audio in M4A needs an AAC track), many files at a time, and rename many files at once with undo. Images, PDFs and video are still being built. It is the first in a series of free apps, with their source public on GitHub, built to replace software people are used to paying for every month.
 
 ## Principles
 
@@ -71,7 +71,7 @@ The Compress, Merge and Split sections don't do anything yet. To save space on a
 - Convert lets you choose MP4, M4A and WAV files with the Windows file dialog, or drop them onto the window.
 - Rename previews bulk renames: find and replace, prefix, suffix, numbering and case rules, with every new name shown and clashes, invalid names and swaps flagged before anything changes.
 - Convert shows the length and the audio and video tracks of each chosen MP4, M4A or WAV file.
-- Convert turns the audio in an MP4 into MP3, or copies AAC audio into M4A without re-encoding. It shows progress, can cancel, checks the result, and offers Show in folder. The original is never changed, and the new file never replaces an existing one.
+- Convert turns the audio in an MP4, M4A or WAV file into MP3, or copies AAC audio into M4A without re-encoding. It shows progress, can cancel, checks the result, and offers Show in folder. The original is never changed, and the new file never replaces an existing one.
 - Rename applies a previewed batch and can undo the last one. If any file changed since the preview, nothing is renamed. Undo skips files that were edited or moved since the rename and says why. If Convertit closes in the middle of a rename or undo, it puts back every file it can the next time it starts, and says if any could not be.
 - Convert runs many files as one batch, a few at a time (you can choose how many), with progress, a result, Cancel and Show in folder for each file, Cancel all, and a summary. A file that fails does not stop the others, and files that cannot be converted are listed with the reason before anything runs.
 - Convert adds two formats for saving space: a smaller MP3, and M4A at a fixed 128 kbit/s. Neither is always smaller than the original, so a result that ends up larger says so.
