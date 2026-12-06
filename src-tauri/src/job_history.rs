@@ -369,19 +369,29 @@ mod tests {
         assert!(made.success());
         let before = fs::read(&source).unwrap();
 
-        let mut helper = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "job_history::tests::crash_helper",
-                "--nocapture",
-                "--test-threads=1",
-            ])
-            .env(CRASH_HELPER, &dir.0)
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-            .unwrap();
-        let stdout = helper.stdout.take().unwrap();
+        /// Kills the helper on every way out of the test, so no process outlives it.
+        struct Helper(std::process::Child);
+        impl Drop for Helper {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+        let mut helper = Helper(
+            std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "job_history::tests::crash_helper",
+                    "--nocapture",
+                    "--test-threads=1",
+                ])
+                .env(CRASH_HELPER, &dir.0)
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .unwrap(),
+        );
+        let stdout = helper.0.stdout.take().unwrap();
         let (sender, receiver) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             for line in BufReader::new(stdout).lines().map_while(Result::ok) {
@@ -391,37 +401,44 @@ mod tests {
                 }
             }
         });
-        if let Err(error) = receiver.recv_timeout(Duration::from_secs(120)) {
-            let _ = helper.kill();
-            panic!("the helper never started converting: {error}");
-        }
-        let parts = || {
+        receiver
+            .recv_timeout(Duration::from_secs(120))
+            .expect("the helper never started converting");
+        let parts = || -> Vec<PathBuf> {
             fs::read_dir(&dir.0)
                 .unwrap()
-                .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
-                .filter(|name| name.ends_with(".part"))
-                .count()
+                .map(|entry| entry.unwrap().path())
+                .filter(|path| path.extension().is_some_and(|ext| ext == "part"))
+                .collect()
         };
-        assert_eq!(parts(), 1);
+        let [part] = parts().try_into().expect("one unfinished output");
         // As a crash would: TerminateProcess, so nothing in the helper cleans up.
-        helper.kill().unwrap();
-        helper.wait().unwrap();
+        helper.0.kill().unwrap();
+        helper.0.wait().unwrap();
 
-        // The next launch. FFmpeg ends with the app, but Windows may take a moment to close
-        // its handles; until then the partial stays recorded for a later launch.
+        // FFmpeg ends with the app (see engine_process), though Windows may need a moment
+        // after the app is gone. A real next launch comes later than that: wait until no
+        // process holds the file any more, without changing it.
         let killed = Instant::now();
-        let job = loop {
-            let history = dir.history();
-            let job = history.with(|store| Ok(store.jobs()[0].clone())).unwrap();
-            if job.partial.is_none() || killed.elapsed() > Duration::from_secs(10) {
-                break job;
+        loop {
+            use std::os::windows::fs::OpenOptionsExt;
+            let alone = fs::OpenOptions::new().read(true).share_mode(0).open(&part);
+            if alone.is_ok() {
+                break;
             }
-            drop(history);
-            std::thread::sleep(Duration::from_millis(200));
-        };
+            assert!(
+                killed.elapsed() < Duration::from_secs(10),
+                "something still holds the unfinished output"
+            );
+            std::thread::sleep(Duration::from_millis(100));
+        }
+
+        // The next launch, once.
+        let history = dir.history();
+        let job = history.with(|store| Ok(store.jobs()[0].clone())).unwrap();
         assert_eq!(job.state, JobState::Interrupted);
         assert_eq!(job.partial, None);
-        assert_eq!(parts(), 0);
+        assert_eq!(parts(), Vec::<PathBuf>::new());
         assert_eq!(fs::read(&source).unwrap(), before);
         assert!(!dir.0.join("long.mp3").exists());
     }
