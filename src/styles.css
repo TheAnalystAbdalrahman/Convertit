@@ -231,7 +231,7 @@ button {
 }
 
 .dropzone:has(:focus-visible) {
-  outline: 3px solid var(--blue);
+  outline: 3px solid var(--ink);
   outline-offset: 2px;
 }
 
@@ -459,7 +459,7 @@ button {
 }
 
 .preview-row[data-status='unchanged'] {
-  color: #444;
+  color: #333;
 }
 
 .files li {
