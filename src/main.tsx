@@ -2,6 +2,7 @@ import { Channel, invoke, isTauri } from '@tauri-apps/api/core';
 import { StrictMode, useEffect, useRef, useState } from 'react';
 import { flushSync } from 'react-dom';
 import { createRoot } from 'react-dom/client';
+import { ConvertPanel } from './convert/ConvertPanel';
 import { describe, type FileDetail, type InspectUpdate } from './convert/inspection';
 import { RenameWorkspace } from './rename/RenameWorkspace';
 import './styles.css';
@@ -224,6 +225,7 @@ function InputPicker({
           })}
         </ol>
       )}
+      <ConvertPanel desktop={desktop} names={names} details={details} />
     </section>
   );
 }
@@ -386,7 +388,7 @@ function App() {
         {!isRename && (
           <p className="note">
             {isConvert
-              ? 'Conversion is not available yet.'
+              ? 'Converted files are saved next to the originals, which are never changed.'
               : 'Not available in this build. Convertit does not open, change or save any files yet.'}
           </p>
         )}

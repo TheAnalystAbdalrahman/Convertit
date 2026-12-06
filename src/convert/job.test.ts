@@ -1,0 +1,59 @@
+import { assert, test } from 'vitest';
+import type { FileDetail } from './inspection';
+import { advance, blocker, type JobState, runningText } from './job';
+
+const file = (audio: { index: number; codec: string | null }[]): FileDetail => ({
+  summary: {
+    container: 'mov',
+    durationSeconds: 60,
+    hasVideo: true,
+    audio: audio.map((track) => ({ ...track, channels: 2, language: null })),
+  },
+});
+
+test('blockers explain why a file cannot be converted yet', () => {
+  assert.strictEqual(blocker(undefined, 'mp3', null), 'Wait until this file has been read.');
+  assert.strictEqual(blocker({ error: 'Not media.' }, 'mp3', null), 'Not media.');
+  assert.strictEqual(blocker(file([]), 'mp3', null), 'This file has no audio track to convert.');
+  assert.strictEqual(blocker(file([{ index: 1, codec: 'aac' }]), 'mp3', null), null);
+  assert.strictEqual(blocker(file([{ index: 1, codec: 'aac' }]), 'm4aCopy', 1), null);
+  assert.match(
+    blocker(file([{ index: 1, codec: 'aac' }, { index: 2, codec: 'opus' }]), 'm4aCopy', 2) ?? '',
+    /OPUS, not AAC.*Choose MP3/,
+  );
+  // An unknown track falls back to the first one.
+  assert.strictEqual(blocker(file([{ index: 1, codec: 'aac' }]), 'm4aCopy', 9), null);
+});
+
+test('events move a job from start to one ending', () => {
+  let state: JobState = { stage: 'starting', name: 'a.mp4', fraction: null };
+  assert.strictEqual(runningText(state), 'Reading a.mp4…');
+  state = advance(state, { kind: 'started', track: 1 });
+  state = advance(state, { kind: 'progress', outSeconds: 3, fraction: 0.425, done: false });
+  assert.strictEqual(runningText(state), 'Converting a.mp4: 43%');
+  state = advance(state, { kind: 'progress', outSeconds: null, fraction: null, done: false });
+  assert.strictEqual(runningText(state), 'Converting a.mp4…');
+  state = advance(state, { kind: 'validating' });
+  assert.strictEqual(runningText(state), 'Checking the result for a.mp4…');
+  state = advance(state, { kind: 'finished', name: 'a.mp3' });
+  assert.deepEqual(state, {
+    stage: 'ended',
+    name: 'a.mp4',
+    ok: true,
+    saved: 'a.mp3',
+    message: 'Saved a.mp3 next to the original.',
+  });
+  // Nothing moves an ended job.
+  assert.strictEqual(advance(state, { kind: 'validating' }), state);
+});
+
+test('cancelled and failed endings say whether cleanup worked', () => {
+  const running: JobState = { stage: 'converting', name: 'a.mp4', fraction: 0.5 };
+  const cancelled = advance(running, { kind: 'cancelled', cleaned: true });
+  assert.strictEqual(cancelled.stage === 'ended' && cancelled.message, 'Conversion cancelled. No output was kept.');
+  const leftover = advance(running, { kind: 'failed', message: 'Disk full.', cleaned: false });
+  assert.strictEqual(
+    leftover.stage === 'ended' && leftover.message,
+    'Disk full. A temporary file could not be removed.',
+  );
+});

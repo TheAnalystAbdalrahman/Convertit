@@ -473,3 +473,105 @@ button {
   font-weight: 600;
   text-decoration: underline dotted;
 }
+
+.convert-panel {
+  display: grid;
+  gap: 0.75rem;
+  margin-top: 1rem;
+  padding: 1rem;
+  border: 1px solid var(--ink);
+  border-radius: 1rem;
+  background: var(--paper);
+}
+
+.convert-fields {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: start;
+  gap: 0.75rem 1.25rem;
+}
+
+.convert-panel .field {
+  display: grid;
+  gap: 0.125rem;
+  font-size: 0.875rem;
+  font-weight: 600;
+}
+
+.convert-panel select {
+  max-width: 22rem;
+  padding: 0.375rem 0.625rem;
+  border: 1px solid var(--ink);
+  border-radius: 999px;
+  background: var(--paper);
+  font: inherit;
+  font-weight: 400;
+}
+
+.presets {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+
+.presets legend {
+  margin-bottom: 0.25rem;
+  font-size: 0.875rem;
+  font-weight: 600;
+}
+
+.preset {
+  display: flex;
+  align-items: start;
+  gap: 0.5rem;
+  padding: 0.5rem 0.875rem;
+  border: 1px solid var(--ink);
+  border-radius: 1rem;
+  background: var(--sky);
+  cursor: pointer;
+}
+
+.preset:has(input:checked) {
+  background: var(--lavender);
+  font-weight: 600;
+}
+
+.preset small {
+  display: block;
+  font-size: 0.8125rem;
+  font-weight: 400;
+}
+
+.convert-panel .row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem 1rem;
+}
+
+.convert-panel .hint {
+  font-size: 0.875rem;
+}
+
+.job progress {
+  width: 100%;
+  height: 0.875rem;
+  accent-color: var(--blue);
+}
+
+.job-status[data-ok='true'] {
+  font-weight: 600;
+}
+
+.job-status[data-ok='false'] {
+  text-decoration: underline dotted;
+}
+
+@media (forced-colors: active) {
+  .preset:has(input:checked) {
+    outline: 2px solid CanvasText;
+  }
+}

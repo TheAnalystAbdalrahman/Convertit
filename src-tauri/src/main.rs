@@ -440,6 +440,11 @@ fn start_conversion(
                 message: "The conversion stopped unexpectedly.".into(),
                 cleaned: false,
             });
+            if let convert_job::JobEnd::Finished { output } = &end
+                && let Ok(mut last) = app.state::<LastOutput>().0.lock()
+            {
+                *last = Some(output.clone());
+            }
             // Released before the ending is sent, so the page can start the next job at once.
             let close = slot.release();
             let _ = channel.send(ConvertEvent::End((&end).into()));
@@ -449,6 +454,59 @@ fn start_conversion(
         })
         .map(drop)
         .map_err(|_| "The conversion could not be started.".to_string())
+}
+
+/// The last converted file, the only path "Show in folder" may open.
+#[derive(Default)]
+struct LastOutput(Mutex<Option<PathBuf>>);
+
+/// Opens File Explorer with the last converted file selected.
+#[tauri::command]
+fn show_conversion_output(
+    window: tauri::WebviewWindow,
+    last: tauri::State<'_, LastOutput>,
+) -> Result<(), String> {
+    if window.label() != MAIN_WINDOW {
+        return Err("Conversion is only available in the main window.".into());
+    }
+    let path = last
+        .0
+        .lock()
+        .ok()
+        .and_then(|path| path.clone())
+        .ok_or("There is no converted file to show.")?;
+    reveal_in_explorer(&path).map_err(|_| "File Explorer could not be opened.".to_string())
+}
+
+/// Starts File Explorer with `path` selected. Explorer reports odd exit codes even on
+/// success, so only a failure to start counts.
+#[cfg(windows)]
+fn reveal_in_explorer(path: &std::path::Path) -> std::io::Result<()> {
+    use std::os::windows::process::CommandExt;
+    let windows =
+        std::env::var_os("SystemRoot").map_or_else(|| PathBuf::from(r"C:\Windows"), PathBuf::from);
+    let target = explorer_target(path).ok_or(std::io::ErrorKind::InvalidInput)?;
+    std::process::Command::new(windows.join("explorer.exe"))
+        .raw_arg(format!("/select,\"{target}\""))
+        .spawn()
+        .map(drop)
+}
+
+/// The path as Explorer's `/select,` expects it: a plain drive path such as `C:\x\a.mp3`,
+/// without the `\\?\` prefix. `None` for anything else, including a path with a quote,
+/// which would end the quoted argument (Windows file names cannot contain one).
+fn explorer_target(path: &std::path::Path) -> Option<String> {
+    let path = path.to_str()?;
+    let plain = path.strip_prefix(r"\\?\").unwrap_or(path);
+    let bytes = plain.as_bytes();
+    let drive =
+        bytes.len() > 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes[2] == b'\\';
+    (drive && !plain.contains('"')).then(|| plain.to_string())
+}
+
+#[cfg(not(windows))]
+fn reveal_in_explorer(_path: &std::path::Path) -> std::io::Result<()> {
+    Err(std::io::ErrorKind::Unsupported.into())
 }
 
 /// Asks the running conversion to stop; `false` if none is running.
@@ -600,6 +658,7 @@ fn main() -> Result<(), tauri::Error> {
         .manage(rename_session::RenameSelection::default())
         .manage(media_inspect::EngineCache::default())
         .manage(convert_job::ActiveJob::default())
+        .manage(LastOutput::default())
         .on_window_event(on_window_event)
         .invoke_handler(tauri::generate_handler![
             get_app_info,
@@ -610,7 +669,8 @@ fn main() -> Result<(), tauri::Error> {
             rename_session::preview_renames,
             inspect_inputs,
             start_conversion,
-            cancel_conversion
+            cancel_conversion,
+            show_conversion_output
         ])
         .run(tauri::generate_context!())
 }
@@ -648,6 +708,22 @@ mod tests {
             ))),
             serde_json::json!({"kind": "progress", "outSeconds": null, "fraction": null, "done": false})
         );
+    }
+
+    #[test]
+    fn explorer_gets_plain_drive_paths_only() {
+        let target = |p: &str| explorer_target(std::path::Path::new(p));
+        assert_eq!(
+            target(r"C:\a b\song.mp3").as_deref(),
+            Some(r"C:\a b\song.mp3")
+        );
+        assert_eq!(
+            target(r"\\?\D:\x\ü 音.m4a").as_deref(),
+            Some(r"D:\x\ü 音.m4a")
+        );
+        assert_eq!(target(r"\\server\share\a.mp3"), None);
+        assert_eq!(target(r"\\?\UNC\server\share\a.mp3"), None);
+        assert_eq!(target("relative.mp3"), None);
     }
 
     fn in_convert() -> InputSelection {

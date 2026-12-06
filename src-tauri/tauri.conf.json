@@ -27,7 +27,8 @@
             "allow-preview-renames",
             "allow-inspect-inputs",
             "allow-start-conversion",
-            "allow-cancel-conversion"
+            "allow-cancel-conversion",
+            "allow-show-conversion-output"
           ]
         }
       ],

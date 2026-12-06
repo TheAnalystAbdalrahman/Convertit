@@ -1,0 +1,125 @@
+// @vitest-environment jsdom
+import { act } from 'react';
+import { createRoot, type Root } from 'react-dom/client';
+import { afterEach, assert, beforeEach, test, vi } from 'vitest';
+import type { FileDetail } from './inspection';
+import type { ConvertEvent } from './job';
+
+const invoke = vi.fn();
+let sent: ((event: ConvertEvent) => void) | null = null;
+vi.mock('@tauri-apps/api/core', () => ({
+  invoke: (...args: unknown[]) => invoke(...args),
+  Channel: class {
+    constructor(handler: (event: ConvertEvent) => void) {
+      sent = handler;
+    }
+  },
+}));
+
+const { ConvertPanel } = await import('./ConvertPanel');
+
+(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+
+let container: HTMLDivElement;
+let root: Root;
+
+beforeEach(() => {
+  container = document.createElement('div');
+  document.body.append(container);
+  root = createRoot(container);
+  invoke.mockReset();
+  sent = null;
+});
+
+afterEach(() => {
+  act(() => root.unmount());
+  container.remove();
+});
+
+const twoTracks: FileDetail = {
+  summary: {
+    container: 'mov',
+    durationSeconds: 10,
+    hasVideo: true,
+    audio: [
+      { index: 1, codec: 'aac', channels: 2, language: 'eng' },
+      { index: 2, codec: 'opus', channels: 6, language: null },
+    ],
+  },
+};
+
+const button = (label: string) =>
+  [...container.querySelectorAll('button')].find((item) => item.textContent === label);
+const status = () => container.querySelector('.job-status')?.textContent;
+
+function render(details: (FileDetail | undefined)[] = [twoTracks]) {
+  act(() => root.render(<ConvertPanel desktop names={['clip.mp4']} details={details} />));
+}
+
+test('the chosen preset and track are checked before Convert is enabled', () => {
+  render();
+  const select = container.querySelector<HTMLSelectElement>('select')!;
+  assert.include(select.textContent, 'Track 2: OPUS 5.1');
+  act(() => {
+    select.value = '2';
+    select.dispatchEvent(new Event('change', { bubbles: true }));
+  });
+  const m4a = container.querySelector<HTMLInputElement>('input[value="m4aCopy"]')!;
+  act(() => m4a.click());
+  assert.ok(button('Convert')?.disabled);
+  assert.include(container.textContent, 'not AAC');
+  const mp3 = container.querySelector<HTMLInputElement>('input[value="mp3"]')!;
+  act(() => mp3.click());
+  assert.notOk(button('Convert')?.disabled);
+});
+
+test('a running job shows progress, can be cancelled and reports its ending', async () => {
+  let finish: () => void = () => {};
+  invoke.mockImplementation((command: string) =>
+    command === 'start_conversion' ? new Promise<void>((resolve) => (finish = resolve)) : Promise.resolve(true),
+  );
+  render();
+  await act(async () => button('Convert')!.click());
+  assert.deepEqual(invoke.mock.calls[0][1], {
+    index: 0,
+    preset: 'mp3',
+    track: 1,
+    channel: invoke.mock.calls[0][1].channel,
+  });
+  act(() => sent!({ kind: 'started', track: 1 }));
+  act(() => sent!({ kind: 'progress', outSeconds: 5, fraction: 0.5, done: false }));
+  assert.strictEqual(status(), 'Converting clip.mp4: 50%');
+  assert.strictEqual(container.querySelector('progress')?.getAttribute('value'), '0.5');
+
+  await act(async () => button('Cancel')!.click());
+  assert.strictEqual(invoke.mock.calls[1][0], 'cancel_conversion');
+  assert.strictEqual(status(), 'Cancelling…');
+  act(() => sent!({ kind: 'cancelled', cleaned: true }));
+  await act(async () => finish());
+  assert.strictEqual(status(), 'Conversion cancelled. No output was kept.');
+  assert.strictEqual(button('Show in folder'), undefined);
+  assert.ok(button('Convert'));
+});
+
+test('a finished job offers Show in folder', async () => {
+  invoke.mockResolvedValue(undefined);
+  render();
+  await act(async () => button('Convert')!.click());
+  act(() => sent!({ kind: 'finished', name: 'clip.mp3' }));
+  assert.strictEqual(status(), 'Saved clip.mp3 next to the original.');
+  await act(async () => button('Show in folder')!.click());
+  assert.strictEqual(invoke.mock.calls.at(-1)?.[0], 'show_conversion_output');
+});
+
+test('a start that Rust refuses ends with its message', async () => {
+  invoke.mockRejectedValue('A conversion is already running.');
+  render();
+  await act(async () => button('Convert')!.click());
+  assert.strictEqual(status(), 'A conversion is already running.');
+});
+
+test('files that are still being read cannot be converted', () => {
+  render([undefined]);
+  assert.ok(button('Convert')?.disabled);
+  assert.include(container.textContent, 'Wait until this file has been read.');
+});

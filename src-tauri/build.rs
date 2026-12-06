@@ -10,6 +10,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "inspect_inputs",
             "start_conversion",
             "cancel_conversion",
+            "show_conversion_output",
         ]),
     ))?;
     Ok(())
