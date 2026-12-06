@@ -63,7 +63,11 @@ class LicenceError(ValueError):
 def _tokens(expression: str) -> list[str]:
     # Older crates write "MIT/Apache-2.0" or "Apache-2.0 / MIT" for "MIT OR Apache-2.0".
     expression = re.sub(r'\s*/\s*', ' OR ', expression.strip())
-    return re.findall(r'\(|\)|[A-Za-z0-9.+-]+', expression)
+    token = r'\(|\)|[A-Za-z0-9.+-]+'
+    # Anything else, such as "MIT*", is not a licence this check can vouch for.
+    if not re.fullmatch(r'[\sA-Za-z0-9.+()-]*', expression):
+        raise LicenceError(f'cannot read {expression!r}')
+    return re.findall(token, expression)
 
 
 def choose(expression: str | None) -> str | None:

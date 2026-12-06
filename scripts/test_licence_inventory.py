@@ -41,7 +41,8 @@ class ChooseTests(unittest.TestCase):
         self.assertEqual(choose('MPL-2.0 OR (MIT AND Zlib)'), 'MIT AND Zlib')
 
     def test_unreadable_expressions_fail(self):
-        for expression in (None, '', 'MIT OR', '(MIT', 'MIT)', 'AND MIT', 'MIT WITH', 'MIT Apache-2.0'):
+        for expression in (None, '', 'MIT OR', '(MIT', 'MIT)', 'AND MIT', 'MIT WITH', 'MIT Apache-2.0',
+                           'MIT*', 'MIT, Apache-2.0', 'MIT; see LICENSE'):
             with self.subTest(expression=expression), self.assertRaises(LicenceError):
                 choose(expression)
 

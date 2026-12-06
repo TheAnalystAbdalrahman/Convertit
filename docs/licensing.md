@@ -26,13 +26,13 @@ Fixtures are for tests only and are not part of the installed app.
 
 ### What is counted
 
-- **Rust crates** linked into `convertit.exe`: every normal dependency reachable from the `convertit` package when building for `x86_64-pc-windows-msvc`. Dev and build dependencies are left out, since they never ship. Procedural macros are counted, though they only run at build time.
+- **Rust crates** linked into `convertit.exe`: every normal dependency reachable from the `convertit` package when building for `x86_64-pc-windows-msvc`. Dev and build dependencies are left out, since they never ship. Procedural macros are counted, though they only run at build time. The count is conservative: Cargo's metadata also lists a few optional crates, such as `tray-icon`, that `cargo tree` shows are not built into the app. Their licences are checked too.
 - **Native code** inside those crates: C and C++ sources, assembly and prebuilt libraries. A crate's declared licence does not cover the native code it bundles, which carries its own notices.
 - **npm packages** bundled into the frontend: every `package-lock.json` entry not marked as a dev dependency. Entries marked `devOptional` are counted, since an optional dependency of a shipped package can be bundled.
 
 ### What was found
 
-At the time of writing, 245 crates and 4 npm packages ship. Every one is allowed:
+At the time of writing, 245 crates and 4 npm packages are counted. Every one is allowed:
 
 - **Permissive** (MIT, Apache-2.0, BSD, ISC, Zlib, Unicode-3.0, Unlicense, CC0-1.0, 0BSD and similar): everything except the crates below. These require their copyright and licence notices to ship with the app.
 - **MPL-2.0**, a file-level copyleft: `cssparser`, `cssparser-macros`, `dtoa-short`, `option-ext` and `selectors`. Convertit does not modify them. A release must also tell users where the source of each one can be found. Their source is published on crates.io at the exact versions in `src-tauri/Cargo.lock`.
