@@ -377,3 +377,52 @@ test('a finished batch stays until the choices change', async () => {
   assert.include(container.querySelector('.virtual-list li')?.textContent, 'Will be converted');
   assert.strictEqual(status(), '');
 });
+
+test('images convert with an image format and quality, and other files are skipped', async () => {
+  answer({ start_batch: () => 4 });
+  const picture: FileDetail = { image: { format: 'png', width: 40, height: 30 } };
+  const names = ['clip.mp4', 'photo.png', 'logo.png'];
+  act(() =>
+    root.render(<ConvertPanel desktop generation={3} names={names} details={[twoTracks, picture, picture]} />),
+  );
+  // An audio format skips the images.
+  assert.include(container.textContent, '1 of 3 files will be converted');
+  assert.ok(container.querySelector('input[value="webp"]'));
+  assert.notOk([...container.querySelectorAll('label span')].some((item) => item.textContent === 'Quality'));
+  act(() => container.querySelector<HTMLInputElement>('input[value="webp"]')!.click());
+  assert.include(container.textContent, '2 of 3 files will be converted');
+  // Tracks are for audio only; quality is for images only.
+  const labels = () => [...container.querySelectorAll('label > span')].map((item) => item.textContent);
+  assert.notInclude(labels(), 'Audio track for');
+  assert.notInclude(labels(), 'Audio track');
+  assert.include(labels(), 'Quality');
+  const quality = [...container.querySelectorAll('select')].find((select) =>
+    select.textContent?.includes('Small size'),
+  )!;
+  assert.strictEqual(quality.value, 'balanced');
+  choose(quality, 'small');
+  const rows = () => [...container.querySelectorAll('.virtual-list li')].map((row) => row.textContent);
+  assert.deepEqual(rows(), [
+    'clip.mp4Skipped: This is not an image. Choose an audio format.',
+    'photo.pngWill be converted',
+    'logo.pngWill be converted',
+  ]);
+  await act(async () => button('Convert')!.click());
+  const [, args] = callOf('start_batch')!;
+  assert.deepEqual(args.preset, { format: 'webp', quality: 'small' });
+  assert.deepEqual(args.items, [
+    { index: 1, track: null },
+    { index: 2, track: null },
+  ]);
+  item({ kind: 'finished', name: 'photo.webp', larger: true }, 0);
+  assert.include(rows()[1], 'Saved photo.webp next to the original. It is larger than the original.');
+});
+
+test('PNG qualities say they stay lossless', () => {
+  const picture: FileDetail = { image: { format: 'jpeg', width: 4, height: 4 } };
+  act(() => root.render(<ConvertPanel desktop generation={1} names={['a.jpg']} details={[picture]} />));
+  act(() => container.querySelector<HTMLInputElement>('input[value="png"]')!.click());
+  const quality = container.querySelector<HTMLSelectElement>('select')!;
+  assert.include(quality.textContent, 'Small size: Lossless, compressed harder');
+  assert.notOk(button('Convert')?.disabled);
+});

@@ -11,7 +11,7 @@
 //! white. Animated WebP, and every other format, is refused with a reason.
 
 use std::fs;
-use std::io::{self, Cursor, Read, Write};
+use std::io::{self, BufRead, BufReader, Cursor, Read, Seek, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -1139,6 +1139,79 @@ pub fn check(written: &[u8], source: &DynamicImage, format: Format) -> Result<()
     Ok(())
 }
 
+/// What Convert shows about an image before converting it: its type and the size it is
+/// shown at, after its orientation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImageSummary {
+    pub format: Format,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// Reads what [`ImageSummary`] needs from `path` without decoding the pixels, and refuses
+/// what a conversion would refuse before decoding: other formats, animation, and files
+/// over the size limits. Damage in the pixel data shows only when converting. WebP files
+/// are read whole, so their chunks can be checked first; others only as far as their
+/// headers.
+pub fn inspect(path: &Path) -> Result<ImageSummary, ImageError> {
+    let mut file = fs::File::open(path).map_err(|_| ImageError::Unreadable)?;
+    let len = file.metadata().map_err(|_| ImageError::Unreadable)?.len();
+    if len > MAX_SOURCE_BYTES {
+        return Err(ImageError::FileTooLarge);
+    }
+    let mut head = Vec::new();
+    (&mut file)
+        .take(16)
+        .read_to_end(&mut head)
+        .map_err(|_| ImageError::Unreadable)?;
+    let format = sniff(&head)?;
+    file.rewind().map_err(|_| ImageError::Unreadable)?;
+    if format == Format::Webp {
+        let mut bytes = Vec::new();
+        file.take(MAX_SOURCE_BYTES)
+            .read_to_end(&mut bytes)
+            .map_err(|_| ImageError::Unreadable)?;
+        let riff = webp_riff(&bytes)?;
+        let decoder = WebPDecoder::new(Cursor::new(riff)).map_err(|_| ImageError::Unreadable)?;
+        if decoder.has_animation() {
+            return Err(ImageError::Animated);
+        }
+        return summarize(Cursor::new(riff), format);
+    }
+    summarize(BufReader::new(file), format)
+}
+
+fn summarize(reader: impl BufRead + Seek, format: Format) -> Result<ImageSummary, ImageError> {
+    use image::metadata::Orientation;
+    let mut limits = Limits::default();
+    limits.max_alloc = Some(MAX_ALLOC);
+    let mut reader = ImageReader::with_format(reader, format.image_format());
+    reader.limits(limits);
+    let mut decoder = reader.into_decoder().map_err(|_| ImageError::Unreadable)?;
+    let (width, height) = decoder.dimensions();
+    if u64::from(width) * u64::from(height) > MAX_PIXELS {
+        return Err(ImageError::TooLarge { width, height });
+    }
+    let turned = matches!(
+        decoder.orientation().map_err(|_| ImageError::Unreadable)?,
+        Orientation::Rotate90
+            | Orientation::Rotate270
+            | Orientation::Rotate90FlipH
+            | Orientation::Rotate270FlipH
+    );
+    let (width, height) = if turned {
+        (height, width)
+    } else {
+        (width, height)
+    };
+    Ok(ImageSummary {
+        format,
+        width,
+        height,
+    })
+}
+
 /// Reads `source`, at most [`MAX_SOURCE_BYTES`] of it.
 fn read_source(source: &Path) -> Result<Vec<u8>, String> {
     let file = fs::File::open(source).map_err(|_| "The image could not be opened.".to_string())?;
@@ -1950,6 +2023,75 @@ mod tests {
             seen.cells
                 .iter()
                 .all(|cell| (cell - 0.299 * 128.0).abs() < 0.01)
+        );
+    }
+
+    #[test]
+    fn inspection_reads_the_shown_size_and_refuses_what_conversion_would() {
+        let tmp = TempDir::new("inspect");
+        let write = |name: &str, bytes: &[u8]| {
+            let path = tmp.0.join(name);
+            fs::write(&path, bytes).unwrap();
+            path
+        };
+        let turned = write("turned.jpg", &fixture("orientation-6.jpg"));
+        assert_eq!(
+            inspect(&turned),
+            Ok(ImageSummary {
+                format: Format::Jpeg,
+                width: 16,
+                height: 32
+            })
+        );
+        let png = write(
+            "named.webp",
+            &encoded(&DynamicImage::ImageRgba8(with_holes(40, 30)), Format::Png),
+        );
+        // The contents decide the type, not the name.
+        assert_eq!(
+            inspect(&png),
+            Ok(ImageSummary {
+                format: Format::Png,
+                width: 40,
+                height: 30
+            })
+        );
+        let webp_bytes = encode(
+            &Decoded {
+                image: DynamicImage::ImageRgb8(photo(24, 12)),
+                icc: None,
+            },
+            ImagePreset {
+                format: Format::Webp,
+                quality: Quality::High,
+            },
+        )
+        .unwrap();
+        let webp = write("still.webp", &webp_bytes);
+        assert_eq!(inspect(&webp).unwrap().width, 24);
+        let animated = write("moving.webp", &fixture("animated.webp"));
+        assert_eq!(inspect(&animated), Err(ImageError::Animated));
+        let gif = write("old.png", b"GIF89a\x01\x00\x01\x00\x00\x00\x00;");
+        assert_eq!(inspect(&gif), Err(ImageError::Unsupported(Some("GIF"))));
+        let mut huge = webp_bytes.clone();
+        huge[4..8].copy_from_slice(&u32::MAX.to_le_bytes());
+        let huge = write("huge.webp", &huge);
+        assert_eq!(inspect(&huge), Err(ImageError::Unreadable));
+        assert_eq!(
+            inspect(&tmp.0.join("missing.png")),
+            Err(ImageError::Unreadable)
+        );
+        // Nothing is written.
+        assert_eq!(
+            tmp.names(),
+            [
+                "huge.webp",
+                "moving.webp",
+                "named.webp",
+                "old.png",
+                "still.webp",
+                "turned.jpg"
+            ]
         );
     }
 

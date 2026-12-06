@@ -2,7 +2,17 @@ import { Channel, invoke } from '@tauri-apps/api/core';
 import { useEffect, useId, useRef, useState } from 'react';
 import type { FileDetail } from './inspection';
 import { trackLabel } from './inspection';
-import { blocker, PRESETS, type Preset } from './job';
+import {
+  type AudioPreset,
+  blocker,
+  IMAGE_FORMATS,
+  type ImageQuality,
+  isImagePreset,
+  type Preset,
+  PRESETS,
+  QUALITIES,
+} from './job';
+import type { ImageFormat } from './inspection';
 import { applyEvent, type BatchEvent, batchStatus, isActive, planBatch, type Row, rowStatus } from './queue';
 import { VirtualList } from './VirtualList';
 
@@ -19,6 +29,11 @@ interface Run {
   rows: Row[];
   job: number | null;
   done: boolean;
+}
+
+/** PNG is always lossless: its qualities only change how hard it is compressed. */
+function pngHint(quality: ImageQuality) {
+  return quality === 'small' ? 'Lossless, compressed harder (slower).' : 'Lossless.';
 }
 
 function errorText(error: unknown, fallback: string) {
@@ -53,7 +68,9 @@ export function ConvertPanel({
 }) {
   const id = useId();
   const [fileIndex, setFileIndex] = useState(0);
-  const [preset, setPreset] = useState<Preset>('mp3');
+  // The chosen format: an audio preset, or an image format used with `quality`.
+  const [choice, setChoice] = useState<AudioPreset | ImageFormat>('mp3');
+  const [quality, setQuality] = useState<ImageQuality>('balanced');
   // The audio track picked for each file; others use their first track.
   const [tracks, setTracks] = useState<ReadonlyMap<number, number>>(new Map());
   const [limits, setLimits] = useState<Limits | null>(null);
@@ -101,6 +118,9 @@ export function ConvertPanel({
     return audio.some((item) => item.index === picked) ? (picked ?? null) : (audio[0]?.index ?? null);
   };
 
+  const imageFormat = IMAGE_FORMATS.find((item) => item.value === choice)?.value;
+  const preset: Preset = imageFormat ? { format: imageFormat, quality } : (choice as AudioPreset);
+  const forAudio = !isImagePreset(preset);
   const index = fileIndex < names.length ? fileIndex : 0;
   const fileTracks = tracksOf(index);
   const chosenTrack = trackOf(index);
@@ -247,7 +267,7 @@ export function ConvertPanel({
     <section className="convert-panel" aria-labelledby={`${id}-title`}>
       <h3 id={`${id}-title`}>Convert</h3>
       <div className="convert-fields">
-        {names.length > 1 && (
+        {forAudio && names.length > 1 && (
           <label className="field">
             <span>Audio track for</span>
             <select
@@ -263,28 +283,55 @@ export function ConvertPanel({
             </select>
           </label>
         )}
-        <fieldset className="presets" disabled={running}>
+        <fieldset className="preset-groups" disabled={running}>
           <legend>Format</legend>
-          {PRESETS.map((item) => (
-            <label key={item.value} className="preset">
-              <input
-                type="radio"
-                name={`${id}-preset`}
-                value={item.value}
-                checked={preset === item.value}
-                onChange={() => {
-                  setPreset(item.value);
-                  if (batch?.done) setBatch(null);
-                }}
-              />
-              <span>
-                {item.label}
-                <small>{item.hint}</small>
-              </span>
-            </label>
+          {[
+            { group: 'Audio', items: PRESETS },
+            { group: 'Image', items: IMAGE_FORMATS },
+          ].map(({ group, items }) => (
+            <fieldset key={group} className="presets">
+              <legend>{group}</legend>
+              {items.map((item) => (
+                <label key={item.value} className="preset">
+                  <input
+                    type="radio"
+                    name={`${id}-preset`}
+                    value={item.value}
+                    checked={choice === item.value}
+                    onChange={() => {
+                      setChoice(item.value);
+                      if (batch?.done) setBatch(null);
+                    }}
+                  />
+                  <span>
+                    {item.label}
+                    <small>{item.hint}</small>
+                  </span>
+                </label>
+              ))}
+            </fieldset>
           ))}
         </fieldset>
-        {fileTracks.length > 1 && (
+        {imageFormat && (
+          <label className="field">
+            <span>Quality</span>
+            <select
+              value={quality}
+              disabled={running}
+              onChange={(event) => {
+                setQuality(event.target.value as ImageQuality);
+                if (batch?.done) setBatch(null);
+              }}
+            >
+              {QUALITIES.map((item) => (
+                <option key={item.value} value={item.value}>
+                  {`${item.label}: ${imageFormat === 'png' ? pngHint(item.value) : item.hint}`}
+                </option>
+              ))}
+            </select>
+          </label>
+        )}
+        {forAudio && fileTracks.length > 1 && (
           <label className="field">
             <span>Audio track</span>
             <select

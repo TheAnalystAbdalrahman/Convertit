@@ -14,15 +14,43 @@ export interface MediaSummary {
   audio: AudioTrack[];
 }
 
+export type ImageFormat = 'jpeg' | 'png' | 'webp';
+
+/** An image's type, and its size as it is shown, after its orientation. */
+export interface ImageSummary {
+  format: ImageFormat;
+  width: number;
+  height: number;
+}
+
 /** Sent by Rust while it inspects the chosen files. Indexes follow the chosen order. */
 export type InspectUpdate =
   | { kind: 'started'; count: number; engineVersion: string; generation: number }
   | { kind: 'engineUnavailable'; message: string }
-  | { kind: 'file'; index: number; summary: MediaSummary | null; error: string | null }
+  | {
+      kind: 'file';
+      index: number;
+      summary: MediaSummary | null;
+      image?: ImageSummary | null;
+      error: string | null;
+    }
   | { kind: 'done' }
   | { kind: 'superseded' };
 
-export type FileDetail = { summary: MediaSummary } | { error: string };
+export type FileDetail = { summary: MediaSummary } | { image: ImageSummary } | { error: string };
+
+export const IMAGE_FORMAT_NAMES: Record<ImageFormat, string> = { jpeg: 'JPEG', png: 'PNG', webp: 'WebP' };
+
+/** What one inspection update says about its file. */
+export function detailOf(update: {
+  summary: MediaSummary | null;
+  image?: ImageSummary | null;
+  error: string | null;
+}): FileDetail {
+  if (update.summary) return { summary: update.summary };
+  if (update.image) return { image: update.image };
+  return { error: update.error ?? 'This file could not be read.' };
+}
 
 /** `m:ss` or `h:mm:ss`. Unknown or invalid lengths read "unknown length". */
 export function formatDuration(seconds: number | null): string {
@@ -59,6 +87,18 @@ export function trackLabel(track: AudioTrack): string {
   ]
     .filter(Boolean)
     .join(' ');
+}
+
+/** Such as "JPEG · 4000 × 3000". */
+export function describeImage(image: ImageSummary): string {
+  return `${IMAGE_FORMAT_NAMES[image.format]} · ${image.width} × ${image.height}`;
+}
+
+/** The line shown under a chosen file. */
+export function describeDetail(detail: FileDetail): string {
+  if ('error' in detail) return detail.error;
+  if ('image' in detail) return describeImage(detail.image);
+  return describe(detail.summary);
 }
 
 /** One line per file, such as "MOV · 0:01 · video · 2 audio tracks: 1. AAC mono, 2. AAC stereo". */

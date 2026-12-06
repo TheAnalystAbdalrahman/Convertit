@@ -1,5 +1,5 @@
 /** Job history model: the recorded conversions the Convert page lists. */
-import { PRESETS, type Preset } from './job';
+import { presetLabel, type Preset } from './job';
 
 export type RecordState = 'queued' | 'running' | 'succeeded' | 'failed' | 'cancelled' | 'interrupted';
 
@@ -34,7 +34,7 @@ const STATE_TEXT: Record<RecordState, string> = {
 
 /** What happened to a job, such as "MP3 · Converted to song.mp3". */
 export function describeJob(job: HistoryJob): string {
-  const preset = PRESETS.find((item) => item.value === job.preset)?.label ?? job.preset;
+  const preset = presetLabel(job.preset);
   const state = STATE_TEXT[job.state];
   const outcome = job.output ? `${state} to ${job.output}` : state;
   return job.message ? `${preset} · ${outcome}. ${job.message}` : `${preset} · ${outcome}`;

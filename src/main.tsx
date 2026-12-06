@@ -4,7 +4,7 @@ import { flushSync } from 'react-dom';
 import { createRoot } from 'react-dom/client';
 import { ConvertPanel } from './convert/ConvertPanel';
 import { JobHistory } from './convert/JobHistory';
-import { describe, type FileDetail, type InspectUpdate } from './convert/inspection';
+import { describeDetail, detailOf, type FileDetail, type InspectUpdate } from './convert/inspection';
 import { RenameWorkspace } from './rename/RenameWorkspace';
 import './styles.css';
 
@@ -109,10 +109,8 @@ function InputPicker({
           break;
         case 'file': {
           read += 1;
-          const detail: FileDetail = update.summary
-            ? { summary: update.summary }
-            : { error: update.error ?? 'This file could not be read.' };
-          if (!update.summary) failed += 1;
+          const detail: FileDetail = detailOf(update);
+          if ('error' in detail) failed += 1;
           setDetails((previous) => {
             const next = [...previous];
             next[update.index] = detail;
@@ -215,7 +213,7 @@ function InputPicker({
     <section className="picker" aria-labelledby="picker-title">
       <h3 id="picker-title">Input files</h3>
       <div className="dropzone" data-dragging={dragging || undefined} aria-busy={picking}>
-        <p>{dragging ? 'Release to add the dropped files.' : 'Drop MP4, M4A or WAV files here, or'}</p>
+        <p>{dragging ? 'Release to add the dropped files.' : 'Drop MP4, M4A or WAV files, or JPEG, PNG or WebP images, here, or'}</p>
         <button
           type="button"
           className="btn"
@@ -236,7 +234,7 @@ function InputPicker({
                 <span className="file-name">{name}</span>
                 {detail && (
                   <span className="file-detail" data-error={'error' in detail || undefined}>
-                    {'error' in detail ? detail.error : describe(detail.summary)}
+                    {describeDetail(detail)}
                   </span>
                 )}
               </li>

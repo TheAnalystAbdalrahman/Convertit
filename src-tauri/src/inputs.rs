@@ -21,14 +21,33 @@ use std::fs;
 use std::path::{Component, Path, PathBuf};
 
 pub const MEDIA_EXTENSIONS: [&str; 3] = ["mp4", "m4a", "wav"];
+pub const IMAGE_EXTENSIONS: [&str; 4] = ["jpg", "jpeg", "png", "webp"];
+/// Everything Convert takes: media, then images.
+pub const CONVERT_EXTENSIONS: [&str; 7] = ["mp4", "m4a", "wav", "jpg", "jpeg", "png", "webp"];
 pub const MAX_OFFERED_ITEMS: usize = 1000;
 pub const TOO_MANY_ITEMS: &str = "You can add up to 1,000 items at a time.";
 
-/// Case-insensitive check against [`MEDIA_EXTENSIONS`].
-pub fn has_media_extension(path: &Path) -> bool {
+/// Case-insensitive check of `path`'s extension against `extensions`.
+fn has_extension(path: &Path, extensions: &[&str]) -> bool {
     path.extension()
         .and_then(|ext| ext.to_str())
-        .is_some_and(|ext| MEDIA_EXTENSIONS.iter().any(|m| ext.eq_ignore_ascii_case(m)))
+        .is_some_and(|ext| extensions.iter().any(|m| ext.eq_ignore_ascii_case(m)))
+}
+
+/// Case-insensitive check against [`MEDIA_EXTENSIONS`].
+#[cfg(test)]
+pub fn has_media_extension(path: &Path) -> bool {
+    has_extension(path, &MEDIA_EXTENSIONS)
+}
+
+/// Case-insensitive check against [`IMAGE_EXTENSIONS`].
+pub fn has_image_extension(path: &Path) -> bool {
+    has_extension(path, &IMAGE_EXTENSIONS)
+}
+
+/// Case-insensitive check against [`CONVERT_EXTENSIONS`].
+pub fn has_convert_extension(path: &Path) -> bool {
+    has_extension(path, &CONVERT_EXTENSIONS)
 }
 
 /// The bound on one selection, applied to the raw number of offered items.
@@ -116,7 +135,7 @@ enum Kind {
 
 /// Applies the module policy to the dialog's or a drop's items. Blocking; never recursive.
 pub fn classify(offered: &[PathBuf]) -> Result<Accepted, &'static str> {
-    classify_with(offered, local_volume, has_media_extension)
+    classify_with(offered, local_volume, has_convert_extension)
 }
 
 /// [`classify`] for tools that take any kind of file, such as Rename.
@@ -389,6 +408,18 @@ mod tests {
         assert!(has_media_extension(Path::new("a.m4A")));
         assert!(!has_media_extension(Path::new("a.mp4.txt")));
         assert!(!has_media_extension(Path::new("mp4")));
+        assert!(has_image_extension(Path::new("a.JPEG")));
+        assert!(has_image_extension(Path::new("a.WebP")));
+        assert!(!has_image_extension(Path::new("a.gif")));
+        assert!(!has_media_extension(Path::new("a.png")));
+        for name in [
+            "a.mp4", "a.M4A", "a.wav", "a.jpg", "a.Jpeg", "a.PNG", "a.webp",
+        ] {
+            assert!(has_convert_extension(Path::new(name)), "{name}");
+        }
+        for name in ["a.gif", "a.heic", "a.avif", "a.mp3", "png"] {
+            assert!(!has_convert_extension(Path::new(name)), "{name}");
+        }
     }
 
     #[test]

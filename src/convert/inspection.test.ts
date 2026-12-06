@@ -1,5 +1,5 @@
 import { assert, test } from 'vitest';
-import { channelLabel, describe, formatDuration } from './inspection';
+import { channelLabel, describe, describeDetail, describeImage, detailOf, formatDuration } from './inspection';
 
 test('durations read as m:ss or h:mm:ss', () => {
   assert.strictEqual(formatDuration(1), '0:01');
@@ -43,4 +43,14 @@ test('summaries list every audio track in order', () => {
     describe({ container: 'mov', durationSeconds: null, hasVideo: true, audio: [] }),
     'MOV · unknown length · video · no audio',
   );
+});
+
+test('images read as their type and shown size, and updates become details', () => {
+  const image = { format: 'webp', width: 1200, height: 800 } as const;
+  assert.strictEqual(describeImage(image), 'WebP · 1200 × 800');
+  assert.deepEqual(detailOf({ summary: null, image, error: null }), { image });
+  assert.deepEqual(detailOf({ summary: null, image: null, error: 'Damaged.' }), { error: 'Damaged.' });
+  assert.deepEqual(detailOf({ summary: null, error: null }), { error: 'This file could not be read.' });
+  assert.strictEqual(describeDetail({ image }), 'WebP · 1200 × 800');
+  assert.strictEqual(describeDetail({ error: 'Damaged.' }), 'Damaged.');
 });
