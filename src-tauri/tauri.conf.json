@@ -25,7 +25,9 @@
             "allow-watch-input-drops",
             "allow-choose-rename-files",
             "allow-preview-renames",
-            "allow-inspect-inputs"
+            "allow-inspect-inputs",
+            "allow-start-conversion",
+            "allow-cancel-conversion"
           ]
         }
       ],

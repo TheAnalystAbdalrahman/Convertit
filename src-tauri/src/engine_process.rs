@@ -192,6 +192,8 @@ impl std::error::Error for RunError {}
 /// Runs `program` with `args`, enforcing `limits`. Stdin is closed.
 ///
 /// See the module documentation for the supported process scope and time bound.
+// The app itself runs engines through `run_engine_watched`; tests use this shorthand.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn run_engine(
     program: &Path,
     args: &[OsString],
