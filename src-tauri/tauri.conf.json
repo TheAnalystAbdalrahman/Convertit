@@ -30,8 +30,11 @@
             "allow-undo-renames",
             "allow-inspect-inputs",
             "allow-start-conversion",
+            "allow-retry-conversion",
             "allow-cancel-conversion",
-            "allow-show-conversion-output"
+            "allow-show-conversion-output",
+            "allow-list-jobs",
+            "allow-clear-finished-jobs"
           ]
         }
       ],

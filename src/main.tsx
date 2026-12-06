@@ -1,8 +1,9 @@
 import { Channel, invoke, isTauri } from '@tauri-apps/api/core';
-import { StrictMode, useEffect, useRef, useState } from 'react';
+import { StrictMode, useCallback, useEffect, useRef, useState } from 'react';
 import { flushSync } from 'react-dom';
 import { createRoot } from 'react-dom/client';
 import { ConvertPanel } from './convert/ConvertPanel';
+import { JobHistory } from './convert/JobHistory';
 import { describe, type FileDetail, type InspectUpdate } from './convert/inspection';
 import { RenameWorkspace } from './rename/RenameWorkspace';
 import './styles.css';
@@ -62,12 +63,15 @@ function InputPicker({
   desktop,
   ready,
   onDropNotice,
+  onJobEnded,
 }: {
   desktop: boolean;
   /** True only once Rust has acknowledged that Convert is the active workspace. */
   ready: boolean;
   /** Workspace-level notice for drops that Rust ignored; `''` clears it. Must be stable. */
   onDropNotice: (message: string) => void;
+  /** Called when a conversion ends. */
+  onJobEnded: () => void;
 }) {
   const [names, setNames] = useState<string[]>([]);
   const [picking, setPicking] = useState(false);
@@ -247,6 +251,7 @@ function InputPicker({
         names={names}
         details={details}
         unreadable={unreadable}
+        onEnded={onJobEnded}
       />
     </section>
   );
@@ -260,6 +265,9 @@ function App() {
   );
   const [active, setActive] = useState<Tool>(TOOLS[0]);
   const [dropNotice, setDropNotice] = useState('');
+  // Bumped when a conversion ends, so the job history reloads.
+  const [jobsEnded, setJobsEnded] = useState(0);
+  const jobEnded = useCallback(() => setJobsEnded((count) => count + 1), []);
   // Whether Rust has acknowledged Convert as the active workspace. The browser preview has no
   // backend, so it is never ready and the picker stays disabled there as before.
   const [ready, setReady] = useState(false);
@@ -399,7 +407,13 @@ function App() {
         <h2>{active.name}</h2>
         <p className="plan">Planned: {active.plan}</p>
         <div hidden={!isConvert}>
-          <InputPicker desktop={desktop} ready={ready} onDropNotice={setDropNotice} />
+          <InputPicker
+            desktop={desktop}
+            ready={ready}
+            onDropNotice={setDropNotice}
+            onJobEnded={jobEnded}
+          />
+          <JobHistory desktop={desktop} refresh={jobsEnded} />
         </div>
         <div hidden={!isRename}>
           <RenameWorkspace desktop={desktop} visible={isRename} />

@@ -12,8 +12,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "undo_renames",
             "inspect_inputs",
             "start_conversion",
+            "retry_conversion",
             "cancel_conversion",
             "show_conversion_output",
+            "list_jobs",
+            "clear_finished_jobs",
         ]),
     ))?;
     Ok(())

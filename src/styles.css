@@ -474,6 +474,25 @@ button {
   font-size: 0.875rem;
 }
 
+.history {
+  max-height: 16rem;
+}
+
+.history li {
+  grid-template-columns: 1fr auto;
+  column-gap: 0.75rem;
+  align-items: center;
+}
+
+.history li > button {
+  grid-column: 2;
+  grid-row: 1 / span 2;
+}
+
+.job-history .row {
+  margin-top: 0.75rem;
+}
+
 .file-detail[data-error] {
   font-weight: 600;
   text-decoration: underline dotted;

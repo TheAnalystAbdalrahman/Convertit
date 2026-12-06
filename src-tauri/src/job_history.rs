@@ -5,11 +5,14 @@
 //! unfinished outputs they reserved are removed if they are still the files Convertit
 //! created. One that cannot be removed now stays recorded and is tried again next launch.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
+use serde::Serialize;
+
 use crate::convert_job::JobEnd;
-use crate::job_store::{Details, JobError, JobState, JobStore};
+use crate::job_store::{Details, JobError, JobRecord, JobState, JobStore};
+use crate::media_convert::Preset;
 use crate::output_file;
 
 pub const IN_USE: &str = "Another Convertit window is converting files. Close it to convert here.";
@@ -18,6 +21,53 @@ pub struct JobHistory {
     /// `None` when the app's data folder could not be found.
     dir: Option<PathBuf>,
     store: Mutex<Option<JobStore>>,
+    /// Why an earlier history was set aside, until the history is next cleared.
+    notice: Mutex<Option<String>>,
+}
+
+/// One job as the page shows it: file names, never paths.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct JobView {
+    pub id: String,
+    pub name: String,
+    pub preset: Preset,
+    pub state: JobState,
+    pub updated_ms: u64,
+    pub message: Option<String>,
+    /// The converted file's name, for a job that succeeded.
+    pub output: Option<String>,
+    /// Failed, cancelled and interrupted jobs whose unfinished output is gone.
+    pub can_retry: bool,
+}
+
+impl JobView {
+    fn of(job: &JobRecord) -> Self {
+        Self {
+            id: job.id.clone(),
+            name: file_name(&job.source.path),
+            preset: job.preset,
+            state: job.state,
+            updated_ms: job.updated_ms,
+            message: job.message.clone(),
+            output: job.output.as_deref().map(file_name),
+            can_retry: job.state.can_become(JobState::Queued) && job.partial.is_none(),
+        }
+    }
+}
+
+fn file_name(path: &Path) -> String {
+    path.file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default()
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HistoryView {
+    pub notice: Option<String>,
+    /// Most recently changed first.
+    pub jobs: Vec<JobView>,
 }
 
 impl JobHistory {
@@ -25,7 +75,27 @@ impl JobHistory {
         Self {
             dir,
             store: Mutex::new(None),
+            notice: Mutex::new(None),
         }
+    }
+
+    /// The history as the page shows it.
+    pub fn view(&self) -> Result<HistoryView, String> {
+        let mut jobs: Vec<JobView> =
+            self.with(|store| Ok(store.jobs().iter().rev().map(JobView::of).collect()))?;
+        // Stable, so jobs changed in the same millisecond stay newest first.
+        jobs.sort_by_key(|job| std::cmp::Reverse(job.updated_ms));
+        let notice = self.notice.lock().ok().and_then(|notice| notice.clone());
+        Ok(HistoryView { notice, jobs })
+    }
+
+    /// Removes finished jobs from the history; files are not touched. Returns how many.
+    pub fn clear(&self) -> Result<usize, String> {
+        let cleared = self.with(JobStore::clear_finished)?;
+        if let Ok(mut notice) = self.notice.lock() {
+            *notice = None;
+        }
+        Ok(cleared)
     }
 
     /// Runs `change` on the store, opening it and recovering the last session first if
@@ -57,6 +127,9 @@ impl JobHistory {
                 format!("The job history could not be opened ({}).", error.kind())
             }
         })?;
+        if let (Some(notice), Ok(mut kept)) = (opened.notice, self.notice.lock()) {
+            *kept = Some(notice);
+        }
         for (id, partial) in opened.partials {
             let identity = (partial.volume, partial.file);
             if output_file::remove_unsettled(&partial.path, identity).unwrap_or(false) {
@@ -220,6 +293,81 @@ mod tests {
         drop(first);
         second.with(|_| Ok(())).unwrap();
         assert!(JobHistory::new(None).with(|_| Ok(())).is_err());
+    }
+
+    #[test]
+    fn the_page_sees_names_newest_first_and_what_can_be_retried() {
+        let dir = Dir::new();
+        // A history that cannot be read is set aside, and the page is told until cleared.
+        fs::create_dir_all(dir.0.join("jobs")).unwrap();
+        fs::write(dir.0.join("jobs").join("jobs.json"), "not json").unwrap();
+        let history = dir.history();
+        let source = dir.0.join("song ü.mp4");
+        fs::write(&source, "source").unwrap();
+        let (done, failed, pending) = history
+            .with(|store| {
+                let mut run = |preset, end: JobState, details: Details| {
+                    let id = store.queue(Fingerprint::of(&source).unwrap(), preset, None)?;
+                    store.transition(&id, JobState::Running, Details::default())?;
+                    if end == JobState::Failed && !details.partial_gone {
+                        let partial = Partial {
+                            path: dir.0.join(".convertit-1-1.part"),
+                            volume: 1,
+                            file: [1; 16],
+                        };
+                        store.record_partial(&id, partial)?;
+                    }
+                    store.transition(&id, end, details)?;
+                    Ok::<_, JobError>(id)
+                };
+                let done = run(
+                    Preset::Mp3,
+                    JobState::Succeeded,
+                    Details {
+                        output: Some(dir.0.join("song ü.mp3")),
+                        ..Details::default()
+                    },
+                )?;
+                let failed = run(
+                    Preset::M4aCopy,
+                    JobState::Failed,
+                    Details {
+                        message: Some("FFmpeg failed.".into()),
+                        partial_gone: true,
+                        ..Details::default()
+                    },
+                )?;
+                // Its unfinished output is still recorded, so it cannot be retried yet.
+                let pending = run(Preset::Mp3, JobState::Failed, Details::default())?;
+                Ok((done, failed, pending))
+            })
+            .unwrap();
+
+        let view = history.view().unwrap();
+        assert!(view.notice.as_deref().unwrap().contains("set aside"));
+        let ids: Vec<&str> = view.jobs.iter().map(|job| job.id.as_str()).collect();
+        assert_eq!(ids, [&pending, &failed, &done]);
+        let [pending, failed, done] = &view.jobs[..] else {
+            panic!("three jobs");
+        };
+        assert_eq!(done.name, "song ü.mp4");
+        assert_eq!(done.output.as_deref(), Some("song ü.mp3"));
+        assert!(!done.can_retry);
+        assert!(failed.can_retry);
+        assert_eq!(failed.message.as_deref(), Some("FFmpeg failed."));
+        assert!(!pending.can_retry);
+        // The page gets names, never paths.
+        let json = serde_json::to_string(&view).unwrap();
+        assert!(!json.contains("convertit-history"), "{json}");
+        assert!(json.contains(r#""canRetry":true"#), "{json}");
+        assert!(json.contains(r#""state":"failed""#), "{json}");
+
+        // Clearing keeps the job whose output is not yet removed, and ends the notice.
+        assert_eq!(history.clear().unwrap(), 2);
+        let view = history.view().unwrap();
+        assert_eq!(view.notice, None);
+        assert_eq!(view.jobs.len(), 1);
+        assert!(source.exists());
     }
 
     #[test]
