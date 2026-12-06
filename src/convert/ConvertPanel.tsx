@@ -15,6 +15,7 @@ import {
 import type { ImageFormat } from './inspection';
 import { applyEvent, type BatchEvent, batchStatus, isActive, planBatch, type Row, rowStatus } from './queue';
 import { VirtualList } from './VirtualList';
+import { StatusLine } from '../StatusLine';
 
 const ROW_HEIGHT = 64;
 const LIST_HEIGHT = ROW_HEIGHT * 6;
@@ -400,13 +401,12 @@ export function ConvertPanel({
           />
         </div>
       )}
-      <p
-        role="status"
+      <StatusLine
         className="job-status"
-        data-ok={batch?.done && single?.outcome ? single.outcome === 'converted' : undefined}
-      >
-        {batch ? (running && cancelling ? 'Cancelling…' : batchStatus(batch.rows, batch.done)) : ''}
-      </p>
+        ok={batch?.done && single?.outcome ? single.outcome === 'converted' : undefined}
+        text={batch ? (running && cancelling ? 'Cancelling…' : batchStatus(batch.rows, batch.done)) : ''}
+        urgent={!running || cancelling}
+      />
       {shown && shown.length > 1 && (
         <VirtualList
           count={shown.length}

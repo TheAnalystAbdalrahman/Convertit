@@ -3,6 +3,7 @@ import { useId, useLayoutEffect, useRef, useState } from 'react';
 import { describeDetail, type FileDetail } from '../convert/inspection';
 import type { ConvertEvent } from '../convert/job';
 import { initialOrder, leaveOut, mergeAdvance, mergeText, move, type MergeState } from './model';
+import { StatusLine } from '../StatusLine';
 
 function errorText(error: unknown, fallback: string) {
   return typeof error === 'string' ? error : fallback;
@@ -251,9 +252,12 @@ export function MergePanel({
           <progress max={1} value={merge.fraction ?? undefined} aria-label="Merge progress" />
         </div>
       )}
-      <p role="status" className="job-status" data-ok={merge.stage === 'ended' ? merge.ok : undefined}>
-        {running && cancelling ? 'Cancelling…' : status}
-      </p>
+      <StatusLine
+        className="job-status"
+        ok={merge.stage === 'ended' ? merge.ok : undefined}
+        text={running && cancelling ? 'Cancelling…' : status}
+        urgent={!running || cancelling}
+      />
       {merge.stage === 'ended' && merge.saved && run?.job != null && (
         <button type="button" className="btn btn-quiet" onClick={() => void showOutput()}>
           Show in folder

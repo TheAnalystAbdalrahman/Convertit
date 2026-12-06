@@ -17,6 +17,7 @@ import {
   splitBlocker,
   splitStatus,
 } from './model';
+import { StatusLine } from '../StatusLine';
 
 function errorText(error: unknown, fallback: string) {
   return typeof error === 'string' ? error : fallback;
@@ -456,9 +457,7 @@ export function SplitPanel({
           })}
         </ol>
       )}
-      <p role="status" className="job-status">
-        {batch ? splitStatus(batch.rows, batch.done) : ''}
-      </p>
+      <StatusLine className="job-status" text={batch ? splitStatus(batch.rows, batch.done) : ''} urgent={!running} />
       {/* Each part's ending is read out once, with where a fast cut really runs. */}
       <div role="log" className="visually-hidden">
         {batch?.ended.map((item) => (
