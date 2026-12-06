@@ -9,12 +9,20 @@
 //! - Exit 0: the page count qpdf printed.
 //! - Exit 3: qpdf succeeded with warnings, as when it rebuilt a damaged cross-reference
 //!   table. The page count is kept and marked as repaired.
-//! - Exit 2: an error, told apart by the last line qpdf printed: a password is needed, the
-//!   file could not be opened, or it is not a PDF at all. Anything else is a damaged PDF.
+//! - Exit 2: an error, told apart by the last message qpdf printed: a password is needed,
+//!   the file uses encryption qpdf does not support, the file could not be opened, or it is
+//!   not a PDF at all. Anything else is a damaged PDF.
 //! - Any other exit, or output that is not a page count, is an engine failure.
 //!
 //! The wording matched here is that of the pinned qpdf version. A test runs the real engine
 //! against generated files for each class when `CONVERTIT_PDF_ENGINE_DIR` is set.
+//!
+//! # Paths
+//!
+//! qpdf opens files by their plain path, without Windows' long-path support: it cannot open a
+//! verbatim path (`\\?\C:\...`), and fails on any path of 260 characters or more. Verbatim
+//! drive paths are therefore passed in their plain form, and a path that is still too long is
+//! refused with its own error before qpdf runs.
 
 // The PDF tools (#21, #22, #26) are the first callers. Until they land, only tests use this.
 #![cfg_attr(not(test), allow(dead_code))]
@@ -22,11 +30,13 @@
 use std::ffi::OsString;
 use std::fmt;
 use std::io;
-use std::path::Path;
+use std::os::windows::ffi::OsStrExt;
+use std::path::{Component, Path, PathBuf, Prefix};
 use std::time::Duration;
 
 use serde::Serialize;
 
+use crate::engine_locator;
 use crate::engine_process::{self, Limits, NoWatch, RunError};
 use crate::pdf_engine::PdfEngine;
 
@@ -37,6 +47,9 @@ const LIMITS: Limits = Limits {
     max_stdout: 64,
     max_stderr: 64 * 1024,
 };
+
+/// qpdf fails on a path this long or longer, in UTF-16 units (Windows' `MAX_PATH`).
+const MAX_ENGINE_PATH: usize = 260;
 
 /// What qpdf reported about a readable PDF.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -49,10 +62,14 @@ pub struct PdfInfo {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PdfError {
-    /// Inputs must be absolute paths chosen on the native side.
-    RelativeInput,
+    /// The path is not an absolute path on a local drive.
+    NotLocal,
+    /// The path is too long for qpdf to open.
+    PathTooLong,
     /// The PDF needs a password to open.
     PasswordRequired,
+    /// The PDF uses a security handler or encryption revision qpdf does not support.
+    UnsupportedEncryption,
     /// The file could not be opened, for example because it no longer exists.
     Unreadable,
     /// The file has no PDF header and qpdf could not recover anything.
@@ -68,9 +85,15 @@ pub enum PdfError {
 impl fmt::Display for PdfError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::RelativeInput => f.write_str("The file path is not absolute."),
+            Self::NotLocal => f.write_str("Only files on a local drive can be read."),
+            Self::PathTooLong => f.write_str(
+                "This file's path is too long for the PDF engine. Move it to a folder with a shorter path.",
+            ),
             Self::PasswordRequired => {
                 f.write_str("This PDF is protected by a password, so Convertit cannot open it.")
+            }
+            Self::UnsupportedEncryption => {
+                f.write_str("This PDF uses a kind of encryption Convertit cannot open.")
             }
             Self::Unreadable => f.write_str(
                 "This file could not be opened. It may have been moved, deleted or locked.",
@@ -94,14 +117,39 @@ impl fmt::Display for PdfError {
 
 impl std::error::Error for PdfError {}
 
+/// The form of `path` qpdf can open: a local drive path, verbatim prefix removed, shorter
+/// than [`MAX_ENGINE_PATH`]. It starts with a drive letter, never with `-` or `@`, so qpdf
+/// cannot read it as an option or an argument file.
+pub fn engine_path(path: &Path) -> Result<PathBuf, PdfError> {
+    if !engine_locator::is_local_drive_path(path) {
+        return Err(PdfError::NotLocal);
+    }
+    let mut plain = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::Prefix(prefix) => match prefix.kind() {
+                Prefix::Disk(letter) | Prefix::VerbatimDisk(letter) => {
+                    plain.push(format!("{}:\\", char::from(letter)));
+                }
+                _ => return Err(PdfError::NotLocal),
+            },
+            Component::RootDir => {}
+            Component::Normal(name) => plain.push(name),
+            _ => return Err(PdfError::NotLocal),
+        }
+    }
+    if plain.as_os_str().encode_wide().count() >= MAX_ENGINE_PATH {
+        return Err(PdfError::PathTooLong);
+    }
+    Ok(plain)
+}
+
 /// The fixed argument vector for reading `path`'s page count.
 pub fn page_count_args(path: &Path) -> Result<Vec<OsString>, PdfError> {
-    if !path.is_absolute() {
-        return Err(PdfError::RelativeInput);
-    }
-    // An absolute Windows path starts with a drive letter or `\\`, never with `-`, so qpdf
-    // cannot read it as an option.
-    Ok(vec!["--show-npages".into(), path.as_os_str().to_owned()])
+    Ok(vec![
+        "--show-npages".into(),
+        engine_path(path)?.into_os_string(),
+    ])
 }
 
 /// Reads `path`'s page count with `engine`.
@@ -134,25 +182,34 @@ pub fn classify(code: Option<i32>, stdout: &[u8], stderr: &[u8]) -> Result<PdfIn
     }
 }
 
-/// Classifies qpdf's error output for exit 2. qpdf names the file in each message, so only
-/// the start and end of a line are compared, never what lies between: a file may be called
-/// "invalid password.pdf".
+/// Splits one qpdf message line, `<tag>: <where>: <message>`, into where and message. Where
+/// is the file's path, sometimes followed by a context such as `(encryption dictionary,
+/// offset 266)`. A Windows path cannot hold `": "`, so the first one after the tag ends it,
+/// and a file name never reaches the message, whatever it is called.
+fn message_of<'a>(line: &'a str, tag: &str) -> Option<(&'a str, &'a str)> {
+    line.trim_end().strip_prefix(tag)?.split_once(": ")
+}
+
+/// Classifies qpdf's error output for exit 2 by its last message, and by any warning that
+/// the file has no PDF header.
 fn classify_error(stderr: &str) -> PdfError {
     let last = stderr.lines().rev().find(|line| !line.trim().is_empty());
-    let Some(last) = last.map(str::trim_end) else {
+    let Some((place, message)) = last.and_then(|line| message_of(line, "qpdf: ")) else {
         return PdfError::EngineFailed(Some(2));
     };
-    if !last.starts_with("qpdf: ") {
-        return PdfError::EngineFailed(Some(2));
-    }
-    if last.ends_with(": invalid password") {
-        return PdfError::PasswordRequired;
-    }
-    if last.starts_with("qpdf: open ") {
+    if place.starts_with("open ") {
         return PdfError::Unreadable;
     }
+    if message == "invalid password" {
+        return PdfError::PasswordRequired;
+    }
+    // "unsupported encryption filter", "Unsupported /R or /V in encryption dictionary; ...",
+    // "unknown encryption filter for streams (...)" and the like.
+    if message.to_ascii_lowercase().contains("encryption") {
+        return PdfError::UnsupportedEncryption;
+    }
     let no_header = stderr.lines().any(|line| {
-        line.starts_with("WARNING: ") && line.trim_end().ends_with(": can't find PDF header")
+        message_of(line, "WARNING: ").is_some_and(|(_, message)| message == "can't find PDF header")
     });
     if no_header {
         PdfError::NotPdf
@@ -167,6 +224,21 @@ pub mod test_pdf {
     /// A PDF with `pages` empty pages. Without `xref`, the cross-reference table is left out,
     /// so a reader must rebuild it.
     pub fn build(pages: usize, xref: bool) -> Vec<u8> {
+        assemble(&page_objects(pages), xref, "")
+    }
+
+    /// A one-page PDF whose trailer names `encrypt` as its encryption dictionary.
+    pub fn with_encryption(encrypt: &str) -> Vec<u8> {
+        let mut objects = page_objects(1);
+        objects.push(encrypt.to_string());
+        let trailer = format!(
+            "/Encrypt {} 0 R /ID [<00112233445566778899aabbccddeeff> <00112233445566778899aabbccddeeff>]",
+            objects.len()
+        );
+        assemble(&objects, true, &trailer)
+    }
+
+    fn page_objects(pages: usize) -> Vec<String> {
         let mut objects = vec!["<< /Type /Catalog /Pages 2 0 R >>".to_string()];
         let kids: Vec<String> = (0..pages).map(|i| format!("{} 0 R", 3 + i)).collect();
         objects.push(format!(
@@ -179,6 +251,10 @@ pub mod test_pdf {
                     .to_string(),
             );
         }
+        objects
+    }
+
+    fn assemble(objects: &[String], xref: bool, trailer: &str) -> Vec<u8> {
         let mut out = b"%PDF-1.7\n".to_vec();
         let mut offsets = Vec::new();
         for (index, body) in objects.iter().enumerate() {
@@ -196,7 +272,7 @@ pub mod test_pdf {
         }
         out.extend_from_slice(
             format!(
-                "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{start}\n%%EOF\n",
+                "trailer\n<< /Size {} /Root 1 0 R {trailer} >>\nstartxref\n{start}\n%%EOF\n",
                 objects.len() + 1
             )
             .as_bytes(),
@@ -214,15 +290,43 @@ mod tests {
     use std::sync::atomic::{AtomicU32, Ordering};
 
     #[test]
-    fn arguments_are_fixed_and_need_an_absolute_path() {
-        let path = Path::new(r"C:\docs\-report.pdf");
+    fn arguments_are_fixed_and_need_a_local_drive_path() {
+        let path = Path::new(r"C:\docs\-report @1.pdf");
         assert_eq!(
             page_count_args(path).unwrap(),
             vec![OsString::from("--show-npages"), path.as_os_str().to_owned()]
         );
+        for bad in [
+            "-report.pdf",
+            r"C:report.pdf",
+            r"\\server\share\a.pdf",
+            r"\\?\UNC\server\share\a.pdf",
+            r"C:\docs\..\a.pdf",
+        ] {
+            assert_eq!(
+                page_count_args(Path::new(bad)),
+                Err(PdfError::NotLocal),
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn verbatim_paths_are_passed_plain_and_long_ones_refused() {
         assert_eq!(
-            page_count_args(Path::new("-report.pdf")),
-            Err(PdfError::RelativeInput)
+            engine_path(Path::new(r"\\?\D:\Docs ü\a.pdf")),
+            Ok(PathBuf::from(r"D:\Docs ü\a.pdf"))
+        );
+        // 3 + 250 + 6 = 259 units: the longest path qpdf opens.
+        let longest = format!(r"C:\{}\a.pdf", "d".repeat(250));
+        assert_eq!(
+            engine_path(Path::new(&longest)),
+            Ok(PathBuf::from(&longest))
+        );
+        let too_long = format!(r"\\?\C:\{}\a.pdf", "d".repeat(252));
+        assert_eq!(
+            engine_path(Path::new(&too_long)),
+            Err(PdfError::PathTooLong)
         );
     }
 
@@ -269,8 +373,16 @@ mod tests {
     }
 
     #[test]
-    fn errors_are_told_apart_by_how_lines_start_and_end() {
-        let cases: [(&str, PdfError); 6] = [
+    fn errors_are_told_apart_by_the_message_after_the_path() {
+        let cases: [(&str, PdfError); 9] = [
+            (
+                "qpdf: C:\\a.pdf (encryption dictionary, offset 266): unsupported encryption filter\n",
+                PdfError::UnsupportedEncryption,
+            ),
+            (
+                "qpdf: C:\\a.pdf (encryption dictionary, offset 285): Unsupported /R or /V in encryption dictionary; R = 9 (max 6), V = 9 (max 5)\n",
+                PdfError::UnsupportedEncryption,
+            ),
             (
                 "qpdf: C:\\a.pdf: invalid password\n",
                 PdfError::PasswordRequired,
@@ -287,12 +399,13 @@ mod tests {
                 "WARNING: C:\\a.pdf: file is damaged\nqpdf: C:\\a.pdf: root of pages tree has no /Kids array\n",
                 PdfError::Damaged,
             ),
-            // A file name that looks like a message does not change the class.
+            // A path that looks like a message stays part of the path.
             (
-                "WARNING: C:\\invalid password: can't find PDF header.pdf: file is damaged\nqpdf: C:\\invalid password: x.pdf: unable to find trailer dictionary\n",
+                "WARNING: C:\\open invalid password\\encryption.pdf: file is damaged\nqpdf: C:\\open invalid password\\encryption.pdf: root of pages tree has no /Kids array\n",
                 PdfError::Damaged,
             ),
             ("something unexpected\n", PdfError::EngineFailed(Some(2))),
+            ("qpdf: no colon here\n", PdfError::EngineFailed(Some(2))),
         ];
         for (stderr, expected) in cases {
             assert_eq!(
@@ -419,6 +532,17 @@ mod tests {
         let owner_only = temp.0.join("owner-only.pdf");
         encrypt(&engine, &three, &owner_only, "");
         let gone = temp.0.join("gone.pdf");
+        let handler = write(
+            "handler.pdf",
+            &test_pdf::with_encryption("<< /Filter /FooSecurity /V 1 /R 2 /Length 40 >>"),
+        );
+        let revision = write(
+            "revision.pdf",
+            &test_pdf::with_encryption(
+                "<< /Filter /Standard /V 9 /R 9 /Length 40 /O <00> /U <00> /P -4 >>",
+            ),
+        );
+        let verbatim = PathBuf::from(format!(r"\\?\{}", three.display()));
 
         let read = |path: &Path| page_count(&engine, path);
         let clean = |pages| {
@@ -428,6 +552,9 @@ mod tests {
             })
         };
         assert_eq!(read(&three), clean(3));
+        assert_eq!(read(&verbatim), clean(3));
+        assert_eq!(read(&handler), Err(PdfError::UnsupportedEncryption));
+        assert_eq!(read(&revision), Err(PdfError::UnsupportedEncryption));
         assert_eq!(
             read(&no_xref),
             Ok(PdfInfo {
