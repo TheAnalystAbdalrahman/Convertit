@@ -4,6 +4,7 @@ import { describeDetail, type FileDetail } from '../convert/inspection';
 import type { ConvertEvent } from '../convert/job';
 import { initialOrder, leaveOut, mergeAdvance, mergeKind, mergeText, move, type MergeState } from './model';
 import { StatusLine } from '../StatusLine';
+import { readPages } from './pages';
 
 function errorText(error: unknown, fallback: string) {
   return typeof error === 'string' ? error : fallback;
@@ -37,6 +38,8 @@ export function MergePanel({
 }) {
   const id = useId();
   const [order, setOrder] = useState(() => initialOrder(names.length));
+  // The pages typed for each chosen PDF, by its place in the selection. Blank is every page.
+  const [pages, setPages] = useState<Record<number, string>>({});
   const [merge, setMerge] = useState<MergeState>({ stage: 'idle' });
   // The native ID of the running merge, once Rust has claimed it. Cancel names it.
   const [job, setJob] = useState<number | null>(null);
@@ -57,6 +60,7 @@ export function MergePanel({
   if (selection !== shownSelection) {
     setShownSelection(selection);
     setOrder(initialOrder(names.length));
+    setPages({});
     if (!running) setMerge({ stage: 'idle' });
   }
 
@@ -82,8 +86,13 @@ export function MergePanel({
     (target ?? restore.current)?.focus();
   }, [order]);
 
+  function typePages(index: number, text: string) {
+    setPages((current) => ({ ...current, [index]: text }));
+    if (merge.stage === 'ended') setMerge({ stage: 'idle' });
+  }
+
   async function start() {
-    if (running || generation === null || order.length < 2) return;
+    if (running || generation === null || order.length < 2 || !pagesReady) return;
     const current = ++runs.current;
     setRun({ selection, names: order.map((index) => names[index]), job: null });
     setNotice('');
@@ -99,7 +108,8 @@ export function MergePanel({
       }
     });
     try {
-      const claimed = await invoke<number>('start_merge', { generation, order, channel });
+      const chosen = kind?.kind === 'pdf' ? order.map((index) => pages[index] ?? '') : null;
+      const claimed = await invoke<number>('start_merge', { generation, order, pages: chosen, channel });
       // Cancel shows only while the merge runs, so one that already ended ignores this.
       if (current === runs.current) {
         setJob(claimed);
@@ -146,6 +156,20 @@ export function MergePanel({
   const ready = order.every((index) => detailOf(index) !== undefined);
   const kind = mergeKind(order.map(detailOf));
   const mixed = kind?.kind === 'mixed';
+  // What each PDF's typed pages pick, by its place in the selection.
+  const picked = new Map<number, ReturnType<typeof readPages>>();
+  for (const index of order) {
+    const detail = detailOf(index);
+    if (detail && 'pdf' in detail) picked.set(index, readPages(pages[index] ?? '', detail.pdf.pages));
+  }
+  const pagesReady = [...picked.values()].every((read) => 'count' in read);
+  const total =
+    kind?.kind === 'pdf' && kind.pages !== null && pagesReady
+      ? order.reduce((sum, index) => {
+          const read = picked.get(index);
+          return sum + (read && 'count' in read ? read.count : 0);
+        }, 0)
+      : null;
   const status =
     merge.stage === 'ended' && merge.ok && merge.saved && run
       ? `Saved ${merge.saved} next to ${run.names[0]}.`
@@ -157,7 +181,8 @@ export function MergePanel({
       <p className="hint">
         The files are joined in this order into one file next to the first. MP4, M4A and WAV files are
         joined without re-encoding when they share the same format and settings. PDFs are joined page
-        by page.
+        by page: leave Pages blank for every page, or type pages and ranges such as 1-3, 5 or 9-7 for
+        backwards.
       </p>
       {shownRun ? (
         <ol className="files merge-order" tabIndex={0} aria-label={`Merging ${shownRun.names.length} files`}>
@@ -178,6 +203,33 @@ export function MergePanel({
                 {detail && (
                   <span className="file-detail" data-error={'error' in detail || undefined}>
                     {describeDetail(detail)}
+                  </span>
+                )}
+                {detail && 'pdf' in detail && (
+                  <span className="merge-pages">
+                    <label className="field">
+                      <span>Pages</span>
+                      <input
+                        type="text"
+                        spellCheck={false}
+                        autoComplete="off"
+                        placeholder="All"
+                        aria-label={`Pages of ${name}`}
+                        aria-invalid={'error' in (picked.get(index) ?? {}) || undefined}
+                        aria-describedby={'error' in (picked.get(index) ?? {}) ? `${id}-pages-${index}` : undefined}
+                        disabled={running}
+                        value={pages[index] ?? ''}
+                        onChange={(event) => typePages(index, event.target.value)}
+                      />
+                    </label>
+                    {(() => {
+                      const read = picked.get(index);
+                      return read && 'error' in read ? (
+                        <span className="file-detail" data-error id={`${id}-pages-${index}`}>
+                          {read.error}
+                        </span>
+                      ) : null;
+                    })()}
                   </span>
                 )}
                 <span className="merge-moves">
@@ -241,7 +293,7 @@ export function MergePanel({
           <button
             type="button"
             className="btn"
-            disabled={!desktop || generation === null || order.length < 2 || !ready || mixed}
+            disabled={!desktop || generation === null || order.length < 2 || !ready || mixed || !pagesReady}
             onClick={() => void start()}
           >
             Merge
@@ -251,8 +303,15 @@ export function MergePanel({
         {!running && order.length >= 2 && mixed && (
           <p className="hint">PDFs can only be merged with other PDFs. Leave out the other files.</p>
         )}
-        {!running && order.length >= 2 && kind?.kind === 'pdf' && kind.pages !== null && (
-          <p className="hint">{`The merged PDF will have ${kind.pages.toLocaleString('en-US')} pages.`}</p>
+        {!running && order.length >= 2 && !pagesReady && (
+          <p className="hint">Correct the pages marked above to merge.</p>
+        )}
+        {!running && order.length >= 2 && total !== null && (
+          <p className="hint">
+            {total === 1
+              ? 'The merged PDF will have 1 page.'
+              : `The merged PDF will have ${total.toLocaleString('en-US')} pages.`}
+          </p>
         )}
       </div>
 

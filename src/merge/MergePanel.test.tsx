@@ -101,7 +101,12 @@ test('merges the files in the order set, and can show the result', async () => {
 
   await act(async () => button('Merge')!.click());
   const call = invoke.mock.calls.find((item) => item[0] === 'start_merge')!;
-  assert.deepEqual({ ...call[1], channel: undefined }, { generation: 7, order: [2, 0, 1], channel: undefined });
+  assert.deepEqual({ ...call[1], channel: undefined }, {
+    generation: 7,
+    order: [2, 0, 1],
+    pages: null,
+    channel: undefined,
+  });
   assert.equal(status(), 'Checking that the files can be merged…');
   assert.isTrue(button('Move a.m4a up')!.disabled);
   send({ kind: 'merging' });
@@ -201,6 +206,55 @@ test('PDFs show how many pages the merged file will have, and cannot be mixed wi
   assert.deepEqual((invoke.mock.calls.at(-1)?.[1] as { order: number[] }).order, [1, 0]);
   send({ kind: 'finished', name: 'b joined.pdf' });
   assert.equal(status(), 'Saved b joined.pdf next to b.pdf.');
+});
+
+test('pages typed for each PDF set the total and go to Rust in merge order', async () => {
+  const pdf = (pages: number): FileDetail => ({ pdf: { pages, repaired: false } });
+  invoke.mockResolvedValue(4);
+  render({ names: ['a.pdf', 'b.pdf', 'c.pdf'], details: [pdf(9), pdf(2), pdf(5)] });
+  assert.include(container.textContent, 'The merged PDF will have 16 pages.');
+  const input = (name: string) => container.querySelector<HTMLInputElement>(`input[aria-label="Pages of ${name}"]`)!;
+  const type = (name: string, text: string) =>
+    act(() => {
+      const field = input(name);
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(field, text);
+      field.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+  type('a.pdf', '9-7, 1');
+  type('c.pdf', '6');
+  // c.pdf has no page 6: the merge waits, and the field says why.
+  assert.include(container.textContent, 'There is no page 6: this PDF has 5 pages.');
+  assert.equal(input('c.pdf').getAttribute('aria-invalid'), 'true');
+  const describedBy = input('c.pdf').getAttribute('aria-describedby')!;
+  assert.equal(document.getElementById(describedBy)?.textContent, 'There is no page 6: this PDF has 5 pages.');
+  assert.isTrue(button('Merge')!.disabled);
+  assert.include(container.textContent, 'Correct the pages marked above to merge.');
+  assert.notInclude(container.textContent, 'The merged PDF will have');
+  type('c.pdf', '5,5');
+  assert.isNull(input('c.pdf').getAttribute('aria-invalid'));
+  assert.include(container.textContent, 'The merged PDF will have 8 pages.');
+  click('Move c.pdf up');
+  click('Leave b.pdf out');
+  assert.include(container.textContent, 'The merged PDF will have 6 pages.');
+  await act(async () => button('Merge')!.click());
+  const [, args] = invoke.mock.calls.at(-1)!;
+  assert.deepEqual((args as { order: number[] }).order, [0, 2]);
+  assert.deepEqual((args as { pages: string[] }).pages, ['9-7, 1', '5,5']);
+  assert.isTrue(input('a.pdf').disabled);
+});
+
+test('typed pages are forgotten when new files are chosen', () => {
+  const pdf: FileDetail = { pdf: { pages: 3, repaired: false } };
+  render({ names: ['a.pdf', 'b.pdf'], details: [pdf, pdf] });
+  const field = container.querySelector<HTMLInputElement>('input[aria-label="Pages of a.pdf"]')!;
+  act(() => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(field, '2');
+    field.dispatchEvent(new Event('input', { bubbles: true }));
+  });
+  assert.include(container.textContent, 'The merged PDF will have 4 pages.');
+  render({ selection: 2, names: ['a.pdf', 'b.pdf'], details: [pdf, pdf] });
+  assert.equal(container.querySelector<HTMLInputElement>('input[aria-label="Pages of a.pdf"]')!.value, '');
+  assert.include(container.textContent, 'The merged PDF will have 6 pages.');
 });
 
 test('no page total is shown until every PDF in the order has been read', () => {

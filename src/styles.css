@@ -670,7 +670,18 @@ button {
   display: flex;
   gap: 0.25rem;
   grid-column: 2;
-  grid-row: 1 / span 2;
+  grid-row: 1 / span 3;
+}
+
+.merge-pages {
+  display: grid;
+  gap: 0.25rem;
+  justify-items: start;
+}
+
+.merge-pages .field input {
+  width: 12rem;
+  min-width: 0;
 }
 
 .split-file {
