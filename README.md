@@ -128,6 +128,7 @@ To reproduce the checks locally, run these from the repository root in the same 
 ```powershell
 cargo fmt --manifest-path src-tauri/Cargo.toml --all --check
 cargo fetch --manifest-path src-tauri/Cargo.toml --locked --target x86_64-pc-windows-msvc
+python -m unittest discover -s scripts -p 'test_licence_inventory.py'
 python scripts/licence_inventory.py --check
 npm ci
 npm test
