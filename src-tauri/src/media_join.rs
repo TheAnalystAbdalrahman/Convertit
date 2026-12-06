@@ -163,9 +163,16 @@ fn number(value: Option<u32>) -> String {
 fn difference(stream: &StreamInfo, first: &StreamInfo) -> Option<String> {
     let kind = kind_name(first.kind);
     let (a, b) = (&stream.details, &first.details);
+    // The message names whichever side FFprobe over-described: `stream` is the later
+    // file's, `first` the first file's.
     if a.truncated || b.truncated {
+        let whose = match (a.truncated, b.truncated) {
+            (true, false) => "its",
+            (false, true) => "the first file's",
+            _ => "both files'",
+        };
         return Some(format!(
-            "FFprobe described its {kind} in more detail than Convertit can compare."
+            "FFprobe described {whose} {kind} in more detail than Convertit can compare."
         ));
     }
     let differs = |what: &str, found: String, expected: String| {
@@ -702,14 +709,19 @@ mod tests {
         // A detail too long to keep makes the stream unknown, on either side.
         let mut long = first.clone();
         long.streams[1].details.truncated = true;
-        for pair in [[&first, &long], [&long, &first], [&long, &long]] {
+        for (pair, whose) in [
+            ([&first, &long], "its"),
+            ([&long, &first], "the first file's"),
+            ([&long, &long], "both files'"),
+        ] {
+            let message = check(&[("a.mp4", pair[0]), ("b.mp4", pair[1])])
+                .unwrap_err()
+                .to_string();
             assert!(
-                check(&[("a.mp4", pair[0]), ("b.mp4", pair[1])])
-                    .unwrap_err()
-                    .to_string()
-                    .ends_with(
-                        "FFprobe described its audio in more detail than Convertit can compare."
-                    )
+                message.ends_with(&format!(
+                    "FFprobe described {whose} audio in more detail than Convertit can compare."
+                )),
+                "{message}"
             );
         }
     }
