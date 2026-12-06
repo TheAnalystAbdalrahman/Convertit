@@ -11,8 +11,7 @@ use std::sync::Mutex;
 use serde::Serialize;
 
 use crate::convert_job::JobEnd;
-use crate::job_store::{Details, JobError, JobRecord, JobState, JobStore};
-use crate::media_convert::Preset;
+use crate::job_store::{Details, JobError, JobPreset, JobRecord, JobState, JobStore};
 use crate::output_file;
 
 pub const IN_USE: &str = "Another Convertit window is converting files. Close it to convert here.";
@@ -31,7 +30,8 @@ pub struct JobHistory {
 pub struct JobView {
     pub id: String,
     pub name: String,
-    pub preset: Preset,
+    /// An audio preset's name, or an image preset's format and quality.
+    pub preset: JobPreset,
     pub state: JobState,
     pub updated_ms: u64,
     pub message: Option<String>,
