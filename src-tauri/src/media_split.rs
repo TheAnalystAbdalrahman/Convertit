@@ -25,7 +25,9 @@ pub const MIN_PART_MS: u64 = 100;
 #[serde(rename_all = "camelCase")]
 pub enum CutMode {
     /// Audio and video copied without re-encoding. FFmpeg starts the part at the keyframe
-    /// at or before the requested start, so it may start earlier than asked.
+    /// at or before the requested start, so it may start earlier than asked, and video
+    /// with B-frames may end a few frames later than asked. Both are reported (see
+    /// [`actual_start_ms`] and [`actual_end_ms`]).
     Fast,
     /// The audio re-encoded with `Preset`, so the part starts and ends where asked, to
     /// within one audio frame. Video is not kept: Convertit has no video encoder yet (#23).
@@ -270,17 +272,26 @@ pub fn parse_sync_point(stdout: &[u8], file_start: f64) -> Option<f64> {
     first_number(stdout).map(|time| time - file_start)
 }
 
-/// Where a fast cut of `part` really starts, in milliseconds. `sync` is the time
-/// [`parse_sync_point`] found. Without it, the start is worked out from the cut's length
-/// `cut_seconds`, since the part always ends where asked; without either, it is unknown and
-/// taken as asked. Never later than asked, and never before the file starts.
-pub fn actual_start_ms(part: Part, sync: Option<f64>, cut_seconds: Option<f64>) -> u64 {
-    let found = match (sync, cut_seconds) {
-        (Some(time), _) => time * 1000.0,
-        (None, Some(length)) if length.is_finite() => part.end_ms as f64 - length * 1000.0,
-        _ => return part.start_ms,
-    };
-    (found.round().max(0.0) as u64).min(part.start_ms)
+/// Where a fast cut of `part` really starts, in milliseconds, from the time `sync` that
+/// [`parse_sync_point`] found; never later than asked, and never before the file starts.
+/// Without a sync point the start is unknown, and a fast cut must not be made.
+pub fn actual_start_ms(part: Part, sync: Option<f64>) -> Option<u64> {
+    let found = (sync? * 1000.0).round().max(0.0) as u64;
+    Some(found.min(part.start_ms))
+}
+
+/// Where a fast cut that starts at `start_ms` really ends, in milliseconds: the start plus
+/// the length of `output`'s first video stream, or else its first audio stream, which is
+/// what people see or hear. Stream copy cuts by decoding order, so video with B-frames keeps
+/// frames shown after the requested end. Falls back to the file's length; `None` without
+/// either.
+pub fn actual_end_ms(start_ms: u64, output: &MediaInfo) -> Option<u64> {
+    let positive = |seconds: Option<f64>| seconds.filter(|s| s.is_finite() && *s > 0.0);
+    let shown = sync_stream(output)
+        .and_then(|index| output.streams.iter().find(|stream| stream.index == index))
+        .and_then(|stream| positive(stream.duration_seconds));
+    let length = shown.or(positive(output.duration_seconds))?;
+    Some(start_ms + (length * 1000.0).round() as u64)
 }
 
 fn head(part: Part, input: &Path, output: &Path) -> Result<Vec<OsString>, SplitError> {
@@ -681,19 +692,24 @@ mod tests {
         ));
         std::fs::create_dir(&dir).unwrap();
         let asked = part(2_500, 4_500);
-        for offset in ["0", "10"] {
-            // Keyframes every 2 seconds of the 25 frames a second video.
-            let source = dir.join(format!("clip {offset}.mp4"));
+        // Keyframes every 2 seconds: at 25 frames a second without B-frames, also with the
+        // timeline starting at 10 s, and at 60 frames a second with two B-frames.
+        for (name, rate, gop, b_frames, offset) in [
+            ("plain", "25", "50", "0", "0"),
+            ("offset", "25", "50", "0", "10"),
+            ("b-frames", "60", "120", "2", "0"),
+        ] {
+            let source = dir.join(format!("clip {name}.mp4"));
             let status = Command::new(engine.ffmpeg())
                 .args(["-v", "error", "-nostdin", "-f", "lavfi", "-i"])
-                .arg("testsrc=size=160x120:rate=25:duration=6")
+                .arg(format!("testsrc=size=160x120:rate={rate}:duration=6"))
                 .args([
                     "-f",
                     "lavfi",
                     "-i",
                     "sine=frequency=440:sample_rate=48000:duration=6",
                 ])
-                .args(["-c:v", "mpeg4", "-g", "50", "-c:a", "aac"])
+                .args(["-c:v", "mpeg4", "-g", gop, "-bf", b_frames, "-c:a", "aac"])
                 .args(["-output_ts_offset", offset, "-f", "mp4"])
                 .arg(&source)
                 .status()
@@ -703,9 +719,9 @@ mod tests {
                 parse_start_time(&run(&engine.ffprobe(), &start_time_args(&source).unwrap()));
             let args = sync_point_args(&source, 0, asked.start_ms, start).unwrap();
             let sync = parse_sync_point(&run(&engine.ffprobe(), &args), start);
-            let from = actual_start_ms(asked, sync, None);
+            let from = actual_start_ms(asked, sync).unwrap();
             // The keyframe at 2 s, give or take the AAC priming the timeline starts with.
-            assert!((1_975..=2_025).contains(&from), "offset {offset}: {from}");
+            assert!((1_975..=2_025).contains(&from), "{name}: {from}");
 
             let output = dir.join(format!("part {offset}.mp4"));
             run(
@@ -718,27 +734,69 @@ mod tests {
                 validate_fast(&info(&source), expected, &info(&output)),
                 Ok(())
             );
-            let length = info(&output).duration_seconds.unwrap();
-            assert!(
-                (length - expected).abs() < 0.1,
-                "offset {offset}: {length} s, not {expected}"
+            // The reported end is where the last frame shown ends, measured on its own from
+            // the packets: never before the requested end, and B-frames add a few frames.
+            let end = actual_end_ms(from, &info(&output)).unwrap();
+            let packets = run(
+                &engine.ffprobe(),
+                &probe_args(
+                    &output,
+                    &[
+                        "-select_streams",
+                        "0",
+                        "-show_entries",
+                        "packet=pts_time,duration_time",
+                    ],
+                )
+                .unwrap(),
             );
+            let spans: Vec<(f64, f64)> = String::from_utf8(packets)
+                .unwrap()
+                .lines()
+                .filter_map(|line| {
+                    let (pts, length) = line.trim().split_once(',')?;
+                    Some((pts.parse().ok()?, length.parse().ok()?))
+                })
+                .collect();
+            let first = spans
+                .iter()
+                .map(|span| span.0)
+                .fold(f64::INFINITY, f64::min);
+            let last = spans.iter().map(|span| span.0 + span.1).fold(0.0, f64::max);
+            let shown = from as f64 + (last - first) * 1000.0;
+            assert!(
+                (end as f64 - shown).abs() <= 2.0,
+                "{name}: {end} ms, shown {shown}"
+            );
+            assert!((4_480..=4_600).contains(&end), "{name}: {end}");
+            if name == "b-frames" {
+                assert!(end > asked.end_ms, "{name}: {end}");
+            }
         }
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
-    fn a_fast_cut_starts_at_its_keyframe() {
+    fn a_fast_cut_starts_at_its_keyframe_and_ends_with_its_last_shown_frame() {
         let asked = part(2_500, 4_500);
-        assert_eq!(actual_start_ms(asked, Some(2.0), Some(2.52)), 2_000);
+        assert_eq!(actual_start_ms(asked, Some(2.0)), Some(2_000));
         // Never later than asked, nor before the file starts.
-        assert_eq!(actual_start_ms(asked, Some(2.5004), None), 2_500);
-        assert_eq!(actual_start_ms(part(0, 1_000), Some(-0.021), None), 0);
-        // Without a sync point, the cut's length tells where it started.
-        assert_eq!(actual_start_ms(asked, None, Some(2.52)), 1_980);
-        assert_eq!(actual_start_ms(asked, None, Some(9.0)), 0);
-        assert_eq!(actual_start_ms(asked, None, None), 2_500);
-        assert_eq!(actual_start_ms(asked, None, Some(f64::NAN)), 2_500);
+        assert_eq!(actual_start_ms(asked, Some(2.5004)), Some(2_500));
+        assert_eq!(actual_start_ms(part(0, 1_000), Some(-0.021)), Some(0));
+        assert_eq!(actual_start_ms(asked, None), None);
+
+        // The video's length counts, not the audio's or the file's.
+        let mut cut = clip(2.6087);
+        cut.streams[0].duration_seconds = Some(2.55);
+        cut.streams[1].duration_seconds = Some(2.56);
+        assert_eq!(actual_end_ms(2_000, &cut), Some(4_550));
+        let mut song = media(Some(1.0), vec![stream(0, StreamKind::Audio, "aac")]);
+        song.streams[0].duration_seconds = Some(0.9987);
+        assert_eq!(actual_end_ms(1_500, &song), Some(2_499));
+        // Without a stream length, the file's.
+        assert_eq!(actual_end_ms(2_000, &clip(2.5)), Some(4_500));
+        assert_eq!(actual_end_ms(2_000, &clip(f64::NAN)), None);
+        assert_eq!(actual_end_ms(2_000, &media(None, vec![])), None);
     }
 
     #[test]
