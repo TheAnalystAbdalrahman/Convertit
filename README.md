@@ -51,15 +51,15 @@ Converting, shrinking and renaming files shouldn't need a subscription, an accou
 
 ## What's next
 
-1. **See what your files are.** Each chosen file shows its length and its audio and video tracks.
-2. **Your first real conversion.** Turn the audio in an MP4 into an MP3 or M4A, with progress, a Cancel button, your original left untouched and no existing file replaced.
-3. **Rename for real, with undo.** Apply a previewed bulk rename and undo it if you change your mind.
+1. **See what your files are.** Each chosen file will show its length and its audio and video tracks.
+2. **Your first real conversion.** You will be able to turn the audio in an MP4 into an MP3 or M4A, with progress, a Cancel button, your original left untouched and no existing file replaced.
+3. **Rename for real, with undo.** You will be able to apply a previewed bulk rename and undo it if you change your mind.
 
 ## Changelog
 
 ### 0.1.0 (in development, not released)
 
-- The desktop app opens with navigation between five sections: Convert, Compress, Merge, Split and Rename. The sections do not perform their operations yet.
+- The desktop app opens with navigation between five sections: Convert, Compress, Merge, Split and Rename. No section changes or saves files yet.
 - Convert lets you choose MP4, M4A and WAV files with the Windows file dialog, or drop them onto the window.
 - Rename previews bulk renames: find and replace, prefix, suffix, numbering and case rules, with every new name shown and clashes, invalid names and swaps flagged before anything changes.
 - Every change to `main` is built and checked on Windows automatically.
