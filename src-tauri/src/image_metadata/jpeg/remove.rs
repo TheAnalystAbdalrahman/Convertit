@@ -9,10 +9,10 @@ use crate::image_metadata::{Mode, Unreadable, mentions_location, tiff};
 
 /// What becomes of a part of the JPEG.
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum Action {
+pub(crate) enum Action {
     Keep,
     Drop,
-    /// Replaced by an EXIF segment holding this TIFF data.
+    /// Replaced by EXIF holding this TIFF data.
     Exif(Vec<u8>),
 }
 
@@ -112,7 +112,7 @@ fn without_location(bytes: &[u8], jpeg: &Jpeg) -> (Vec<Action>, bool) {
 /// What "Location only" does with EXIF `data`: keeps it when it says nothing of a place,
 /// clears the GPS data of it and of its thumbnail's EXIF in place when it can, and
 /// otherwise keeps only its orientation, or drops it when it cannot be read.
-fn exif_without_location(data: &[u8]) -> Action {
+pub(crate) fn exif_without_location(data: &[u8]) -> Action {
     let Ok(facts) = tiff::read(data) else {
         return Action::Drop;
     };
@@ -150,16 +150,12 @@ fn clear_thumbnail(data: &mut [u8], has_thumbnail: bool) -> bool {
 /// the image and the segments that say how to show it, and puts EXIF holding only the
 /// orientation of the first EXIF that can be read in place of the first EXIF segment.
 fn without_personal(bytes: &[u8], jpeg: &Jpeg) -> Vec<Action> {
-    let exif = jpeg
-        .parts
-        .iter()
-        .filter(|part| part.kind == Kind::Exif)
-        .map(|part| &bytes[part.body.start + EXIF.len()..part.body.end]);
-    let orientation = exif
-        .clone()
-        .find_map(|data| tiff::read(data).ok())
-        .and_then(|facts| facts.orientation);
-    let mut kept = tiff::orientation_only(orientation);
+    let mut kept = orientation_exif(
+        jpeg.parts
+            .iter()
+            .filter(|part| part.kind == Kind::Exif)
+            .map(|part| &bytes[part.body.start + EXIF.len()..part.body.end]),
+    );
     jpeg.parts
         .iter()
         .map(|part| match part.kind {
@@ -168,6 +164,13 @@ fn without_personal(bytes: &[u8], jpeg: &Jpeg) -> Vec<Action> {
             Kind::Xmp | Kind::Photoshop | Kind::Mpf | Kind::Other => Action::Drop,
         })
         .collect()
+}
+
+/// The EXIF "All personal data" keeps from `exif`: the orientation of the first that can
+/// be read, alone, or None when the image is shown as stored.
+pub(crate) fn orientation_exif<'a>(mut exif: impl Iterator<Item = &'a [u8]>) -> Option<Vec<u8>> {
+    let orientation = exif.find_map(|data| tiff::read(data).ok())?.orientation;
+    tiff::orientation_only(orientation)
 }
 
 /// An MPF index finds the extra images after the end of the image by their offsets from
