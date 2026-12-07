@@ -3,6 +3,8 @@ import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, assert, beforeEach, test, vi } from 'vitest';
 import { axeProblems } from '../testing/axe';
+import { en } from '../i18n/en';
+import { createI18n } from '../i18n/i18n';
 import { describeJob, type HistoryJob, type HistoryView } from './history';
 import type { ConvertEvent } from './job';
 
@@ -18,6 +20,7 @@ vi.mock('@tauri-apps/api/core', () => ({
 }));
 
 const { JobHistory } = await import('./JobHistory');
+const { t } = createI18n('en', en);
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -199,23 +202,23 @@ test('a history that cannot be read reports it', async () => {
 
 test('image jobs name their format and quality', () => {
   const picture = job({ name: 'photo.png', preset: { format: 'webp', quality: 'small' }, output: 'photo.webp' });
-  assert.strictEqual(describeJob(picture), 'WebP, small size · Converted to photo.webp');
-  assert.strictEqual(describeJob(job({ preset: 'mp3Small', state: 'failed', message: 'Damaged.' })), 'MP3, smaller · Failed. Damaged.');
+  assert.strictEqual(describeJob(picture, t), 'WebP, small size · Converted to photo.webp');
+  assert.strictEqual(describeJob(job({ preset: 'mp3Small', state: 'failed', message: 'Damaged.' }), t), 'MP3, smaller · Failed. Damaged.');
   const merged = job({ preset: 'merge', also: 2, output: 'clip joined.mp4' });
-  assert.strictEqual(describeJob(merged), 'Merge with 2 more files · Merged to clip joined.mp4');
+  assert.strictEqual(describeJob(merged, t), 'Merge with 2 more files · Merged to clip joined.mp4');
   assert.strictEqual(
-    describeJob(job({ preset: 'merge', also: 1, state: 'failed', output: null, message: 'Different sizes.' })),
+    describeJob(job({ preset: 'merge', also: 1, state: 'failed', output: null, message: 'Different sizes.' }), t),
     'Merge with 1 more file · Failed. Different sizes.',
   );
   const cut = job({
     preset: { part: { startMs: 0, endMs: 1_000 }, cut: { accurate: 'mp3' } },
     output: 'clip 0m00s-0m01s.mp3',
   });
-  assert.strictEqual(describeJob(cut), 'Split 0:00 to 0:01, accurate, MP3 · Saved to clip 0m00s-0m01s.mp3');
+  assert.strictEqual(describeJob(cut, t), 'Split 0:00 to 0:01, accurate, MP3 · Saved to clip 0m00s-0m01s.mp3');
   const pages = job({ name: 'report.pdf', preset: { pdfPages: { first: 2, last: 3 } }, output: 'report pages 2-3.pdf' });
-  assert.strictEqual(describeJob(pages), 'Pages 2-3 · Saved to report pages 2-3.pdf');
+  assert.strictEqual(describeJob(pages, t), 'Pages 2-3 · Saved to report pages 2-3.pdf');
   const rotated = job({ name: 'report.pdf', preset: { pdfEdit: { rotate: 90 } }, output: 'report rotated.pdf' });
-  assert.strictEqual(describeJob(rotated), 'Rotate pages 90° · Saved to report rotated.pdf');
+  assert.strictEqual(describeJob(rotated, t), 'Rotate pages 90° · Saved to report rotated.pdf');
   const deleted = job({ name: 'report.pdf', preset: { pdfEdit: 'delete' }, output: 'report pages deleted.pdf' });
-  assert.strictEqual(describeJob(deleted), 'Delete pages · Saved to report pages deleted.pdf');
+  assert.strictEqual(describeJob(deleted, t), 'Delete pages · Saved to report pages deleted.pdf');
 });

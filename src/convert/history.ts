@@ -1,4 +1,5 @@
 /** Job history model: the recorded conversions the Convert page lists. */
+import type { Translate } from '../i18n/i18n';
 import { isCutPreset, isPdfEditPreset, isPdfPagesPreset, presetLabel, type JobPreset } from './job';
 
 export type RecordState = 'queued' | 'running' | 'succeeded' | 'failed' | 'cancelled' | 'interrupted';
@@ -25,27 +26,18 @@ export interface HistoryView {
   jobs: HistoryJob[];
 }
 
-const STATE_TEXT: Record<RecordState, string> = {
-  queued: 'Waiting',
-  running: 'Converting',
-  succeeded: 'Converted',
-  failed: 'Failed',
-  cancelled: 'Cancelled',
-  interrupted: 'Interrupted',
-};
-
 /** What happened to a job, such as "MP3 · Converted to song.mp3" or "Merge with 2 more
  * files · Merged to song joined.m4a". */
-export function describeJob(job: HistoryJob): string {
+export function describeJob(job: HistoryJob, t: Translate): string {
   const merge = job.preset === 'merge';
-  const preset = merge
-    ? `Merge with ${job.also} more file${job.also === 1 ? '' : 's'}`
-    : presetLabel(job.preset);
+  const preset = merge ? t('history.mergeWith', { count: job.also }) : presetLabel(job.preset);
   const saved = isCutPreset(job.preset) || isPdfPagesPreset(job.preset) || isPdfEditPreset(job.preset);
-  const done = merge ? 'Merged' : saved ? 'Saved' : null;
-  const state = done && job.state === 'succeeded' ? done : STATE_TEXT[job.state];
-  const outcome = job.output ? `${state} to ${job.output}` : state;
-  return job.message ? `${preset} · ${outcome}. ${job.message}` : `${preset} · ${outcome}`;
+  const done = merge ? t('history.merged') : saved ? t('history.saved') : null;
+  const state = done && job.state === 'succeeded' ? done : t(`history.state.${job.state}`);
+  const outcome = job.output ? t('history.outcomeTo', { state, file: job.output }) : state;
+  return job.message
+    ? t('history.lineWithMessage', { preset, outcome, message: job.message })
+    : t('history.line', { preset, outcome });
 }
 
 /** Whether Clear has anything to remove. */
