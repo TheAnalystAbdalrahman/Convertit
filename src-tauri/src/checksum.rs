@@ -663,7 +663,9 @@ fn export_held(
         .zip(hashes)
         .filter_map(|(path, hash)| Some((path.as_path(), hash.as_deref()?)))
         .collect();
-    let text = checksum_list::list_text(folder, files.iter().copied());
+    let text = checksum_list::list_text(folder, files.iter().copied()).ok_or(
+        "A file name holds characters a checksum list can't record exactly, so no list was saved.",
+    )?;
     // Every list saved here must open again with Open checksum file.
     if text.len() as u64 > checksum_list::MAX_LIST_BYTES {
         return Err(
@@ -1041,6 +1043,28 @@ not a line
         assert!(tmp.0.join("folder").is_dir());
 
         assert!(export_to(&tmp.0.join("gone").join("list.txt"), &paths, &hashes).is_err());
+    }
+
+    /// A Windows name that is not valid Unicode can't be written exactly in a UTF-8 list,
+    /// so no list is saved rather than one naming another file.
+    #[cfg(windows)]
+    #[test]
+    fn a_name_a_list_cannot_hold_exactly_is_not_saved() {
+        use std::os::windows::ffi::OsStringExt;
+        let tmp = TempDir::new("export-surrogate");
+        let odd = tmp.0.join(std::ffi::OsString::from_wide(&[
+            u16::from(b'a'),
+            0xD800,
+            u16::from(b'.'),
+            u16::from(b'b'),
+            u16::from(b'i'),
+            u16::from(b'n'),
+        ]));
+        fs::write(&odd, b"odd").unwrap();
+        let hashes = [Some(hash(&odd).unwrap())];
+        let refused = export_to(&tmp.0.join("list.txt"), std::slice::from_ref(&odd), &hashes);
+        assert!(refused.unwrap_err().contains("can't record exactly"));
+        assert_eq!(fs::read_dir(&tmp.0).unwrap().count(), 1);
     }
 
     /// A list too large for Open checksum file is not saved: long full names add up.

@@ -150,21 +150,23 @@ pub fn read(file: impl Read) -> Result<Parsed, String> {
 }
 
 /// How a checksum file names `path`: relative to `folder` when inside it, else in full,
-/// with `/` between folders either way.
-fn listed_name(folder: &Path, path: &Path) -> String {
+/// with `/` between folders either way. `None` when the name is not valid Unicode, which
+/// a Windows name can be and a UTF-8 checksum file cannot hold.
+fn listed_name(folder: &Path, path: &Path) -> Option<String> {
     let shown = path.strip_prefix(folder).unwrap_or(path);
-    shown.to_string_lossy().replace('\\', "/")
+    Some(shown.to_str()?.replace('\\', "/"))
 }
 
 /// The text of a checksum file saved in `folder`, in the `sha256sum` form that [`parse`]
-/// and other tools read: `<hash>  name`, one file per line.
+/// and other tools read: `<hash>  name`, one file per line. `None` if a name can't be
+/// written exactly, so a list never names a file other than the one it was made from.
 pub fn list_text<'a>(
     folder: &Path,
     files: impl IntoIterator<Item = (&'a Path, &'a str)>,
-) -> String {
+) -> Option<String> {
     let mut text = String::new();
     for (path, sha256) in files {
-        let name = listed_name(folder, path);
+        let name = listed_name(folder, path)?;
         // `sha256sum` marks a name holding a backslash or line break, and escapes those.
         if name.contains(['\\', '\n', '\r']) {
             let escaped = name
@@ -176,7 +178,7 @@ pub fn list_text<'a>(
             text.push_str(&format!("{sha256}  {name}\n"));
         }
     }
-    text
+    Some(text)
 }
 
 #[cfg(test)]
@@ -270,7 +272,7 @@ mod tests {
             (Path::new(r"C:\Downloads\sub\ü 音.iso"), EMPTY),
             (Path::new(r"D:\elsewhere\b.bin"), ABC),
         ];
-        let text = list_text(folder, files);
+        let text = list_text(folder, files).unwrap();
         assert_eq!(
             text,
             format!("{ABC}  abc.txt\n{EMPTY}  sub/ü 音.iso\n{ABC}  D:/elsewhere/b.bin\n")
@@ -283,7 +285,7 @@ mod tests {
         }
         // A line break in a name is escaped the way `sha256sum` does, and read back.
         let odd = Path::new("C:\\Downloads\\two\nlines.txt");
-        let text = list_text(folder, [(odd, ABC)]);
+        let text = list_text(folder, [(odd, ABC)]).unwrap();
         assert_eq!(text, format!("\\{ABC}  two\\nlines.txt\n"));
         assert_eq!(resolve(folder, &parse(&text).entries[0].name), odd);
     }
