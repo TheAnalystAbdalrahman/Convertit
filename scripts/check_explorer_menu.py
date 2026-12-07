@@ -7,7 +7,10 @@ file. With --absent, no file type may keep any part of the verb, not even an emp
 after an uninstall.
 
 --plant, before the install, writes values another app could keep in the keys the uninstaller
-tidies up, and refuses if any is there already. It records what it wrote in a key of its own.
+tidies up, and refuses if any is there already. It runs only on a GitHub-hosted runner: a fresh
+machine for one job, where nothing else writes those keys while the check runs, so removing them
+afterwards cannot race another app. It records each value and key in a key of its own before it
+writes it, so the record covers everything written even if a write fails or the run stops.
 --absent --planted then also checks that each was kept, and removes them. --unplant removes them
 after a failed run. Only what was recorded is removed, and only while it is as it was written.
 
@@ -21,8 +24,10 @@ from __future__ import annotations
 import argparse
 import json
 import ntpath
+import os
 import re
 import sys
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Optional, Protocol
 
@@ -129,6 +134,12 @@ def load_record(store: Store) -> Optional[dict]:
     return None if text is None else json.loads(text)
 
 
+def disposable(env: Mapping[str, str]) -> bool:
+    """Whether this runs on a GitHub-hosted runner: a fresh machine for one job, where nothing
+    else writes the keys --plant shares with other apps while the check runs."""
+    return env.get('GITHUB_ACTIONS') == 'true' and env.get('RUNNER_ENVIRONMENT') == 'github-hosted'
+
+
 def plant(store: Store) -> list[str]:
     """Writes KEEPERS and records what it wrote, values and the keys it created, so that
     unplant removes only that. Refuses, writing nothing, if any value is there already or
@@ -147,18 +158,20 @@ def plant(store: Store) -> list[str]:
     def save() -> None:
         store.set(RECORD, 'planted', 'string', json.dumps(record))
 
-    store.create_key(RECORD)
-    save()
     try:
+        store.create_key(RECORD)
+        save()
+        # Each key and value is recorded before it is written, so the saved record always
+        # covers what is there, whichever write fails; one recorded but never written is skipped.
         for index, (key, value, kind, data) in enumerate(KEEPERS):
             for parent in parents(key):
                 if not store.exists(parent):
-                    store.create_key(parent)
                     record['keys'].append(parent)
                     save()
-            store.set(key, value, kind, data)
+                    store.create_key(parent)
             record['values'].append(index)
             save()
+            store.set(key, value, kind, data)
     except Exception:
         unplant(store)
         raise
@@ -168,9 +181,12 @@ def plant(store: Store) -> list[str]:
 def unplant(store: Store) -> list[str]:
     """Removes what plant recorded: each planted value that is still exactly as it was
     written, then each key it created that is now empty. A value changed since is left, and
-    reported. With nothing recorded, nothing is touched."""
+    reported. With nothing recorded, nothing else is touched; a record key left empty by a
+    planting that stopped before its first save is removed."""
     record = load_record(store)
     if record is None:
+        if store.exists(RECORD) and store.is_empty(RECORD):
+            store.delete_key(RECORD)
         return []
     left = []
     for index in record['values']:
@@ -247,7 +263,7 @@ class WindowsRegistry:
         self.winreg.DeleteKey(self.winreg.HKEY_CURRENT_USER, key)
 
 
-def main(argv: list[str] | None = None) -> int:
+def main(argv: list[str] | None = None, env: Optional[Mapping[str, str]] = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument('--present', metavar='INSTALL_DIR', help='the folder the installer wrote')
@@ -266,6 +282,12 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if args.planted and not args.absent:
         parser.error('--planted goes with --absent')
+    if args.plant and not disposable(os.environ if env is None else env):
+        print(
+            'error: --plant writes into keys other apps share, so it runs only on a GitHub-hosted runner',
+            file=sys.stderr,
+        )
+        return 1
     if args.plant or args.unplant:
         registry = WindowsRegistry()
         problems = plant(registry) if args.plant else unplant(registry)

@@ -18,7 +18,7 @@ class FakeRegistry:
         self.keys = set()
         # A key's parents exist too, as in the registry.
         for key in set(keys) | {key for key, _ in self.values}:
-            self.create_key(key)
+            self._make(key)
 
     def exists(self, key):
         return key in self.keys
@@ -33,20 +33,29 @@ class FakeRegistry:
             return None
         return {int: 'dword', str: 'string', bytes: 'binary'}[type(data)], data
 
-    # Writing, as WindowsRegistry does; `fail_at` makes the nth value written fail.
+    # Writing, as WindowsRegistry does. `fail_at` makes the write with that index, counting key
+    # creations and values from 0, raise `failure` instead; `writes` counts them.
     fail_at = None
+    failure = OSError
+    writes = 0
 
-    def create_key(self, key):
+    def _write(self):
+        if self.fail_at == self.writes:
+            raise self.failure('the write failed')
+        self.writes += 1
+
+    def _make(self, key):
         # As CreateKey, it makes every missing key above it too.
         parts = key.split('\\')
         self.keys.update('\\'.join(parts[: n + 1]) for n in range(len(parts)))
 
+    def create_key(self, key):
+        self._write()
+        self._make(key)
+
     def set(self, key, value, kind, data):
-        if self.fail_at is not None:
-            self.fail_at -= 1
-            if self.fail_at < 0:
-                raise OSError('the write failed')
-        self.create_key(key)
+        self._write()
+        self._make(key)
         self.values[(key, value)] = data
 
     def delete_value(self, key, value):
@@ -175,15 +184,42 @@ class CheckExplorerMenuTest(unittest.TestCase):
         self.assertEqual(menu.unplant(registry), [])
         self.assertEqual(registry.snapshot(), before)
 
-    def test_a_planting_that_fails_partway_removes_what_it_wrote(self):
-        registry = FakeRegistry(keys={CLASSES})
-        before = registry.snapshot()
-        # The record is written once, then again after each key and value; fail at the second value.
-        registry.fail_at = 1 + 4 + 2
-        with self.assertRaises(OSError):
-            menu.plant(registry)
-        registry.fail_at = None
-        self.assertEqual(registry.snapshot(), before)
+    def test_a_planting_that_fails_at_any_write_removes_what_it_wrote(self):
+        counted = FakeRegistry(keys={CLASSES})
+        menu.plant(counted)
+        # The record key, its first save, and for each key and value a save and the write.
+        self.assertGreater(counted.writes, 2 + 2 * len(menu.KEEPERS))
+        for index in range(counted.writes):
+            registry = FakeRegistry(keys={CLASSES})
+            before = registry.snapshot()
+            registry.fail_at = index
+            with self.assertRaises(OSError):
+                menu.plant(registry)
+            registry.fail_at = None
+            self.assertEqual(registry.snapshot(), before, index)
+
+    def test_a_planting_that_stops_at_any_write_is_removed_by_a_later_unplant(self):
+        class Stopped(BaseException):
+            """As a process that is killed: plant() gets no chance to remove anything."""
+
+        counted = FakeRegistry(keys={CLASSES})
+        menu.plant(counted)
+        for index in range(counted.writes):
+            registry = FakeRegistry(keys={CLASSES})
+            before = registry.snapshot()
+            registry.fail_at, registry.failure = index, Stopped
+            with self.assertRaises(Stopped):
+                menu.plant(registry)
+            registry.fail_at = None
+            self.assertEqual(menu.unplant(registry), [])
+            self.assertEqual(registry.snapshot(), before, index)
+
+    def test_planting_runs_only_on_a_github_hosted_runner(self):
+        self.assertTrue(menu.disposable({'GITHUB_ACTIONS': 'true', 'RUNNER_ENVIRONMENT': 'github-hosted'}))
+        for env in ({}, {'GITHUB_ACTIONS': 'true', 'RUNNER_ENVIRONMENT': 'self-hosted'}, {'GITHUB_ACTIONS': 'true'}):
+            self.assertFalse(menu.disposable(env))
+            # Refused before the registry is opened, so this runs anywhere.
+            self.assertEqual(menu.main(['--plant'], env=env), 1)
 
 
 if __name__ == '__main__':
