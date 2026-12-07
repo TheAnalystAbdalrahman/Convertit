@@ -25,6 +25,10 @@ pub enum Preset {
     Mp3Small,
     /// M4A with AAC re-encoded at a fixed 128 kbit/s.
     M4aSmall,
+    /// Uncompressed 16-bit WAV, at the source's sample rate and channels.
+    Wav,
+    /// Lossless FLAC, at the source's sample rate and channels.
+    Flac,
 }
 
 impl Preset {
@@ -32,6 +36,8 @@ impl Preset {
         match self {
             Self::Mp3 | Self::Mp3Small => "mp3",
             Self::M4aCopy | Self::M4aSmall => "m4a",
+            Self::Wav => "wav",
+            Self::Flac => "flac",
         }
     }
 
@@ -40,6 +46,8 @@ impl Preset {
         match self {
             Self::Mp3 | Self::Mp3Small => "mp3",
             Self::M4aCopy | Self::M4aSmall => "aac",
+            Self::Wav => "pcm_s16le",
+            Self::Flac => "flac",
         }
     }
 
@@ -48,7 +56,7 @@ impl Preset {
     fn output_channels(self, channels: u32) -> u32 {
         match self {
             Self::Mp3 | Self::Mp3Small => channels.min(2),
-            Self::M4aCopy | Self::M4aSmall => channels,
+            Self::M4aCopy | Self::M4aSmall | Self::Wav | Self::Flac => channels,
         }
     }
 }
@@ -166,6 +174,8 @@ pub fn encode_args(preset: Preset) -> &'static [&'static str] {
         Preset::M4aCopy => &["-c:a", "copy", "-f", "ipod"],
         Preset::Mp3Small => &["-c:a", "libmp3lame", "-q:a", "6", "-f", "mp3"],
         Preset::M4aSmall => &["-c:a", "aac", "-b:a", "128k", "-f", "ipod"],
+        Preset::Wav => &["-c:a", "pcm_s16le", "-f", "wav"],
+        Preset::Flac => &["-c:a", "flac", "-f", "flac"],
     }
 }
 
@@ -497,6 +507,15 @@ mod tests {
             ["-c:a", "aac", "-b:a", "128k", "-f", "ipod"]
         );
         assert_eq!(Preset::M4aSmall.extension(), "m4a");
+        // WAV and FLAC keep the source's rate and channels; WAV is always 16-bit.
+        assert_eq!(codec(Preset::Wav), ["-c:a", "pcm_s16le", "-f", "wav"]);
+        assert_eq!(codec(Preset::Flac), ["-c:a", "flac", "-f", "flac"]);
+        assert_eq!(Preset::Wav.extension(), "wav");
+        assert_eq!(Preset::Flac.extension(), "flac");
+        assert_eq!(
+            serde_json::to_value(Preset::Flac).unwrap(),
+            serde_json::json!("flac")
+        );
         assert_eq!(
             serde_json::to_value(Preset::Mp3Small).unwrap(),
             serde_json::json!("mp3Small")
@@ -648,6 +667,28 @@ mod tests {
                 &output("aac", 2, 1.0)
             ),
             Err(ValidationError::WrongChannels { expected: 6, .. })
+        ));
+        // WAV and FLAC keep every channel too, in their own codec.
+        assert_eq!(
+            validate_output(
+                Preset::Wav,
+                &surround,
+                Some(1.0),
+                &output("pcm_s16le", 6, 1.0)
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            validate_output(Preset::Flac, &surround, Some(1.0), &output("flac", 6, 1.0)),
+            Ok(())
+        );
+        assert!(matches!(
+            validate_output(Preset::Flac, &surround, Some(1.0), &output("flac", 2, 1.0)),
+            Err(ValidationError::WrongChannels { expected: 6, .. })
+        ));
+        assert!(matches!(
+            validate_output(Preset::Wav, &surround, Some(1.0), &output("flac", 6, 1.0)),
+            Err(ValidationError::WrongCodec { .. })
         ));
     }
 

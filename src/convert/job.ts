@@ -1,7 +1,7 @@
 /** Convert job model: what can be converted, and how a running job reads on the page. */
 import { IMAGE_FORMAT_NAMES, type FileDetail, type ImageFormat } from './inspection';
 
-export type AudioPreset = 'mp3' | 'm4aCopy' | 'mp3Small' | 'm4aSmall';
+export type AudioPreset = 'mp3' | 'm4aCopy' | 'mp3Small' | 'm4aSmall' | 'wav' | 'flac';
 export type ImageQuality = 'high' | 'balanced' | 'small';
 
 export interface ImagePreset {
@@ -82,6 +82,8 @@ export const PRESETS: { value: AudioPreset; label: string; hint: string }[] = [
     label: 'M4A, 128 kbit/s',
     hint: 'Re-encoded to AAC at a fixed 128 kbit/s.',
   },
+  { value: 'wav', label: 'WAV', hint: 'Uncompressed 16-bit audio for editing. Large files.' },
+  { value: 'flac', label: 'FLAC', hint: 'Lossless: keeps the sound exactly as decoded. Larger than MP3 or M4A.' },
 ];
 
 export const IMAGE_FORMATS: { value: ImageFormat; label: string; hint: string }[] = [

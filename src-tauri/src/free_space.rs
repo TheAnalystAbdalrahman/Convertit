@@ -106,6 +106,11 @@ pub fn audio_estimate(
         // A fixed 128 kbit/s, with room for the container.
         Preset::M4aSmall => 160_000.0,
         Preset::M4aCopy => 6.0 * f64::from(channels?) * f64::from(sample_rate?),
+        // 16 bits a sample, with room for the header and any tags.
+        Preset::Wav => 16.5 * f64::from(channels?) * f64::from(sample_rate?),
+        // FLAC stores at most 24 bits a sample here (a lossy source is decoded to 24 bits),
+        // and a frame that does not compress is stored as it is, with a small header.
+        Preset::Flac => 25.0 * f64::from(channels?) * f64::from(sample_rate?),
     };
     let seconds = seconds.filter(|seconds| seconds.is_finite() && *seconds >= 0.0)?;
     let bound = (seconds * bits_per_second / 8.0).ceil() as u64;
@@ -246,6 +251,24 @@ mod tests {
         assert_eq!(
             audio_estimate(Preset::Mp3, Some(10.0), None, None, Some(1)),
             Some(400_000)
+        );
+        // Ten seconds of stereo at 48 kHz: 1.92 MB as 16-bit WAV, with room for the header,
+        // and at most 24 bits a sample as FLAC, however small the source.
+        assert_eq!(
+            audio_estimate(Preset::Wav, Some(10.0), Some(2), Some(48_000), Some(1)),
+            Some(1_980_000)
+        );
+        assert_eq!(
+            audio_estimate(Preset::Flac, Some(10.0), Some(2), Some(48_000), Some(1)),
+            Some(3_000_000)
+        );
+        assert_eq!(
+            audio_estimate(Preset::Wav, Some(10.0), None, Some(48_000), None),
+            None
+        );
+        assert_eq!(
+            audio_estimate(Preset::Flac, Some(10.0), Some(2), None, None),
+            None
         );
     }
 
