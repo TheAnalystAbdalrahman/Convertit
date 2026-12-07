@@ -8,7 +8,7 @@
 | Choice | Value | Why |
 |---|---|---|
 | Installer | NSIS, `installMode: currentUser` | Installs without administrator rights, into `%LOCALAPPDATA%\Convertit`, the per-user install folder the engine checks were written for. #28 asks for a non-admin user. |
-| WebView2 | Two installers, as docs/planning/01 plans: the standard one embeds Microsoft's bootstrapper (`embedBootstrapper`, 1.8 MB), and the offline one embeds Microsoft's offline installer (`offlineInstaller`) | Windows 11 ships with WebView2, and most Windows 10 PCs have it, so the standard installer installs nothing extra there. The bootstrapper downloads WebView2 only on a PC without it. #28 asks for an offline install with and without WebView2, which needs the offline installer. That installer is 281 MiB today, far more than the 127 MB Tauri's documentation gives, so it would make every download 290 MiB instead of 7. |
+| WebView2 | Two installers, as docs/planning/01 plans: the standard one embeds Microsoft's bootstrapper (`embedBootstrapper`, 1.8 MB), and the offline one embeds Microsoft's offline installer (`offlineInstaller`) | Windows 11 ships with WebView2, and most Windows 10 PCs have it, so the standard installer installs nothing extra there. The bootstrapper downloads WebView2 only on a PC without it. #28 asks for an offline install with and without WebView2, which needs the offline installer. That installer is 281 MiB today, far more than the 127 MB Tauri's documentation gives, so it would make every download about 297 MiB instead of 13. |
 | Engines | Plain resources, mapped into the folders the app looks in | qpdf goes to `pdf-engine\` next to `convertit.exe` (src-tauri/src/pdf_engine.rs), and FFmpeg to `engine\` (src-tauri/src/engine_locator.rs). Sidecars (`externalBin`) would rename the executables and part them from their DLLs, which the app's checks refuse. |
 | Visual C++ runtime | Not bundled for the app | `convertit.exe` links the runtime statically (Tauri's default) and needs only the Universal CRT that ships with Windows 10 and 11. qpdf brings its own three runtime DLLs in `pdf-engine\`. FFmpeg is linked statically and needs no DLLs. |
 | Licences | Convertit's `LICENSE` as `LICENSE.txt`, and `THIRD-PARTY-NOTICES.txt` | docs/licensing.md section 5. `scripts/third_party_notices.py` writes the notices file. |
@@ -24,8 +24,8 @@ From the repository root, in PowerShell:
 ```powershell
 py -3 -I scripts/fetch_engines.py pdf media
 py -3 -I scripts/third_party_notices.py
-npm run installer            # standard: SIZE_TBD with qpdf and FFmpeg
-npm run installer:offline    # offline WebView2: 290 MiB
+npm run installer            # standard: 13.3 MiB with qpdf and FFmpeg
+npm run installer:offline    # offline WebView2: about 297 MiB (290 MiB before FFmpeg)
 ```
 
 `fetch_engines.py` puts the verified qpdf in `src-tauri\engines\pdf-engine` and FFmpeg in `src-tauri\engines\engine` (Git ignores both), and refuses to replace an existing folder. Delete that folder first to fetch it again. The notices script writes `src-tauri\generated\THIRD-PARTY-NOTICES.txt` (also ignored by Git); run it again after a dependency changes. The build stops if an engine folder or the notices file is missing. Both are written to `src-tauri\target\release\bundle\nsis\Convertit_<version>_x64-setup.exe`, so move the first one away before building the other. The first build downloads NSIS, Tauri's NSIS plugin and the WebView2 installer it embeds; Tauri checks the hashes of the first two.
