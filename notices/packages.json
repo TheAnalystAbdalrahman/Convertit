@@ -13,6 +13,27 @@
       ],
       "source": "The crate and its repository hold no licence file of their own. This is SPDX's MIT text (spdx/license-list-data at cc4fe1ac462bd3ad3c81a07234baf7d9541ee871) with the authors from Cargo.toml. libwebp's own vendor/COPYING and vendor/PATENTS are found in the crate and included as well."
     },
+    "lofty 0.26.0": {
+      "files": [
+        "lofty-rs-LICENSE-MIT.txt",
+        "lofty-rs-LICENSE-APACHE.txt"
+      ],
+      "source": "LICENSE-MIT and LICENSE-APACHE of https://github.com/Serial-ATA/lofty-rs at bdd04c1ee9e89ed1972a8eb9bf6320746748f896 (tag 0.26.0), the crates' repository; the crates hold no licence file"
+    },
+    "lofty_attr 0.14.0": {
+      "files": [
+        "lofty-rs-LICENSE-MIT.txt",
+        "lofty-rs-LICENSE-APACHE.txt"
+      ],
+      "source": "LICENSE-MIT and LICENSE-APACHE of https://github.com/Serial-ATA/lofty-rs at bdd04c1ee9e89ed1972a8eb9bf6320746748f896 (tag 0.26.0), the crates' repository; the crates hold no licence file"
+    },
+    "ogg_pager 0.8.0": {
+      "files": [
+        "lofty-rs-LICENSE-MIT.txt",
+        "lofty-rs-LICENSE-APACHE.txt"
+      ],
+      "source": "LICENSE-MIT and LICENSE-APACHE of https://github.com/Serial-ATA/lofty-rs at bdd04c1ee9e89ed1972a8eb9bf6320746748f896 (tag 0.26.0), the crates' repository; the crates hold no licence file"
+    },
     "selectors 0.41.0": {
       "files": [
         "MPL-2.0.txt"
