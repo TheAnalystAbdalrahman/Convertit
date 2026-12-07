@@ -139,6 +139,7 @@ test('a pasted checksum is compared with each file, ignoring case and spaces', a
 
 test('Stop asks Rust to stop this run, and says how far it got', async () => {
   await chooseAndCalculate();
+  type(ABC);
   const run = invoke.mock.calls.find(([command]) => command === 'compute_checksums')![1].run;
   emit({ kind: 'started', count: 3, totalBytes: 9 }, { kind: 'file', index: 0, sha256: ABC, error: null });
   await click('Stop');
@@ -147,6 +148,13 @@ test('Stop asks Rust to stop this run, and says how far it got', async () => {
 
   emit({ kind: 'cancelled' });
   await act(async () => finishRun());
+  assert.include(statuses(), 'Stopped. 1 file finished before you stopped.');
+  // The finished file is still compared, but the run is not reported as complete.
+  assert.deepEqual(
+    [...container.querySelectorAll('.checksum-compared')].map((item) => item.textContent),
+    ['Matches'],
+  );
+  type(EMPTY);
   assert.include(statuses(), 'Stopped. 1 file finished before you stopped.');
   assert.isFalse(button('Calculate checksums').disabled);
   assert.isFalse(button('Choose files').disabled);

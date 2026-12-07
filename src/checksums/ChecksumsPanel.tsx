@@ -31,6 +31,8 @@ export function ChecksumsPanel({ desktop }: { desktop: boolean }) {
   const [cancelling, setCancelling] = useState(false);
   const [bytes, setBytes] = useState({ done: 0, total: 0 });
   const [outcome, setOutcome] = useState('');
+  // Only a run that reached every file gets the summary; a stopped or failed one keeps its outcome.
+  const [completed, setCompleted] = useState(false);
   const [expectedText, setExpectedText] = useState('');
   const run = useRef(0);
   const expected = expectedHash(expectedText);
@@ -49,6 +51,7 @@ export function ChecksumsPanel({ desktop }: { desktop: boolean }) {
       setRows(pick.names.map((name) => ({ name, sha256: null, error: null })));
       setVersion(pick.version);
       setOutcome('');
+      setCompleted(false);
       setPickStatus(`${files(pick.names.length)} chosen.${pick.skipped ? ` ${pick.skipped}.` : ''}`);
     } catch (error) {
       const kept = version === null ? '' : ' Previous files kept.';
@@ -66,6 +69,7 @@ export function ChecksumsPanel({ desktop }: { desktop: boolean }) {
     setCancelling(false);
     setBytes({ done: 0, total: 0 });
     setOutcome('Calculating…');
+    setCompleted(false);
     let current: FileRow[] = rows.map((row) => ({ ...row, sha256: null, error: null }));
     setRows(current);
     const channel = new Channel<ChecksumUpdate>((update) => {
@@ -85,6 +89,7 @@ export function ChecksumsPanel({ desktop }: { desktop: boolean }) {
           break;
         case 'done':
           setOutcome(summaryText(current, null));
+          setCompleted(true);
           break;
         case 'cancelled': {
           const hashed = current.filter((row) => row.sha256).length;
@@ -114,8 +119,6 @@ export function ChecksumsPanel({ desktop }: { desktop: boolean }) {
       setCancelling(false);
     }
   }
-
-  const finished = !running && rows.some((row) => row.sha256);
 
   return (
     <div className="checksums">
@@ -178,7 +181,7 @@ export function ChecksumsPanel({ desktop }: { desktop: boolean }) {
             <p className="hint">{bytes.total ? progressText(bytes.done, bytes.total) : 'Starting…'}</p>
           </div>
         )}
-        <p role="status">{finished && expected ? summaryText(rows, expected) : outcome}</p>
+        <p role="status">{completed && !running ? summaryText(rows, expected) : outcome}</p>
         {rows.length > 0 ? (
           <ol className="checksum-list" aria-label={`Checksums, ${files(rows.length)}`}>
             {rows.map((row, index) => {
