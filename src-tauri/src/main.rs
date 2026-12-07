@@ -11,6 +11,7 @@ use tauri::{DragDropEvent, Manager, WindowEvent};
 use tauri_plugin_dialog::DialogExt;
 
 mod batch;
+mod checksum;
 mod convert_job;
 mod engine_locator;
 mod engine_process;
@@ -1537,6 +1538,7 @@ fn main() -> Result<(), tauri::Error> {
         .plugin(tauri_plugin_dialog::init())
         .manage(InputSelection::default())
         .manage(rename_session::RenameSelection::default())
+        .manage(checksum::ChecksumState::default())
         .manage(media_inspect::EngineCache::default())
         .manage(pdf_engine::PdfEngineCache::default())
         .manage(convert_job::ActiveJob::default())
@@ -1571,6 +1573,9 @@ fn main() -> Result<(), tauri::Error> {
             rename_session::rename_status,
             rename_session::apply_renames,
             rename_session::undo_renames,
+            checksum::choose_checksum_files,
+            checksum::compute_checksums,
+            checksum::cancel_checksums,
             inspect_inputs,
             start_conversion,
             start_merge,
