@@ -738,3 +738,206 @@ fn an_edit_arrives_from_the_page_as_changes_by_field() {
     // A misspelt field is an error, not a field quietly kept.
     assert!(serde_json::from_str::<TagEdit>(r#"{"album_artist":{"change":"clear"}}"#).is_err());
 }
+
+/// The Ogg pages of `bytes`: where each starts and ends.
+fn ogg_pages(bytes: &[u8]) -> Vec<std::ops::Range<usize>> {
+    let mut pages = Vec::new();
+    let mut at = 0;
+    while at < bytes.len() {
+        let segments = usize::from(bytes[at + 26]);
+        let body: usize = bytes[at + 27..at + 27 + segments]
+            .iter()
+            .map(|&size| usize::from(size))
+            .sum();
+        let end = at + 27 + segments + body;
+        pages.push(at..end);
+        at = end;
+    }
+    pages
+}
+
+/// lofty copies the audio pages only as far as it can read them, so an Ogg file cut short,
+/// with bytes after its last page, or with a second stream is refused, and left as it was.
+#[test]
+fn an_ogg_file_that_is_not_whole_pages_of_one_stream_is_refused() {
+    let dir = TempDir::new("tags-ogg-damaged");
+    let change = TagEdit {
+        title: set("x"),
+        ..TagEdit::default()
+    };
+    for (name, format) in [
+        ("vorbis.ogg", AudioFormat::OggVorbis),
+        ("tone.opus", AudioFormat::Opus),
+    ] {
+        let whole = fs::read(copy(&dir, name, name)).unwrap();
+        let pages = ogg_pages(&whole);
+        assert!(pages.len() >= 3, "{name}: the header pages and audio");
+        // The last audio page cut short; then bytes that are not a page after the end.
+        let mut cut = whole.clone();
+        cut.truncate(whole.len() - 10);
+        let mut trailing = whole.clone();
+        trailing.extend(b"not a page");
+        // A second stream after the first: the same pages with another stream number.
+        let mut chained = whole.clone();
+        let mut second = whole.clone();
+        for page in &pages {
+            second[page.start + 14..page.start + 18].copy_from_slice(&[9, 9, 9, 9]);
+        }
+        chained.extend(&second);
+        for (bytes, expected) in [
+            (cut, WriteError::Read(TagError::Unreadable)),
+            (trailing, WriteError::Read(TagError::Unreadable)),
+            (chained, WriteError::OggStreams),
+        ] {
+            let path = dir.0.join(format!("damaged-{name}"));
+            fs::write(&path, &bytes).unwrap();
+            assert_eq!(edit(&path, format, &change), Err(expected), "{name}");
+            assert_eq!(fs::read(&path).unwrap(), bytes, "{name}");
+        }
+    }
+}
+
+/// lofty removes an empty ID3v1 tag with the Lyrics3 tag before it, so an edit that would
+/// empty ID3v1 beside lyrics is refused. One that leaves it something keeps the lyrics.
+#[test]
+fn an_edit_that_would_empty_id3v1_beside_lyrics_is_refused() {
+    let dir = TempDir::new("tags-lyrics-v1");
+    for kind in [TagType::Lyrics3, TagType::Lyrics3v2] {
+        let path = copy(&dir, "v24.mp3", "song.mp3");
+        let mut v1 = Id3v1Tag::default();
+        v1.set_title("Old".into());
+        v1.save_to_path(&path, WriteOptions::default()).unwrap();
+        let mut lyrics = Tag::new(kind);
+        lyrics.insert_text(ItemKey::Lyrics, "la la la".into());
+        lyrics.save_to_path(&path, WriteOptions::default()).unwrap();
+        let before = fs::read(&path).unwrap();
+        let sound = audio(&path, AudioFormat::Mp3);
+        for change in [
+            clear_all(),
+            TagEdit {
+                title: set("عنوان"),
+                ..TagEdit::default()
+            },
+        ] {
+            assert_eq!(
+                edit(&path, AudioFormat::Mp3, &change),
+                Err(WriteError::LyricsNeedId3v1),
+                "{kind:?}"
+            );
+            assert_eq!(fs::read(&path).unwrap(), before, "{kind:?}");
+        }
+        let change = TagEdit {
+            title: set("Café"),
+            ..TagEdit::default()
+        };
+        edit(&path, AudioFormat::Mp3, &change).unwrap();
+        let mp3 = mp3_tags(&path);
+        let kept = match kind {
+            TagType::Lyrics3 => Tag::from(mp3.lyrics3().expect("Lyrics3 is kept").clone()),
+            _ => Tag::from(mp3.lyrics3v2().expect("Lyrics3v2 is kept").clone()),
+        };
+        assert_eq!(
+            kept.get_string(ItemKey::Lyrics),
+            Some("la la la"),
+            "{kind:?}"
+        );
+        assert_eq!(mp3.id3v1().unwrap().title().as_deref(), Some("Café"));
+        assert_eq!(audio(&path, AudioFormat::Mp3), sound, "{kind:?}");
+    }
+}
+
+/// The reader finds the audio of an MP3 with padding after its ID3v2 tag, so the writer
+/// does too.
+#[test]
+fn an_mp3_with_padding_before_its_audio_is_edited() {
+    let dir = TempDir::new("tags-padding-edit");
+    let path = copy(&dir, "v24.mp3", "song.mp3");
+    let mp3 = fs::read(&path).unwrap();
+    let tag_end = 10
+        + mp3[6..10]
+            .iter()
+            .fold(0usize, |size, byte| (size << 7) | usize::from(*byte));
+    let mut padded = mp3[..tag_end].to_vec();
+    padded.extend(std::iter::repeat_n(0, 4096));
+    padded.extend(&mp3[tag_end..]);
+    fs::write(&path, &padded).unwrap();
+    let change = TagEdit {
+        title: set("Padded"),
+        ..TagEdit::default()
+    };
+    edit(&path, AudioFormat::Mp3, &change).unwrap();
+    assert_eq!(read_tags(&path).unwrap().title.as_deref(), Some("Padded"));
+    let bytes = fs::read(&path).unwrap();
+    let first_frame = |bytes: &[u8]| {
+        bytes
+            .windows(2)
+            .position(|pair| pair[0] == 0xFF && pair[1] & 0xE0 == 0xE0)
+            .unwrap()
+    };
+    assert_eq!(
+        bytes[first_frame(&bytes)..],
+        padded[first_frame(&padded)..],
+        "the audio is the same"
+    );
+}
+
+/// An ID3v1 tag with no track number holds a 30-character comment, which lofty writes back
+/// as 28: it is put back in full. A track number set by the edit would need two of those
+/// characters, so it is left out of ID3v1 there.
+#[test]
+fn a_30_character_id3v1_comment_is_kept_whole() {
+    let dir = TempDir::new("tags-v1-comment");
+    let comment = "A comment of thirty character.";
+    assert_eq!(comment.len(), 30);
+    let latin1 = |text: &str, size: usize| {
+        let mut field = vec![0u8; size];
+        field[..text.len()].copy_from_slice(text.as_bytes());
+        field
+    };
+    // ID3v1.0, written by hand: lofty writes ID3v1.1 only.
+    let mut v1 = b"TAG".to_vec();
+    v1.extend(latin1("Old", 30));
+    v1.extend(latin1("Band", 30));
+    v1.extend(latin1("", 30));
+    v1.extend(b"1990");
+    v1.extend(latin1(comment, 30));
+    v1.push(17);
+    assert_eq!(v1.len(), 128);
+    for (change, track) in [
+        (
+            TagEdit {
+                title: set("New"),
+                ..TagEdit::default()
+            },
+            None,
+        ),
+        (
+            TagEdit {
+                track: Change::Set(5),
+                ..TagEdit::default()
+            },
+            Some(5),
+        ),
+    ] {
+        let path = copy(&dir, "untagged.mp3", "song.mp3");
+        let mut bytes = fs::read(&path).unwrap();
+        bytes.extend(&v1);
+        fs::write(&path, &bytes).unwrap();
+        assert_eq!(
+            mp3_tags(&path).id3v1().unwrap().comment.as_deref(),
+            Some(comment)
+        );
+        let sound = audio(&path, AudioFormat::Mp3);
+        edit(&path, AudioFormat::Mp3, &change).unwrap();
+        let after = fs::read(&path).unwrap();
+        let tag = &after[after.len() - 128..];
+        assert_eq!(&tag[97..127], comment.as_bytes());
+        assert_eq!(tag[127], 17, "the genre stays");
+        let mp3 = mp3_tags(&path);
+        let id3v1 = mp3.id3v1().unwrap();
+        assert_eq!(id3v1.comment.as_deref(), Some(comment));
+        assert_eq!(id3v1.track(), None, "no room beside the comment");
+        assert_eq!(read_tags(&path).unwrap().track, track);
+        assert_eq!(audio(&path, AudioFormat::Mp3), sound);
+    }
+}
