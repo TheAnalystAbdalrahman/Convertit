@@ -5,9 +5,10 @@ import type { ConvertEvent } from '../convert/job';
 import { initialOrder, leaveOut, mergeAdvance, mergeKind, mergeText, move, type MergeState } from './model';
 import { StatusLine } from '../StatusLine';
 import { readPages } from './pages';
-import { useI18n } from '../i18n/i18n';
+import { type Message, say, useI18n } from '../i18n/i18n';
 
-function errorText(error: unknown, fallback: string) {
+/** Rust's own words for a failure, or `fallback` when it gave none. */
+function errorText(error: unknown, fallback: Message): string | Message {
   return typeof error === 'string' ? error : fallback;
 }
 
@@ -46,7 +47,8 @@ export function MergePanel({
   // The native ID of the running merge, once Rust has claimed it. Cancel names it.
   const [job, setJob] = useState<number | null>(null);
   const [cancelling, setCancelling] = useState(false);
-  const [notice, setNotice] = useState('');
+  // Rust's words, or a message written in the language shown.
+  const [notice, setNotice] = useState<string | Message>('');
   // The files of the last merge started, its selection and, once claimed, its job ID.
   const [run, setRun] = useState<{ selection: number; names: string[]; job: number | null } | null>(null);
   const runs = useRef(0);
@@ -123,7 +125,7 @@ export function MergePanel({
         stage: 'ended',
         ok: false,
         saved: null,
-        message: errorText(error, 'The merge could not start.'),
+        message: errorText(error, { key: 'merge.startFailed' }),
       });
     }
   }
@@ -135,7 +137,7 @@ export function MergePanel({
       await invoke<boolean>('cancel_conversion', { job });
     } catch (error) {
       setCancelling(false);
-      setNotice(errorText(error, 'The merge could not be cancelled.'));
+      setNotice(errorText(error, { key: 'merge.cancelFailed' }));
     }
   }
 
@@ -145,7 +147,7 @@ export function MergePanel({
     try {
       await invoke('show_conversion_output', { job: run.job });
     } catch (error) {
-      setNotice(errorText(error, 'The folder could not be opened.'));
+      setNotice(errorText(error, { key: 'convert.folderFailed' }));
     }
   }
 
@@ -174,20 +176,15 @@ export function MergePanel({
       : null;
   const status =
     merge.stage === 'ended' && merge.ok && merge.saved && run
-      ? `Saved ${merge.saved} next to ${run.names[0]}.`
-      : mergeText(merge);
+      ? t('merge.savedNextTo', { name: merge.saved, first: run.names[0] })
+      : mergeText(merge, t);
 
   return (
     <section className="convert-panel merge-panel" aria-labelledby={`${id}-title`}>
-      <h3 id={`${id}-title`}>Merge</h3>
-      <p className="hint">
-        The files are joined in this order into one file next to the first. MP4, M4A and WAV files are
-        joined without re-encoding when they share the same format and settings. PDFs are joined page
-        by page: leave Pages blank for every page, or type pages and ranges such as 1-3, 5 or 9-7 for
-        backwards.
-      </p>
+      <h3 id={`${id}-title`}>{t('merge.title')}</h3>
+      <p className="hint">{t('merge.about')}</p>
       {shownRun ? (
-        <ol className="files merge-order" tabIndex={0} aria-label={`Merging ${shownRun.names.length} files`}>
+        <ol className="files merge-order" tabIndex={0} aria-label={t('merge.merging', { count: shownRun.names.length })}>
           {shownRun.names.map((name, at) => (
             <li key={at}>
               <span className="file-name">{name}</span>
@@ -195,7 +192,7 @@ export function MergePanel({
           ))}
         </ol>
       ) : (
-        <ol ref={list} className="files merge-order" tabIndex={0} aria-label={`Merge order, ${order.length} files`}>
+        <ol ref={list} className="files merge-order" tabIndex={0} aria-label={t('merge.order', { count: order.length })}>
           {order.map((index, at) => {
             const name = names[index];
             const detail = detailOf(index);
@@ -210,13 +207,13 @@ export function MergePanel({
                 {detail && 'pdf' in detail && (
                   <span className="merge-pages">
                     <label className="field">
-                      <span>Pages</span>
+                      <span>{t('merge.pages')}</span>
                       <input
                         type="text"
                         spellCheck={false}
                         autoComplete="off"
-                        placeholder="All"
-                        aria-label={`Pages of ${name}`}
+                        placeholder={t('merge.allPages')}
+                        aria-label={t('merge.pagesOf', { name })}
                         aria-invalid={'error' in (picked.get(index) ?? {}) || undefined}
                         aria-describedby={'error' in (picked.get(index) ?? {}) ? `${id}-pages-${index}` : undefined}
                         disabled={running}
@@ -240,30 +237,30 @@ export function MergePanel({
                     className="btn btn-quiet"
                     disabled={running || at === 0}
                     data-action="up"
-                    aria-label={`Move ${name} up`}
+                    aria-label={t('merge.upNamed', { name })}
                     onClick={() => reorder(move(order, at, at - 1), { row: at - 1, action: 'up' })}
                   >
-                    Up
+                    {t('merge.up')}
                   </button>
                   <button
                     type="button"
                     className="btn btn-quiet"
                     disabled={running || at === order.length - 1}
                     data-action="down"
-                    aria-label={`Move ${name} down`}
+                    aria-label={t('merge.downNamed', { name })}
                     onClick={() => reorder(move(order, at, at + 1), { row: at + 1, action: 'down' })}
                   >
-                    Down
+                    {t('merge.down')}
                   </button>
                   <button
                     type="button"
                     className="btn btn-quiet"
                     disabled={running}
                     data-action="out"
-                    aria-label={`Leave ${name} out`}
+                    aria-label={t('merge.leaveOutNamed', { name })}
                     onClick={() => reorder(leaveOut(order, at), { row: at, action: 'out' })}
                   >
-                    Leave out
+                    {t('merge.leaveOut')}
                   </button>
                 </span>
               </li>
@@ -273,7 +270,7 @@ export function MergePanel({
       )}
       {!shownRun && left > 0 && (
         <div className="row">
-          <p className="hint">{`${left} of ${names.length} chosen files left out.`}</p>
+          <p className="hint">{t('merge.leftOut', { left, count: names.length })}</p>
           <button
             type="button"
             className="btn btn-quiet"
@@ -281,7 +278,7 @@ export function MergePanel({
             ref={restore}
             onClick={() => reorder(initialOrder(names.length), 'list')}
           >
-            Use all files again
+            {t('merge.useAll')}
           </button>
         </div>
       )}
@@ -289,7 +286,7 @@ export function MergePanel({
       <div className="row">
         {running ? (
           <button type="button" className="btn" disabled={job === null || cancelling} onClick={() => void cancel()}>
-            {cancelling ? 'Cancelling…' : 'Cancel'}
+            {t(cancelling ? 'convert.cancelling' : 'convert.cancel')}
           </button>
         ) : (
           <button
@@ -298,43 +295,39 @@ export function MergePanel({
             disabled={!desktop || generation === null || order.length < 2 || !ready || mixed || !pagesReady}
             onClick={() => void start()}
           >
-            Merge
+            {t('merge.start')}
           </button>
         )}
-        {!running && order.length < 2 && <p className="hint">Choose at least two files to merge.</p>}
+        {!running && order.length < 2 && <p className="hint">{t('merge.chooseTwo')}</p>}
         {!running && order.length >= 2 && mixed && (
-          <p className="hint">PDFs can only be merged with other PDFs. Leave out the other files.</p>
+          <p className="hint">{t('merge.mixed')}</p>
         )}
         {!running && order.length >= 2 && !pagesReady && (
-          <p className="hint">Correct the pages marked above to merge.</p>
+          <p className="hint">{t('merge.fixPages')}</p>
         )}
         {!running && order.length >= 2 && total !== null && (
-          <p className="hint">
-            {total === 1
-              ? 'The merged PDF will have 1 page.'
-              : `The merged PDF will have ${total.toLocaleString('en-US')} pages.`}
-          </p>
+          <p className="hint">{t('merge.total', { count: total })}</p>
         )}
       </div>
 
       {running && (
         <div className="job">
-          <progress max={1} value={merge.fraction ?? undefined} aria-label="Merge progress" />
+          <progress max={1} value={merge.fraction ?? undefined} aria-label={t('merge.progress')} />
         </div>
       )}
       <StatusLine
         className="job-status"
         ok={merge.stage === 'ended' ? merge.ok : undefined}
-        text={running && cancelling ? 'Cancelling…' : status}
+        text={running && cancelling ? t('convert.cancelling') : status}
         urgent={!running || cancelling}
       />
       {merge.stage === 'ended' && merge.saved && run?.job != null && (
         <button type="button" className="btn btn-quiet" onClick={() => void showOutput()}>
-          Show in folder
+          {t('convert.showInFolder')}
         </button>
       )}
       <p role="alert" className="warning" hidden={!notice}>
-        {notice}
+        {say(notice, t)}
       </p>
     </section>
   );

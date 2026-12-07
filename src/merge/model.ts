@@ -1,11 +1,13 @@
 /** Merge page model: the order files are joined in, and how a running merge reads. */
 import type { FileDetail, PdfSummary } from '../convert/inspection';
 import type { ConvertEvent } from '../convert/job';
+import { type Message, say, type Translate } from '../i18n/i18n';
 
 export type MergeState =
   | { stage: 'idle' }
   | { stage: 'running'; step: 'reading' | 'merging' | 'checking'; fraction: number | null }
-  | { stage: 'ended'; ok: boolean; message: string; saved: string | null };
+  // The ending is Rust's words or a message, written in the language shown.
+  | { stage: 'ended'; ok: boolean; message: string | Message; saved: string | null };
 
 /** Every chosen file, in the order chosen. */
 export function initialOrder(count: number): number[] {
@@ -66,16 +68,14 @@ export function mergeAdvance(state: MergeState, event: ConvertEvent): MergeState
         stage: 'ended',
         ok: true,
         saved: event.name,
-        message: `Saved ${event.name} next to the first file.`,
+        message: { key: 'merge.saved', params: { name: event.name } },
       };
     case 'cancelled':
       return {
         stage: 'ended',
         ok: false,
         saved: null,
-        message: event.cleaned
-          ? 'Merge cancelled. No merged file was kept.'
-          : 'Merge cancelled, but a temporary file could not be removed.',
+        message: { key: event.cleaned ? 'merge.cancelled' : 'merge.cancelledNotCleaned' },
       };
     case 'failed':
     // A merge never ends this way; read as a failure if it did.
@@ -84,20 +84,24 @@ export function mergeAdvance(state: MergeState, event: ConvertEvent): MergeState
         stage: 'ended',
         ok: false,
         saved: null,
-        message: event.cleaned ? event.message : `${event.message} A temporary file could not be removed.`,
+        message: event.cleaned
+          ? event.message
+          : { key: 'merge.failedNotCleaned', params: { message: event.message } },
       };
   }
 }
 
 /** Status text for a running merge, such as "Merging: 42%". */
-export function mergeText(state: MergeState): string {
-  if (state.stage !== 'running') return state.stage === 'ended' ? state.message : '';
+export function mergeText(state: MergeState, t: Translate): string {
+  if (state.stage !== 'running') return state.stage === 'ended' ? say(state.message, t) : '';
   switch (state.step) {
     case 'reading':
-      return 'Checking that the files can be merged…';
+      return t('merge.reading');
     case 'merging':
-      return state.fraction === null ? 'Merging…' : `Merging: ${Math.round(state.fraction * 100)}%`;
+      return state.fraction === null
+        ? t('merge.mergingNow')
+        : t('merge.mergingPercent', { percent: Math.round(state.fraction * 100) });
     case 'checking':
-      return 'Checking the merged file…';
+      return t('merge.checking');
   }
 }
