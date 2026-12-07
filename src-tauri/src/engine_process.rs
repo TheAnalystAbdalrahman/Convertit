@@ -1,9 +1,9 @@
 //! Runs a verified local engine (FFprobe, later FFmpeg) with bounded time and output (#14, #16).
 //!
 //! The caller supplies an absolute program path and a fixed argument vector. Nothing here
-//! comes from the webview, and no shell is involved. Stdin is closed, both pipes are read
-//! in turn on the calling thread, output exactly at a cap is kept, and a nonzero exit is
-//! returned as `Ok` with that status.
+//! comes from the webview, and no shell is involved. Stdin is closed, or holds only a small
+//! input given up front (see "Input"), both pipes are read in turn on the calling thread,
+//! output exactly at a cap is kept, and a nonzero exit is returned as `Ok` with that status.
 //!
 //! # Supported process scope
 //!
@@ -46,6 +46,16 @@
 //! polling for one or a few local runs at a time. There are no helper threads, no
 //! overlapped I/O and nothing to cancel, so closing a read end releases it completely.
 //!
+//! # Input
+//!
+//! [`run_engine_fed`] gives the engine a few bytes on stdin, such as a password that must
+//! not appear in its arguments. Before the engine starts, the whole input is written into the
+//! buffer of a local byte-mode named pipe created for the run, in nonblocking-wait mode, and
+//! this process's write end is closed, so the engine reads the input and then end of file.
+//! The input must fit in the pipe's buffer at once ([`MAX_INPUT`]); a larger one is refused
+//! before anything is created. Nothing waits on the engine to read it, so the polling loop
+//! below is unchanged, and an engine that never reads its input is unaffected by it.
+//!
 //! # Watching a run
 //!
 //! [`run_engine_watched`] also hands each new piece of stdout to a [`Watch`] as soon as it is
@@ -75,6 +85,9 @@ const POLL_INTERVAL: Duration = Duration::from_millis(10);
 
 /// Budget for cleanup after a run fails: closing the read ends, terminating and reaping.
 pub const CLEANUP_BUDGET: Duration = Duration::from_secs(2);
+
+/// The most input [`run_engine_fed`] gives an engine: well within the input pipe's buffer.
+pub const MAX_INPUT: usize = 16 * 1024;
 
 /// Observes a run while it happens. Both methods are called on the supervising thread.
 pub trait Watch {
@@ -128,8 +141,10 @@ pub enum RunError {
     RelativeProgram,
     /// The timeout plus the cleanup budget cannot be represented.
     InvalidLimits,
-    /// The output pipes could not be created.
+    /// The pipes could not be created, or the input could not be written to its pipe.
     Pipe(io::ErrorKind),
+    /// The input is larger than [`MAX_INPUT`].
+    InputTooLarge,
     Spawn(io::ErrorKind),
     /// Waiting for, or checking on, the running engine failed.
     Wait(io::ErrorKind),
@@ -156,6 +171,7 @@ impl fmt::Display for RunError {
         match self {
             Self::RelativeProgram => f.write_str("The media engine path is not absolute."),
             Self::InvalidLimits => f.write_str("The media engine time limit is too large."),
+            Self::InputTooLarge => f.write_str("The media engine input is too large."),
             Self::Pipe(kind) => {
                 write!(
                     f,
@@ -215,8 +231,23 @@ pub fn run_engine_watched(
     limits: &Limits,
     watch: &mut dyn Watch,
 ) -> Result<EngineOutput, RunError> {
+    run_engine_fed(program, args, &[], limits, watch)
+}
+
+/// Like [`run_engine_watched`], and also gives the engine `input` on stdin, followed by end
+/// of file; empty `input` closes stdin. See "Input" in the module documentation.
+pub fn run_engine_fed(
+    program: &Path,
+    args: &[OsString],
+    input: &[u8],
+    limits: &Limits,
+    watch: &mut dyn Watch,
+) -> Result<EngineOutput, RunError> {
     if !program.is_absolute() {
         return Err(RunError::RelativeProgram);
+    }
+    if input.len() > MAX_INPUT {
+        return Err(RunError::InputTooLarge);
     }
     // Reject limits whose deadline plus cleanup budget cannot be represented, before
     // anything is created.
@@ -228,7 +259,7 @@ pub fn run_engine_watched(
     if watch.cancelled() {
         return Err(RunError::Cancelled);
     }
-    native::run(program, args, limits, watch)
+    native::run(program, args, input, limits, watch)
 }
 
 /// The one rule for ending supervision. `now` must be read after everything reported in
@@ -310,6 +341,7 @@ mod native {
     pub(super) fn run(
         _: &Path,
         _: &[OsString],
+        _: &[u8],
         _: &Limits,
         _: &mut dyn Watch,
     ) -> Result<EngineOutput, RunError> {
@@ -340,10 +372,12 @@ mod native {
     use std::time::Instant;
 
     use windows_sys::Win32::Foundation::{
-        ERROR_BROKEN_PIPE, ERROR_NO_DATA, GENERIC_WRITE, GetLastError, HANDLE, INVALID_HANDLE_VALUE,
+        ERROR_BROKEN_PIPE, ERROR_NO_DATA, GENERIC_READ, GENERIC_WRITE, GetLastError, HANDLE,
+        INVALID_HANDLE_VALUE,
     };
     use windows_sys::Win32::Storage::FileSystem::{
-        CreateFileW, FILE_FLAG_FIRST_PIPE_INSTANCE, OPEN_EXISTING, PIPE_ACCESS_INBOUND, ReadFile,
+        CreateFileW, FILE_FLAG_FIRST_PIPE_INSTANCE, OPEN_EXISTING, PIPE_ACCESS_INBOUND,
+        PIPE_ACCESS_OUTBOUND, ReadFile, WriteFile,
     };
     use windows_sys::Win32::System::JobObjects::{
         AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_BREAKAWAY_OK,
@@ -364,10 +398,16 @@ mod native {
     pub(super) fn run(
         program: &Path,
         args: &[OsString],
+        input: &[u8],
         limits: &Limits,
         watch: &mut dyn Watch,
     ) -> Result<EngineOutput, RunError> {
         contain_engines()?;
+        let stdin = if input.is_empty() {
+            Stdio::null()
+        } else {
+            Stdio::from(input_pipe(input)?)
+        };
         let (stdout, stdout_writer) = OutputPipe::create(Stream::Stdout, limits.max_stdout)?;
         let (stderr, stderr_writer) = OutputPipe::create(Stream::Stderr, limits.max_stderr)?;
         let mut pipes = [stdout, stderr];
@@ -375,7 +415,7 @@ mod native {
         let mut command = Command::new(program);
         command
             .args(args)
-            .stdin(Stdio::null())
+            .stdin(stdin)
             .stdout(Stdio::from(stdout_writer))
             .stderr(Stdio::from(stderr_writer))
             // Keeps a console window from flashing up behind the GUI app.
@@ -540,6 +580,66 @@ mod native {
         }
         // SAFETY: the handle was just returned open by a Win32 call, and nothing else owns it.
         Ok(unsafe { OwnedHandle::from_raw_handle(handle) })
+    }
+
+    /// Creates a pipe holding all of `input`, and returns the engine's read end. The write end
+    /// is closed before this returns, so the engine reads `input` and then end of file.
+    fn input_pipe(input: &[u8]) -> Result<OwnedHandle, RunError> {
+        let failed = |error: io::Error| RunError::Pipe(error.kind());
+        let name = pipe_name();
+        // SAFETY: as in `OutputPipe::create`, with the directions swapped. PIPE_NOWAIT makes
+        // the write below return at once with what fit in the buffer, instead of waiting for
+        // the engine to read.
+        let write = owned(unsafe {
+            CreateNamedPipeW(
+                name.as_ptr(),
+                PIPE_ACCESS_OUTBOUND | FILE_FLAG_FIRST_PIPE_INSTANCE,
+                PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_NOWAIT | PIPE_REJECT_REMOTE_CLIENTS,
+                1,
+                PIPE_BUFFER,
+                0,
+                0,
+                ptr::null(),
+            )
+        })
+        .map_err(failed)?;
+        // SAFETY: as in `OutputPipe::create`. The read end is opened for ordinary synchronous
+        // I/O, as the engine expects.
+        let reader = owned(unsafe {
+            CreateFileW(
+                name.as_ptr(),
+                GENERIC_READ,
+                0,
+                ptr::null(),
+                OPEN_EXISTING,
+                0,
+                ptr::null_mut(),
+            )
+        })
+        .map_err(failed)?;
+        let mut written = 0u32;
+        // SAFETY: the handle is open and was not opened for overlapped I/O, so a null
+        // OVERLAPPED makes this a synchronous write that has finished when the call returns.
+        // `input` is at most MAX_INPUT bytes, so its length fits in a u32, and `written` is a
+        // valid out-parameter.
+        let wrote = unsafe {
+            WriteFile(
+                write.as_raw_handle(),
+                input.as_ptr(),
+                input.len() as u32,
+                &mut written,
+                ptr::null_mut(),
+            )
+        };
+        if wrote == 0 {
+            return Err(failed(io::Error::last_os_error()));
+        }
+        if written as usize != input.len() {
+            return Err(RunError::Pipe(io::ErrorKind::WriteZero));
+        }
+        // What was written stays in the pipe for the engine to read.
+        drop(write);
+        Ok(reader)
     }
 
     /// A fresh local pipe name that is hard to guess, as NUL-terminated UTF-16.
@@ -926,6 +1026,74 @@ mod tests {
         assert_eq!(out.status.code(), Some(3));
         assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "hello");
         assert_eq!(String::from_utf8_lossy(&out.stderr).trim(), "oops");
+    }
+
+    fn findstr() -> PathBuf {
+        cmd().with_file_name("findstr.exe")
+    }
+
+    /// `findstr "^"` copies every line of stdin to stdout and exits at end of file.
+    #[test]
+    fn an_engine_reads_its_input_then_end_of_file() {
+        let input = "--first\nsecond line, with spaces  \n\u{645}\u{631}\u{62d}\u{628}\u{627}\n";
+        let out = run_engine_fed(
+            &findstr(),
+            &args(&["^"]),
+            input.as_bytes(),
+            &ROOMY,
+            &mut NoWatch,
+        )
+        .unwrap();
+        assert_eq!(out.status.code(), Some(0));
+        assert_eq!(out.stdout, input.as_bytes());
+    }
+
+    #[test]
+    fn input_up_to_the_limit_is_given_whole_and_more_is_refused_before_anything_runs() {
+        let line = "x".repeat(99) + "\n";
+        let input = line.repeat(MAX_INPUT / line.len());
+        let out = run_engine_fed(
+            &findstr(),
+            &args(&["^"]),
+            input.as_bytes(),
+            &ROOMY,
+            &mut NoWatch,
+        )
+        .unwrap();
+        assert_eq!(out.stdout, input.as_bytes());
+
+        let too_much = vec![b'x'; MAX_INPUT + 1];
+        let started = Instant::now();
+        let result = run_engine_fed(
+            &ping(),
+            &args(&["-n", "11", "127.0.0.1"]),
+            &too_much,
+            &ROOMY,
+            &mut NoWatch,
+        );
+        assert_eq!(result.unwrap_err(), RunError::InputTooLarge);
+        assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn an_engine_that_never_reads_its_input_still_finishes() {
+        let out = run_engine_fed(
+            &cmd(),
+            &args(&["/C", "echo done& exit 4"]),
+            b"unread\n",
+            &ROOMY,
+            &mut NoWatch,
+        )
+        .unwrap();
+        assert_eq!(out.status.code(), Some(4));
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "done");
+    }
+
+    #[test]
+    fn without_input_stdin_is_closed() {
+        // `findstr` reads stdin to its end; a closed stdin ends it at once with nothing.
+        let out = run_engine_fed(&findstr(), &args(&["^"]), &[], &ROOMY, &mut NoWatch).unwrap();
+        assert!(out.stdout.is_empty());
     }
 
     #[test]

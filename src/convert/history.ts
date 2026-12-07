@@ -5,6 +5,7 @@ import {
   isMetadataPreset,
   isPdfEditPreset,
   isPdfPagesPreset,
+  isPdfProtectPreset,
   presetLabel,
   type JobPreset,
 } from './job';
@@ -42,7 +43,8 @@ export function describeJob(job: HistoryJob, t: Translate): string {
     isCutPreset(job.preset) ||
     isPdfPagesPreset(job.preset) ||
     isPdfEditPreset(job.preset) ||
-    isMetadataPreset(job.preset);
+    isMetadataPreset(job.preset) ||
+    isPdfProtectPreset(job.preset);
   const done = merge ? t('history.merged') : saved ? t('history.saved') : null;
   const state = done && job.state === 'succeeded' ? done : t(`history.state.${job.state}`);
   const outcome = job.output ? t('history.outcomeTo', { state, file: job.output }) : state;

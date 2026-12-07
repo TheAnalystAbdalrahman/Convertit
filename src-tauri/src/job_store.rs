@@ -164,8 +164,9 @@ pub struct Details {
 /// files (#30), stored as `"merge"`, or a part cut out of a file (#31), stored as an
 /// object with `part` and `cut`, or pages copied out of a PDF (#26), stored as an object
 /// with `pdfPages`, or a PDF made smaller (#22), stored as `"pdfOptimize"`, or a PDF's
-/// pages changed (#128), stored as an object with `pdfEdit`, or an image's metadata
-/// removed (#129), stored as an object with `metadata`.
+/// pages changed (#128), stored as an object with `pdfEdit`, an image's metadata removed
+/// (#129), stored as an object with `metadata`, or a PDF protected with a password (#127),
+/// stored as an object with `pdfProtect`; the password is never stored.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum JobPreset {
@@ -177,6 +178,7 @@ pub enum JobPreset {
     Optimize(OptimizePreset),
     PdfEdit(PdfEditPreset),
     Metadata(MetadataPreset),
+    PdfProtect(PdfProtectPreset),
 }
 
 /// Metadata removed from an image into a new file, stored as `{"metadata":"location"}` or
@@ -185,6 +187,14 @@ pub enum JobPreset {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct MetadataPreset {
     pub metadata: crate::image_metadata::Mode,
+}
+
+/// A PDF protected with a password, allowing what `pdf_protect` allows. The password is not
+/// part of it: a retried job asks for it again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PdfProtectPreset {
+    pub pdf_protect: crate::pdf_password::Permissions,
 }
 
 /// A change to a PDF's pages; the pages, as typed, are the job's one `pages` entry.
@@ -950,6 +960,36 @@ mod tests {
             r#"{"metadata":"all","pdfEdit":{"rotate":90}}"#,
             r#"{"metadata":"location","format":"jpeg","quality":"balanced"}"#,
             r#""metadata""#,
+        ] {
+            assert!(
+                serde_json::from_str::<JobPreset>(refused).is_err(),
+                "{refused}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_protected_pdf_keeps_its_permissions_and_never_a_password() {
+        use crate::pdf_password::Permissions;
+        let preset = JobPreset::PdfProtect(PdfProtectPreset {
+            pdf_protect: Permissions {
+                print: true,
+                copy: false,
+                edit: false,
+            },
+        });
+        let text = serde_json::to_string(&preset).unwrap();
+        assert_eq!(
+            text,
+            r#"{"pdfProtect":{"print":true,"copy":false,"edit":false}}"#
+        );
+        assert_eq!(serde_json::from_str::<JobPreset>(&text).unwrap(), preset);
+        for refused in [
+            r#"{"pdfProtect":{"print":true,"copy":true,"edit":true},"password":"x"}"#,
+            r#"{"pdfProtect":{"print":true,"copy":true,"edit":true,"password":"x"}}"#,
+            r#"{"pdfProtect":{"print":true,"copy":true}}"#,
+            r#"{"pdfProtect":{"print":true,"copy":true,"edit":true},"pdfEdit":"delete"}"#,
+            r#"{"pdfProtect":"all"}"#,
         ] {
             assert!(
                 serde_json::from_str::<JobPreset>(refused).is_err(),

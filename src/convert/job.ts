@@ -44,9 +44,16 @@ export interface MetadataPreset {
   metadata: 'location' | 'all';
 }
 
+/** A PDF protected with a password, and what opening it with the password allows. The
+ * password itself is never recorded. */
+export interface PdfProtectPreset {
+  pdfProtect: { print: boolean; copy: boolean; edit: boolean };
+}
+
 /** What a recorded job did: a conversion's preset, `'merge'` for files joined into one, a
  * part cut out of a file, pages copied out of a PDF, `'pdfOptimize'` for a PDF made
- * smaller, a change to a PDF's pages, or an image's metadata removed. */
+ * smaller, a change to a PDF's pages, an image's metadata removed, or a PDF protected
+ * with a password. */
 export type JobPreset =
   | Preset
   | 'merge'
@@ -54,7 +61,8 @@ export type JobPreset =
   | PdfPagesPreset
   | 'pdfOptimize'
   | PdfEditPreset
-  | MetadataPreset;
+  | MetadataPreset
+  | PdfProtectPreset;
 
 export function isCutPreset(preset: JobPreset): preset is CutPreset {
   return typeof preset === 'object' && 'part' in preset;
@@ -70,6 +78,10 @@ export function isPdfEditPreset(preset: JobPreset): preset is PdfEditPreset {
 
 export function isMetadataPreset(preset: JobPreset): preset is MetadataPreset {
   return typeof preset === 'object' && 'metadata' in preset;
+}
+
+export function isPdfProtectPreset(preset: JobPreset): preset is PdfProtectPreset {
+  return typeof preset === 'object' && 'pdfProtect' in preset;
 }
 
 /** A time as people read it, as Rust writes it: `0:05`, `1:02:03` or `1:05.25`. */
@@ -123,6 +135,7 @@ export function presetLabel(preset: JobPreset, t: Translate): string {
   if (isMetadataPreset(preset)) {
     return preset.metadata === 'location' ? t('preset.removeLocation') : t('preset.removePersonalData');
   }
+  if (isPdfProtectPreset(preset)) return t('preset.protectPdf');
   if (isPdfEditPreset(preset)) {
     const { pdfEdit } = preset;
     if (pdfEdit === 'delete') return t('preset.deletePages');

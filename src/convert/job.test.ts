@@ -161,6 +161,10 @@ test('images take image formats, and media files take audio formats', () => {
   assert.strictEqual(presetLabel({ pdfEdit: 'extract' }, t), 'Extract pages');
   assert.strictEqual(presetLabel({ metadata: 'location' }, t), 'Remove location');
   assert.strictEqual(presetLabel({ metadata: 'all' }, t), 'Remove personal data');
+  assert.strictEqual(
+    presetLabel({ pdfProtect: { print: true, copy: false, edit: false } }, t),
+    'Protect with a password',
+  );
 });
 
 test('times read as Rust writes them', () => {
