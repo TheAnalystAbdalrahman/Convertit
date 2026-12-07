@@ -43,7 +43,8 @@ As installed on 2026-12-07 by the standard installer, run with `/S` for a silent
   THIRD-PARTY-NOTICES.txt
   pdf-engine\
     qpdf.exe  qpdf30.dll  msvcp140.dll  vcruntime140.dll  vcruntime140_1.dll
-  engine\n    ffmpeg.exe  ffprobe.exe
+  engine\
+    ffmpeg.exe  ffprobe.exe
   uninstall.exe
 ```
 
