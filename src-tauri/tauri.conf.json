@@ -35,7 +35,6 @@
             "allow-cancel-checksums",
             "allow-export-checksums",
             "allow-inspect-inputs",
-            "allow-start-conversion",
             "allow-retry-conversion",
             "allow-conversion-limits",
             "allow-start-batch",

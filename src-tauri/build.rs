@@ -17,7 +17,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "cancel_checksums",
             "export_checksums",
             "inspect_inputs",
-            "start_conversion",
             "retry_conversion",
             "conversion_limits",
             "start_batch",
