@@ -1,4 +1,4 @@
-//! Reads what a PNG's metadata says.
+//! Reads what a PNG's metadata says, and removes it ([`remove::remove`]).
 //!
 //! A PNG is a signature and a series of chunks, each with its length, type, data and CRC.
 //! [`parse`] splits a file into them and sorts each into image data, which the tool never
@@ -13,6 +13,8 @@ use flate2::read::ZlibDecoder;
 
 use super::jpeg::{self, EXIF, MAX_EMBEDDED_EXIF, THUMBNAILS_READ};
 use super::{Found, Unreadable, mentions_location};
+
+pub mod remove;
 
 const SIGNATURE: &[u8] = b"\x89PNG\r\n\x1a\n";
 /// The most bytes compressed text is inflated to, across a file. Text past it counts as
