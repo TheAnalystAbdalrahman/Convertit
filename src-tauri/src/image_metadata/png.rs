@@ -180,12 +180,12 @@ pub(crate) fn says_where(bytes: &[u8], chunk: &Chunk, budget: &mut Budget) -> bo
     let Some((keyword, text)) = text(&chunk.name, data, &mut budget.inflated) else {
         return true;
     };
-    // The text itself, even under a raw profile's keyword, may name a place.
-    if mentions_location(keyword) || mentions_location(&text) {
+    // The text itself, even under a raw profile's keyword, may say where.
+    if mentions_location(keyword) || jpeg::embedded_location(&text, &mut budget.embedded) {
         return true;
     }
     let Some(profile) = keyword.strip_prefix(RAW_PROFILE) else {
-        return jpeg::embedded_location(&text, &mut budget.embedded);
+        return false;
     };
     let decoded = raw_profile(&text);
     let tiff = decoded.strip_prefix(EXIF).unwrap_or(&decoded);
@@ -549,6 +549,10 @@ pub(crate) mod tests {
         for name in ["xmp", "exif"] {
             let keyword = [RAW_PROFILE, name.as_bytes()].concat();
             assert!(location(&[text(&keyword, PLACE.as_bytes())]), "{name}");
+            // So is EXIF in it that the hexadecimal stops before.
+            let payload = [&b"\nxmp\n0\n!"[..], EXIF, &gps[..]].concat();
+            assert!(location(&[text(&keyword, &payload)]), "{name}");
+            assert!(location(&[ztxt(&keyword, &payload)]), "{name}");
         }
     }
 
