@@ -87,7 +87,7 @@ configure=(
   --enable-parser=aac,ac3,mpegaudio,h264,hevc,mpeg4video,vp9,av1,opus,flac,vorbis
   --enable-bsf=aac_adtstoasc,h264_mp4toannexb,hevc_mp4toannexb,extract_extradata,vp9_superframe
   --enable-encoder=libmp3lame,aac,pcm_s16le,flac,mpeg4
-  --enable-filter=abuffer,abuffersink,buffer,buffersink,aresample,aformat,anull,null,format,scale
+  --enable-filter=aresample,aformat,anull,null,format,scale
   --enable-filter=atrim,trim,asetpts,setpts
   --enable-filter=sine,aevalsrc,anoisesrc,testsrc,testsrc2,color
 )
