@@ -1163,7 +1163,7 @@ fn a_cover_that_is_not_a_jpeg_or_png_of_10_mb_or_less_is_refused() {
     let path = copy(&dir, "v24.mp3", "song.mp3");
     let bytes = fs::read(&path).unwrap();
     let gif = dir.0.join("cover.gif");
-    fs::write(&gif, b"GIF89a     ;").unwrap();
+    fs::write(&gif, b"GIF89a\x04\x00\x04\x00\x00\x00\x00;").unwrap();
     let webp = dir.0.join("cover.webp");
     image::RgbImage::new(4, 4).save(&webp).unwrap();
     let cut = dir.0.join("cut.png");
