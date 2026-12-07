@@ -146,8 +146,8 @@ jobs:
       - name: Install, check and uninstall
         # PowerShell, because Git Bash would rewrite the installer's /S and /D= switches as paths.
         # check_install.py compares the installed files with the locks and the notices, and runs
-        # the installed qpdf and FFmpeg. The uninstaller hands over to a copy of itself and returns at
-        # once, so the step waits for the folder to go.
+        # the installed qpdf and FFmpeg; check_explorer_menu.py checks File Explorer's menu entry
+        # after the install and after the uninstall.
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -155,6 +155,8 @@ jobs:
           # pinned engines runs too.
           python -m unittest discover -s scripts -p 'test_check_install.py'
           if ($LASTEXITCODE -ne 0) { throw 'the check_install tests failed' }
+          python -m unittest discover -s scripts -p 'test_check_explorer_menu.py'
+          if ($LASTEXITCODE -ne 0) { throw 'the check_explorer_menu tests failed' }
           $setup = @(Get-ChildItem src-tauri/target/release/bundle/nsis/*-setup.exe)
           if ($setup.Count -ne 1) { throw "expected one installer, found $($setup.Count)" }
           $dir = Join-Path $env:RUNNER_TEMP 'convertit-install'
@@ -162,11 +164,20 @@ jobs:
           if ($install.ExitCode -ne 0) { throw "the installer exited with $($install.ExitCode)" }
           python -I scripts/check_install.py $dir
           if ($LASTEXITCODE -ne 0) { throw 'the installation does not match' }
-          $uninstall = Start-Process -FilePath (Join-Path $dir 'uninstall.exe') -ArgumentList '/S' -Wait -PassThru
+          python -I scripts/check_explorer_menu.py --present $dir
+          if ($LASTEXITCODE -ne 0) { throw 'the File Explorer menu entry is not as expected' }
+          # A copy outside the folder, run with _?= so it uninstalls that folder itself, and the
+          # step waits for all of it, the menu hook included.
+          $uninstaller = Join-Path $env:RUNNER_TEMP 'convertit-uninstall.exe'
+          Copy-Item (Join-Path $dir 'uninstall.exe') $uninstaller
+          $uninstall = Start-Process -FilePath $uninstaller -ArgumentList '/S', "_?=$dir" -Wait -PassThru
           if ($uninstall.ExitCode -ne 0) { throw "the uninstaller exited with $($uninstall.ExitCode)" }
-          for ($i = 0; $i -lt 120 -and (Test-Path $dir); $i++) { Start-Sleep -Milliseconds 500 }
+          Remove-Item $uninstaller
+          for ($i = 0; $i -lt 20 -and (Test-Path $dir); $i++) { Start-Sleep -Milliseconds 500 }
           if (Test-Path $dir) { Get-ChildItem -Recurse $dir; throw 'the uninstaller left files behind' }
           Write-Output 'uninstalled; the folder is gone'
+          python -I scripts/check_explorer_menu.py --absent
+          if ($LASTEXITCODE -ne 0) { throw 'the uninstaller left the File Explorer menu entry' }
 
       - name: Record the installer's checksum
         working-directory: src-tauri/target/release/bundle/nsis
