@@ -1,4 +1,4 @@
-//! Reads what a JPEG's metadata says.
+//! Reads what a JPEG's metadata says, and removes it ([`remove::remove`]).
 //!
 //! A JPEG is a series of marker segments. [`parse`] splits a file into them, walking the
 //! coded data of each scan to find the next marker, and sorts each into image data, which
@@ -8,6 +8,8 @@
 use std::ops::Range;
 
 use super::{Found, Unreadable, mentions_location, tiff};
+
+pub mod remove;
 
 const EXIF: &[u8] = b"Exif\0\0";
 /// The name EXIF headers start with; some writers follow it with a byte other than zero.

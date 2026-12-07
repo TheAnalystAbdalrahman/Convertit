@@ -26,6 +26,15 @@ pub struct Found {
     pub personal: bool,
 }
 
+/// What the tool removes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
+    /// Only what says where the photo was taken; the camera, date and the rest stay.
+    Location,
+    /// All personal data: everything but the image, how to show it and its orientation.
+    All,
+}
+
 /// The file is not one the tool can read: not of its type, or damaged.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Unreadable;

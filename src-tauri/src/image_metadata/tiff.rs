@@ -172,6 +172,21 @@ pub fn remove_location(data: &mut [u8]) -> Result<bool, Damaged> {
     Ok(true)
 }
 
+/// Where the thumbnail of EXIF `data` is, when it shares no byte with anything else that
+/// is read: the header, the tables of IFD0, of the first EXIF and interoperability
+/// directories and of IFD1, and the values stored outside their entries. Only then can
+/// the thumbnail be changed in place without changing them.
+pub fn thumbnail_apart(data: &[u8]) -> Option<Range<usize>> {
+    let tiff = Tiff::new(data).ok()?;
+    let ifd0 = tiff.first()?;
+    let thumbnail = tiff.thumbnail(&tiff.ifd1(&ifd0)?)?;
+    let mut others = tiff.kept(&ifd0);
+    let last = others.pop(); // The thumbnail, which `kept` lists last.
+    debug_assert_eq!(last.as_ref(), Some(&thumbnail));
+    others.push(ifd0.span());
+    (!overlaps(std::slice::from_ref(&thumbnail), &others)).then_some(thumbnail)
+}
+
 /// EXIF data holding only `orientation`, which "All personal data" keeps so the photo is
 /// still shown the right way up. None when the image is shown as stored and needs no EXIF.
 pub fn orientation_only(orientation: Option<u16>) -> Option<Vec<u8>> {
