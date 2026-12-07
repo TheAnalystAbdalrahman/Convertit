@@ -78,6 +78,8 @@ FFmpeg is configured with `--disable-everything`, then only these are enabled:
 
 Two tests encode transparent VP9 with `libvpx-vp9`, to check that WebM's `alpha_mode` tag is read. That encoder would add libvpx, with its own source and notices, only for a test. Instead, those two clips become small committed fixtures, made by a script with the development engine, and the test reads them; the shipped engine only decodes VP9.
 
+One cutting test also makes an H.264 clip with B-frames, using `h264_nvenc`. It already skips that clip when the engine cannot encode it, which with the shipped engine is always, so the test would pass while checking only MPEG-4 cuts. That clip becomes a committed fixture too, made once with an engine that can encode it; until it is, the test run records the skip.
+
 This list is the starting point. The PR that switches Convertit to the build runs every FFmpeg test against it, and anything they need that is missing is added there, with the reason. Encoders and filters that only make test fixtures add little size and are kept, so the tests run on the engine that ships.
 
 ## 6. Build, publication and source offer
@@ -105,7 +107,7 @@ Through `notices/engines.json`, as for qpdf:
 3. The installer bundles it in `engine\`, and CI's install check runs a real conversion with the installed engine.
 4. The notices in section 7 are in `THIRD-PARTY-NOTICES.txt`.
 5. A network-off test on the release artifact in a clean Windows VM (#28).
-6. A codec patent review, kept separate: for audio, MP3's patents have expired and AAC encoding uses FFmpeg's native encoder. Video waits for #23.
+6. A codec patent review, kept separate, of every codec the engine ships, not only those Convertit's features use: the AAC encoder and decoder, the H.264, HEVC, MPEG-4 Part 2 and VP9 decoders, the MPEG-4 encoder kept for tests, AC-3 and E-AC-3, and the rest of section 5. FFmpeg's legal page notes that some of these may be patented in some countries; this document does not say whether a licence is needed. #23 then reviews only what it adds.
 
 ## Sources
 
