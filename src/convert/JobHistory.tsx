@@ -2,6 +2,7 @@ import { Channel, invoke } from '@tauri-apps/api/core';
 import { useCallback, useEffect, useId, useRef, useState } from 'react';
 import { describeJob, hasFinished, type HistoryJob, type HistoryView } from './history';
 import { advance, type ConvertEvent, type JobState, runningText } from './job';
+import { useI18n } from '../i18n/i18n';
 import { StatusLine } from '../StatusLine';
 
 function errorText(error: unknown, fallback: string) {
@@ -18,6 +19,7 @@ export function JobHistory({
   refresh?: number;
 }) {
   const id = useId();
+  const { t } = useI18n();
   const [view, setView] = useState<HistoryView | null>(null);
   const [error, setError] = useState('');
   const [retry, setRetry] = useState<JobState>({ stage: 'idle' });
@@ -36,9 +38,9 @@ export function JobHistory({
       setView(next);
       setError('');
     } catch (failure) {
-      if (current === loads.current) setError(errorText(failure, 'The job history could not be read.'));
+      if (current === loads.current) setError(errorText(failure, t('history.readFailed')));
     }
-  }, [desktop]);
+  }, [desktop, t]);
 
   useEffect(() => {
     void load();
@@ -72,7 +74,7 @@ export function JobHistory({
         name: item.name,
         ok: false,
         saved: null,
-        message: errorText(failure, 'The conversion could not start.'),
+        message: errorText(failure, t('history.startFailed')),
       });
       void load();
     }
@@ -85,7 +87,7 @@ export function JobHistory({
       await invoke<boolean>('cancel_conversion', { job });
     } catch (failure) {
       setCancelling(false);
-      setError(errorText(failure, 'The conversion could not be cancelled.'));
+      setError(errorText(failure, t('history.cancelFailed')));
     }
   }
 
@@ -95,7 +97,7 @@ export function JobHistory({
     try {
       await invoke<number>('clear_finished_jobs');
     } catch (failure) {
-      failed = errorText(failure, 'The job history could not be cleared.');
+      failed = errorText(failure, t('history.clearFailed'));
     }
     // Reloading clears the error, so a failure is shown after it.
     await load();
@@ -106,24 +108,24 @@ export function JobHistory({
 
   return (
     <section className="panel job-history" aria-labelledby={`${id}-title`}>
-      <h3 id={`${id}-title`}>Recent conversions</h3>
+      <h3 id={`${id}-title`}>{t('history.title')}</h3>
       {view?.notice && <p className="warning">{view.notice}</p>}
-      {view && view.jobs.length === 0 && <p className="hint">No conversions yet.</p>}
+      {view && view.jobs.length === 0 && <p className="hint">{t('history.empty')}</p>}
       {view && view.jobs.length > 0 && (
-        <ul className="files history" tabIndex={0} aria-label="Recent conversions">
+        <ul className="files history" tabIndex={0} aria-label={t('history.title')}>
           {view.jobs.map((item) => (
             <li key={item.id} data-state={item.state}>
               <span className="file-name">{item.name}</span>
-              <span className="file-detail">{describeJob(item)}</span>
+              <span className="file-detail">{describeJob(item, t)}</span>
               {item.canRetry && (
                 <button
                   type="button"
                   className="btn btn-quiet"
                   disabled={running}
-                  aria-label={`Retry ${item.name}`}
+                  aria-label={t('history.retryNamed', { name: item.name })}
                   onClick={() => void retryJob(item)}
                 >
-                  Retry
+                  {t('history.retry')}
                 </button>
               )}
             </li>
@@ -135,10 +137,10 @@ export function JobHistory({
           <progress
             max={1}
             value={retry.fraction ?? undefined}
-            aria-label={`Conversion progress for ${retry.name}`}
+            aria-label={t('history.progress', { name: retry.name })}
           />
           <button type="button" className="btn" disabled={job === null || cancelling} onClick={() => void cancel()}>
-            {cancelling ? 'Cancelling…' : 'Cancel'}
+            {cancelling ? t('history.cancelling') : t('history.cancel')}
           </button>
         </div>
       )}
@@ -146,7 +148,7 @@ export function JobHistory({
         className="job-status"
         ok={retry.stage === 'ended' ? retry.ok : undefined}
         text={
-          running ? (cancelling ? 'Cancelling…' : runningText(retry)) : retry.stage === 'ended' ? retry.message : ''
+          running ? (cancelling ? t('history.cancelling') : runningText(retry)) : retry.stage === 'ended' ? retry.message : ''
         }
         urgent={!running || cancelling}
       />
@@ -157,9 +159,9 @@ export function JobHistory({
           disabled={running || !(hasFinished(view) || view?.notice)}
           onClick={() => void clear()}
         >
-          Clear finished
+          {t('history.clearFinished')}
         </button>
-        <span className="hint">Clearing the list does not touch any files.</span>
+        <span className="hint">{t('history.clearHint')}</span>
       </div>
       <p role="alert" className="warning" hidden={!error}>
         {error}
