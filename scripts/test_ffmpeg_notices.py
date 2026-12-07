@@ -45,9 +45,19 @@ class NoticesTest(unittest.TestCase):
         self.assertNotIn("lib/a.c", text)
         self.assertNotIn("unused", text)
 
-    def test_no_ijg_statement_without_ijg_code(self):
-        root = self.build({"lib/x86inc.asm": ISC}, {"lib/b.o": "lib/b.o: lib/x86inc.asm\n"})
-        self.assertNotIn(ffmpeg_notices.IJG_STATEMENT, ffmpeg_notices.notices(root))
+    def test_follows_assembly_includes_and_needs_no_ijg_statement_without_ijg_code(self):
+        root = self.build(
+            {
+                "lib/x86/dsp.asm": LGPL.replace("/*", ";").replace(" */", ";").replace(" *", ";")
+                + '%include "lib/x86/util.asm"\n%include "missing.asm"\n',
+                "lib/x86/util.asm": '; LGPL, Lesser General Public License\n%INCLUDE "inc.asm"\n',
+                "lib/x86/inc.asm": ISC,
+            },
+            {"lib/x86/dsp.o": "lib/x86/dsp.o : lib/x86/dsp.asm\n"},
+        )
+        text = ffmpeg_notices.notices(root)
+        self.assertIn("Files: lib/x86/inc.asm\n", text)
+        self.assertNotIn(ffmpeg_notices.IJG_STATEMENT, text)
 
     def test_refuses_gpl_code(self):
         root = self.build({"lib/a.c": LGPL, "lib/eq.c": GPL}, {"lib/a.o": "lib/a.o: lib/a.c lib/eq.c\n"})

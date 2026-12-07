@@ -20,6 +20,7 @@ IJG_STATEMENT = "This software is based in part on the work of the Independent J
 # A source file's first comment: a C block comment, or a run of ; or // lines (assembly).
 FIRST_COMMENT = re.compile(r"\s*(/\*.*?\*/|(?:[ \t]*(?:;|//)[^\n]*\n)+)", re.S)
 OTHER_TERMS = re.compile(r"permission|redistribution|licen[cs]e|public domain|independent jpeg", re.I)
+ASM_INCLUDE = re.compile(r'^[ \t]*%include[ \t]+"([^"]+)"', re.M | re.I)
 DECORATION = re.compile(r"^\s*(?:/\*+|\*+/|;\**|//|\*)?[ \t]?")
 
 
@@ -57,6 +58,18 @@ def compiled_sources(build):
                 found.add(path.relative_to(root).as_posix())
     if missing:
         raise NoticeError(f"{len(missing)} objects have no dependency file, such as {', '.join(sorted(missing)[:5])}")
+    # nasm's dependency files name only the file assembled, so follow its %include lines.
+    pending = [name for name in found if name.endswith(".asm")]
+    while pending:
+        source = root / pending.pop()
+        for included in ASM_INCLUDE.findall(source.read_text(encoding="utf-8", errors="replace")):
+            for path in ((root / included).resolve(), (source.parent / included).resolve()):
+                name = path.relative_to(root).as_posix() if path.is_relative_to(root) else None
+                if name and path.is_file():
+                    if name not in found:
+                        found.add(name)
+                        pending.append(name)
+                    break
     print(f"{len(objects)} objects built from {len(found)} source files and headers")
     return sorted(found)
 
