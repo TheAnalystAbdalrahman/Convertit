@@ -5,6 +5,7 @@
     "targets": ["nsis"],
     "resources": {
       "engines/pdf-engine/*": "pdf-engine/",
+      "engines/engine/*": "engine/",
       "../LICENSE": "LICENSE.txt",
       "generated/THIRD-PARTY-NOTICES.txt": "THIRD-PARTY-NOTICES.txt"
     },
