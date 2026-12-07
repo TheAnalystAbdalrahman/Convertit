@@ -48,11 +48,16 @@ pub struct ExifFacts {
 
 /// Reads the facts the tool shows from EXIF `data`, which starts with the TIFF header
 /// (`II*\0` or `MM\0*`). Parts that cannot be read, other than IFD0, are left out.
+///
+/// Only the first EXIF and GPS directory IFD0 points to is read, so that the work stays
+/// bounded however many pointers hostile data repeats; a second GPS pointer counts as
+/// location, unread.
 pub fn read(data: &[u8]) -> Result<ExifFacts, Damaged> {
     let tiff = Tiff::new(data)?;
     let ifd0 = tiff.first().ok_or(Damaged)?;
     let mut facts = ExifFacts::default();
     let (mut make, mut model) = (None, None);
+    let (mut exif_read, mut gps_read) = (false, false);
     for entry in tiff.entries(&ifd0) {
         match entry.tag {
             MAKE => make = tiff.text(entry),
@@ -63,7 +68,8 @@ pub fn read(data: &[u8]) -> Result<ExifFacts, Damaged> {
                     .and_then(|value| u16::try_from(value).ok())
                     .filter(|value| (1..=8).contains(value));
             }
-            EXIF_IFD => {
+            EXIF_IFD if !exif_read => {
+                exif_read = true;
                 let mut digitized = None;
                 for inner in tiff.pointed(entry).iter().flat_map(|ifd| tiff.entries(ifd)) {
                     match inner.tag {
@@ -75,9 +81,11 @@ pub fn read(data: &[u8]) -> Result<ExifFacts, Damaged> {
                 facts.taken = facts.taken.take().or(digitized);
             }
             GPS_IFD => {
-                facts.location |= tiff
-                    .pointed(entry)
-                    .is_none_or(|gps| tiff.entries(&gps).any(|inner| inner.tag != GPS_VERSION));
+                facts.location |= gps_read
+                    || tiff
+                        .pointed(entry)
+                        .is_none_or(|gps| tiff.entries(&gps).any(|inner| inner.tag != GPS_VERSION));
+                gps_read = true;
             }
             _ => {}
         }
@@ -115,29 +123,42 @@ pub fn read(data: &[u8]) -> Result<ExifFacts, Damaged> {
 /// GPS directory.
 ///
 /// Fails and changes nothing when the GPS directory cannot be read whole, since part of
-/// it could then remain, or when the result still says where the photo was taken.
+/// it could then remain; when IFD0 points to more than one, since clearing one could hide
+/// another; when it overlaps IFD0, which clearing it would damage; or when the result
+/// still says where the photo was taken.
 pub fn remove_location(data: &mut [u8]) -> Result<bool, Damaged> {
     let tiff = Tiff::new(data)?;
     let ifd0 = tiff.first().ok_or(Damaged)?;
-    let Some((slot, pointer)) = tiff
+    let pointers: Vec<_> = tiff
         .entries(&ifd0)
         .enumerate()
-        .find(|(_, entry)| entry.tag == GPS_IFD)
-    else {
-        return Ok(false);
+        .filter(|(_, entry)| entry.tag == GPS_IFD)
+        .take(2)
+        .collect();
+    let (slot, pointer) = match pointers[..] {
+        [] => return Ok(false),
+        [only] => only,
+        _ => return Err(Damaged),
     };
     let gps = tiff.pointed(pointer).ok_or(Damaged)?;
-    let values = tiff
+    let mut cleared = tiff
         .entries(&gps)
         .map(|entry| tiff.value(entry).ok_or(Damaged))
         .collect::<Result<Vec<_>, _>>()?;
+    cleared.push(gps.span());
+    let table = ifd0.span();
+    if cleared
+        .iter()
+        .any(|range| range.start < table.end && table.start < range.end)
+    {
+        return Err(Damaged);
+    }
     let big_endian = tiff.big_endian;
 
     let mut cleaned = data.to_vec();
-    for range in values {
+    for range in cleared {
         cleaned[range].fill(0);
     }
-    cleaned[gps.span()].fill(0);
     // Later entries and the next directory's offset each move up one place.
     let IfdAt { at, count } = ifd0;
     let end = ifd0.span().end;
@@ -528,6 +549,60 @@ mod tests {
         assert!(read(&data).unwrap().location);
         assert_eq!(remove_location(&mut data), Err(Damaged));
         assert_eq!(data, before);
+    }
+
+    #[test]
+    fn a_second_gps_directory_counts_as_location_and_is_not_removed_alone() {
+        let mut writer = Writer::new(false);
+        let first = writer.ifd(&located(false), 0);
+        let second = writer.ifd(&located(false), 0);
+        let fields = [
+            (GPS_IFD, 4, 1, writer.u32(first)),
+            (GPS_IFD, 4, 1, writer.u32(second)),
+        ];
+        let ifd0 = writer.ifd(&fields, 0);
+        let mut data = writer.finish(ifd0);
+        assert!(read(&data).unwrap().location);
+        let before = data.clone();
+        assert_eq!(remove_location(&mut data), Err(Damaged));
+        assert_eq!(data, before);
+    }
+
+    #[test]
+    fn gps_values_that_overlap_ifd0_are_not_cleared() {
+        let mut writer = Writer::new(true);
+        // IFD0 follows the header and holds one entry; the GPS directory follows it and
+        // holds a 30-byte value that points back at IFD0.
+        let gps = 8 + 2 + 12 + 4;
+        let ifd0 = writer.ifd(&[(GPS_IFD, 4, 1, writer.u32(gps))], 0);
+        assert_eq!(ifd0, 8);
+        let value = (0x001B, 7, 30, writer.u32(8));
+        assert_eq!(writer.ifd(&[value], 0), gps);
+        let mut data = writer.finish(ifd0);
+        assert!(read(&data).unwrap().location);
+        let before = data.clone();
+        assert_eq!(remove_location(&mut data), Err(Damaged));
+        assert_eq!(data, before);
+    }
+
+    #[test]
+    fn repeated_pointers_are_read_once() {
+        // IFD0 at its largest, every entry pointing back to IFD0 itself: reading each
+        // pointed directory again would take billions of steps.
+        for tag in [EXIF_IFD, GPS_IFD] {
+            let mut writer = Writer::new(false);
+            let fields = vec![(tag, 4, 1, writer.u32(8)); usize::from(u16::MAX)];
+            let ifd0 = writer.ifd(&fields, 0);
+            assert_eq!(ifd0, 8);
+            let mut data = writer.finish(ifd0);
+            assert_eq!(read(&data).unwrap().location, tag == GPS_IFD);
+            let expected = if tag == GPS_IFD {
+                Err(Damaged)
+            } else {
+                Ok(false)
+            };
+            assert_eq!(remove_location(&mut data), expected);
+        }
     }
 
     #[test]
