@@ -12,6 +12,9 @@ export const MAX_PAGES_TEXT = 1000;
 const EDGE_SPACE = /^[\t\n\v\f\r \u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]+|[\t\n\v\f\r \u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]+$/g;
 const trim = (text: string) => text.replace(EDGE_SPACE, '');
 
+/** Whether `text` is blank as Rust reads it: a blank page list picks every page. */
+export const isBlank = (text: string) => trim(text) === '';
+
 /** How many pages `text` picks from a PDF with `pages` pages, or what is wrong with it. */
 export function readPages(text: string, pages: number): { count: number } | { error: string } {
   if (new TextEncoder().encode(text).length > MAX_PAGES_TEXT) return { error: 'This page list is too long.' };

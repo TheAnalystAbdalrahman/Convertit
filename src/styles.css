@@ -150,6 +150,10 @@ button {
   --accent: var(--ember);
 }
 
+[data-tool='pages'] {
+  --accent: var(--sky);
+}
+
 [data-tool='rename'] {
   --accent: var(--violet);
 }
