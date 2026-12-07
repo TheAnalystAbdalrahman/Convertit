@@ -599,16 +599,68 @@ fn file_key(path: &Path) -> Option<FileKey> {
     fs::canonicalize(path).ok().map(FileKey::Path)
 }
 
+/// Opens `folder` so that, until the handle closes, nobody can rename or delete it, or put
+/// a link in its place: it is opened for listing and does not share deletion. Windows also
+/// refuses to rename a folder above one that is open. A link at `folder` itself is opened
+/// as the link, and refused.
+fn hold_folder(folder: &Path) -> Result<File, String> {
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ,
+            FILE_SHARE_WRITE,
+        };
+        options
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let held = options
+        .open(folder)
+        .map_err(|error| match error.raw_os_error() {
+            // ERROR_SHARING_VIOLATION: something is about to delete or move the folder.
+            Some(32) => "The folder is in use. Try again, or choose another folder.",
+            _ => NOT_LOCAL_EXPORT,
+        })?;
+    let meta = held.metadata().map_err(|_| NOT_LOCAL_EXPORT)?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(NOT_LOCAL_EXPORT.into());
+        }
+    }
+    if !meta.is_dir() {
+        return Err(NOT_LOCAL_EXPORT.into());
+    }
+    Ok(held)
+}
+
 /// Writes the checksums of `paths` that have one into a checksum file at `target`, and
 /// returns how many it lists. Never writes over a chosen file. The list is written to a
 /// new file next to `target` first and then takes its place, so a failure leaves any
 /// earlier file there as it was.
 fn export_to(target: &Path, paths: &[PathBuf], hashes: &[Option<String>]) -> Result<usize, String> {
+    export_held(target, paths, hashes, &mut || {})
+}
+
+/// [`export_to`], calling `checked` once the folder is held and every check has passed.
+fn export_held(
+    target: &Path,
+    paths: &[PathBuf],
+    hashes: &[Option<String>],
+    checked: &mut dyn FnMut(),
+) -> Result<usize, String> {
     let folder = target.parent().ok_or(NOT_LOCAL_EXPORT)?;
+    // Held until the list is in place, so every check below stays true of the folder.
+    let _held = hold_folder(folder)?;
     // The folder must be a plain folder on a local drive, reached through no link.
-    let checked =
+    let classified =
         inputs::classify_any_file(&[folder.to_path_buf()]).map_err(|_| NOT_LOCAL_EXPORT)?;
-    if checked.skipped.folders != 1 {
+    if classified.skipped.folders != 1 {
         return Err(NOT_LOCAL_EXPORT.into());
     }
     let failed = "The checksum list could not be saved.";
@@ -645,6 +697,7 @@ fn export_to(target: &Path, paths: &[PathBuf], hashes: &[Option<String>]) -> Res
         .file_name()
         .ok_or(NOT_LOCAL_EXPORT)?
         .to_string_lossy();
+    checked();
     let temporary = folder.join(format!(".{file_name}.{}.convertit-tmp", std::process::id()));
     // create_new: an existing file of that name is never adopted, nor removed below.
     let mut file = fs::OpenOptions::new()
@@ -1004,6 +1057,46 @@ not a line
         assert!(!target.exists());
 
         assert!(export_to(&tmp.0.join("gone").join("list.txt"), &paths, &hashes).is_err());
+    }
+
+    /// Between the checks and the write, neither the folder nor one above it can be moved
+    /// and replaced by a junction to the chosen file's folder.
+    #[cfg(windows)]
+    #[test]
+    fn a_held_folder_cannot_be_swapped_for_a_link_while_the_list_is_saved() {
+        let tmp = TempDir::new("export-swap");
+        fs::create_dir(tmp.0.join("sources")).unwrap();
+        let source = tmp.file(r"sources\important.txt", b"keep");
+        let above = tmp.0.join("above");
+        let output = above.join("output");
+        fs::create_dir_all(&output).unwrap();
+        let hashes = [Some(hash(&source).unwrap())];
+        for moved in [output.clone(), above.clone()] {
+            let mut tried = None;
+            let saved = export_held(
+                &output.join("important.txt"),
+                std::slice::from_ref(&source),
+                &hashes,
+                &mut || {
+                    let renamed = fs::rename(&moved, tmp.0.join("moved"));
+                    if renamed.is_ok() {
+                        std::process::Command::new("cmd")
+                            .args(["/C", "mklink", "/J"])
+                            .arg(&moved)
+                            .arg(tmp.0.join("sources"))
+                            .output()
+                            .unwrap();
+                    }
+                    tried = Some(renamed);
+                },
+            );
+            let renamed = tried.expect("the checks passed");
+            assert!(renamed.is_err(), "{moved:?} was moved while held");
+            assert_eq!(saved, Ok(1));
+            assert_eq!(fs::read(&source).unwrap(), b"keep");
+            assert!(output.join("important.txt").is_file());
+            fs::remove_file(output.join("important.txt")).unwrap();
+        }
     }
 
     /// The short 8.3 name of `path`, if the drive keeps those.
