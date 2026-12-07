@@ -48,25 +48,27 @@ fn unescape(name: &str) -> Option<String> {
 }
 
 fn parse_line(line: &str) -> Option<Entry> {
-    if let Some(rest) = line.strip_prefix("SHA256 (") {
-        let (name, sha256) = rest.trim_end().rsplit_once(") = ")?;
-        let sha256 = sha256.trim();
-        return (is_sha256(sha256) && !name.is_empty()).then(|| Entry {
-            sha256: sha256.to_ascii_lowercase(),
-            name: name.to_string(),
-        });
-    }
+    // The escape mark comes first in both forms, as `sha256sum` and `sha256sum --tag` write it.
     let (escaped, line) = match line.strip_prefix('\\') {
         Some(rest) => (true, rest),
         None => (false, line),
     };
-    let sha256 = line.get(..64).filter(|hash| is_sha256(hash))?;
-    // Two spaces for text mode, space and `*` for binary mode; some tools write one space.
-    let rest = line[64..].strip_prefix(' ')?;
-    let name = rest
-        .strip_prefix(' ')
-        .or_else(|| rest.strip_prefix('*'))
-        .unwrap_or(rest);
+    let (sha256, name) = if let Some(rest) = line.strip_prefix("SHA256 (") {
+        let (name, sha256) = rest.trim_end().rsplit_once(") = ")?;
+        (sha256.trim(), name)
+    } else {
+        let sha256 = line.get(..64)?;
+        // Two spaces for text mode, space and `*` for binary mode; some tools write one space.
+        let rest = line[64..].strip_prefix(' ')?;
+        let name = rest
+            .strip_prefix(' ')
+            .or_else(|| rest.strip_prefix('*'))
+            .unwrap_or(rest);
+        (sha256, name)
+    };
+    if !is_sha256(sha256) {
+        return None;
+    }
     let name = if escaped {
         unescape(name)?
     } else {
@@ -179,6 +181,15 @@ mod tests {
             );
             assert_eq!(parsed.unreadable, 0);
         }
+    }
+
+    /// `sha256sum --tag` on a name with a backslash.
+    #[test]
+    fn reads_escaped_bsd_lines() {
+        let parsed = parse(&format!("\\SHA256 (sub\\\\abc.txt) = {ABC}\r\n"));
+        assert_eq!(parsed.entries, [entry(ABC, r"sub\abc.txt")]);
+        assert_eq!(parsed.unreadable, 0);
+        assert_eq!(parse(&format!("\\SHA256 (bad\\q) = {ABC}\n")).unreadable, 1);
     }
 
     #[test]
