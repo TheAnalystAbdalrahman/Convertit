@@ -16,7 +16,7 @@ import type { ImageFormat } from './inspection';
 import { applyEvent, type BatchEvent, batchStatus, isActive, planBatch, type Row, rowStatus } from './queue';
 import { VirtualList } from './VirtualList';
 import { StatusLine } from '../StatusLine';
-import { say, useI18n } from '../i18n/i18n';
+import { type Message, say, type Translate, useI18n } from '../i18n/i18n';
 
 const ROW_HEIGHT = 64;
 const LIST_HEIGHT = ROW_HEIGHT * 6;
@@ -34,11 +34,12 @@ interface Run {
 }
 
 /** PNG is always lossless: its qualities only change how hard it is compressed. */
-function pngHint(quality: ImageQuality) {
-  return quality === 'small' ? 'Lossless, compressed harder (slower).' : 'Lossless.';
+function pngHint(quality: ImageQuality, t: Translate) {
+  return t(quality === 'small' ? 'convert.pngSmaller' : 'convert.pngLossless');
 }
 
-function errorText(error: unknown, fallback: string) {
+/** Rust's own words for a failure, or `fallback` when it gave none. */
+function errorText(error: unknown, fallback: Message): string | Message {
   return typeof error === 'string' ? error : fallback;
 }
 
@@ -83,7 +84,8 @@ export function ConvertPanel({
   const [batch, setBatch] = useState<Run | null>(null);
   const [cancelling, setCancelling] = useState(false);
   const [stopping, setStopping] = useState<ReadonlySet<number>>(new Set());
-  const [notice, setNotice] = useState('');
+  // Rust's words, or a message written in the language shown.
+  const [notice, setNotice] = useState<string | Message>('');
   const run = useRef(0);
   // The run whose start_batch has not answered yet. A Cancel then waits for it, because
   // Rust claims the batch only when that call runs.
@@ -168,7 +170,7 @@ export function ConvertPanel({
     } catch (error) {
       if (current !== run.current) return;
       setBatch(null);
-      setNotice(errorText(error, 'The conversion could not start.'));
+      setNotice(errorText(error, { key: 'convert.startFailed' }));
       return;
     } finally {
       // An older run answering late must not clear a newer run's pending start.
@@ -184,7 +186,7 @@ export function ConvertPanel({
     } catch (error) {
       if (current !== run.current) return;
       setCancelling(false);
-      setNotice(errorText(error, 'The conversion could not be cancelled.'));
+      setNotice(errorText(error, { key: 'convert.cancelFailed' }));
     }
   }
 
@@ -201,7 +203,7 @@ export function ConvertPanel({
     try {
       await invoke<boolean>('cancel_batch_item', { job: batch.job, item });
     } catch (error) {
-      setNotice(errorText(error, 'The conversion could not be cancelled.'));
+      setNotice(errorText(error, { key: 'convert.cancelFailed' }));
     }
   }
 
@@ -211,7 +213,7 @@ export function ConvertPanel({
     try {
       await invoke('show_batch_output', { job: batch.job, item });
     } catch (error) {
-      setNotice(errorText(error, 'The folder could not be opened.'));
+      setNotice(errorText(error, { key: 'convert.folderFailed' }));
     }
   }
 
@@ -231,9 +233,9 @@ export function ConvertPanel({
     const item = batch ? row.item : null;
     const text =
       item !== null && stopping.has(item) && isActive(row)
-        ? 'Cancelling…'
+        ? t('convert.cancelling')
         : !batch && row.state.stage === 'waiting'
-          ? 'Will be converted'
+          ? t('convert.willConvert')
           : rowStatus(row, t);
     return (
       <div className="queue-row" data-outcome={row.outcome ?? undefined}>
@@ -248,20 +250,20 @@ export function ConvertPanel({
             type="button"
             className="btn btn-quiet"
             disabled={batch?.job == null || stopping.has(item) || cancelling}
-            aria-label={`Cancel ${row.name}`}
+            aria-label={t('convert.cancelNamed', { name: row.name })}
             onClick={() => void cancelItem(item)}
           >
-            Cancel
+            {t('convert.cancel')}
           </button>
         )}
         {item !== null && row.outcome === 'converted' && (
           <button
             type="button"
             className="btn btn-quiet"
-            aria-label={`Show ${row.name} in folder`}
+            aria-label={t('convert.showNamed', { name: row.name })}
             onClick={() => void showOutput(item)}
           >
-            Show in folder
+            {t('convert.showInFolder')}
           </button>
         )}
       </div>
@@ -270,11 +272,11 @@ export function ConvertPanel({
 
   return (
     <section className="convert-panel" aria-labelledby={`${id}-title`}>
-      <h3 id={`${id}-title`}>Convert</h3>
+      <h3 id={`${id}-title`}>{t('convert.title')}</h3>
       <div className="convert-fields">
         {forAudio && names.length > 1 && (
           <label className="field">
-            <span>Audio track for</span>
+            <span>{t('convert.trackFor')}</span>
             <select
               value={index}
               disabled={running}
@@ -289,10 +291,10 @@ export function ConvertPanel({
           </label>
         )}
         <fieldset className="preset-groups" disabled={running}>
-          <legend>Format</legend>
+          <legend>{t('convert.format')}</legend>
           {[
-            { group: 'Audio', items: audioPresets },
-            { group: 'Image', items: formats },
+            { group: t('convert.audio'), items: audioPresets },
+            { group: t('convert.image'), items: formats },
           ].map(({ group, items }) => (
             <fieldset key={group} className="presets">
               <legend>{group}</legend>
@@ -319,7 +321,7 @@ export function ConvertPanel({
         </fieldset>
         {imageFormat && (
           <label className="field">
-            <span>Quality</span>
+            <span>{t('convert.quality')}</span>
             <select
               value={quality}
               disabled={running}
@@ -330,7 +332,10 @@ export function ConvertPanel({
             >
               {qualities(t).map((item) => (
                 <option key={item.value} value={item.value}>
-                  {`${item.label}: ${imageFormat === 'png' ? pngHint(item.value) : item.hint}`}
+                  {t('convert.qualityOption', {
+                    label: item.label,
+                    hint: imageFormat === 'png' ? pngHint(item.value, t) : item.hint,
+                  })}
                 </option>
               ))}
             </select>
@@ -338,7 +343,7 @@ export function ConvertPanel({
         )}
         {forAudio && fileTracks.length > 1 && (
           <label className="field">
-            <span>Audio track</span>
+            <span>{t('convert.track')}</span>
             <select
               value={chosenTrack ?? ''}
               disabled={running}
@@ -349,7 +354,7 @@ export function ConvertPanel({
             >
               {fileTracks.map((item, i) => (
                 <option key={item.index} value={item.index}>
-                  {`Track ${i + 1}: ${trackLabel(item, t)}`}
+                  {t('convert.trackOption', { number: i + 1, track: trackLabel(item, t) })}
                 </option>
               ))}
             </select>
@@ -357,11 +362,11 @@ export function ConvertPanel({
         )}
         {names.length > 1 && limits && limits.max > 1 && (
           <label className="field">
-            <span>At once</span>
+            <span>{t('convert.atOnce')}</span>
             <select value={limit} disabled={running} onChange={(event) => setAtOnce(Number(event.target.value))}>
               {Array.from({ length: limits.max }, (_, i) => i + 1).map((count) => (
                 <option key={count} value={count}>
-                  {count === limits.default ? `${count} (recommended)` : count}
+                  {t(count === limits.default ? 'convert.atOnceRecommended' : 'convert.atOnceCount', { count })}
                 </option>
               ))}
             </select>
@@ -372,7 +377,7 @@ export function ConvertPanel({
       <div className="row">
         {running ? (
           <button type="button" className="btn" disabled={cancelling} onClick={cancelAll}>
-            {cancelling ? 'Cancelling…' : batch.rows.length > 1 ? 'Cancel all' : 'Cancel'}
+            {t(cancelling ? 'convert.cancelling' : batch.rows.length > 1 ? 'convert.cancelAll' : 'convert.cancel')}
           </button>
         ) : (
           <button
@@ -381,17 +386,17 @@ export function ConvertPanel({
             disabled={!desktop || ready === 0 || generation === null}
             onClick={() => void start()}
           >
-            Convert
+            {t('convert.start')}
           </button>
         )}
         {!running && reason && <p className="hint">{say(reason, t)}</p>}
         {!running && names.length > 1 && (
           <p className="hint">
             {ready === 0
-              ? 'None of these files can be converted with this format.'
+              ? t('convert.noneConvertible')
               : skipped > 0
-                ? `${ready} of ${names.length} files will be converted. The rest are skipped, with the reason shown.`
-                : `All ${names.length} files will be converted.`}
+                ? t('convert.someConvertible', { ready, count: names.length })
+                : t('convert.allConvertible', { count: names.length })}
           </p>
         )}
       </div>
@@ -401,14 +406,14 @@ export function ConvertPanel({
           <progress
             max={1}
             value={'fraction' in single.state ? (single.state.fraction ?? undefined) : undefined}
-            aria-label={`Conversion progress for ${single.name}`}
+            aria-label={t('convert.progress', { name: single.name })}
           />
         </div>
       )}
       <StatusLine
         className="job-status"
         ok={batch?.done && single?.outcome ? single.outcome === 'converted' : undefined}
-        text={batch ? (running && cancelling ? 'Cancelling…' : batchStatus(batch.rows, batch.done, t)) : ''}
+        text={batch ? (running && cancelling ? t('convert.cancelling') : batchStatus(batch.rows, batch.done, t)) : ''}
         urgent={!running || cancelling}
       />
       {shown && shown.length > 1 && (
@@ -416,17 +421,17 @@ export function ConvertPanel({
           count={shown.length}
           rowHeight={ROW_HEIGHT}
           height={LIST_HEIGHT}
-          label={batch ? 'Conversion queue' : 'Files to convert'}
+          label={t(batch ? 'convert.queue' : 'convert.toConvert')}
           renderRow={renderRow}
         />
       )}
       {single?.outcome === 'converted' && (
         <button type="button" className="btn btn-quiet" onClick={() => void showOutput(0)}>
-          Show in folder
+          {t('convert.showInFolder')}
         </button>
       )}
       <p role="alert" className="warning" hidden={!notice}>
-        {notice}
+        {say(notice, t)}
       </p>
     </section>
   );
