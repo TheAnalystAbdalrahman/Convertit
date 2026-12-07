@@ -12,25 +12,10 @@
 !macro CONVERTIT_ADD_VERB EXT
   WriteRegStr HKCU "${CONVERTIT_MENU_KEY}\.${EXT}\shell\Convertit" "" "Convert with Convertit"
   WriteRegStr HKCU "${CONVERTIT_MENU_KEY}\.${EXT}\shell\Convertit" "Icon" "$\"$INSTDIR\${MAINBINARYNAME}.exe$\",0"
-  ; Shown for any number of selected files, not only up to 15.
+  ; Shown for up to 100 selected files, not only up to 15: Windows' limit for a registry verb
+  ; that takes many files. Larger selections need the handler in docs/architecture/explorer-menu.md.
   WriteRegStr HKCU "${CONVERTIT_MENU_KEY}\.${EXT}\shell\Convertit" "MultiSelectModel" "Player"
   WriteRegStr HKCU "${CONVERTIT_MENU_KEY}\.${EXT}\shell\Convertit\command" "" "$\"$INSTDIR\${MAINBINARYNAME}.exe$\" $\"%1$\""
-!macroend
-
-; Deletes KEY only if it holds no subkeys and no values, not even a default one, so nothing
-; another app or Windows keeps there is lost. (DeleteRegKey /ifempty looks at subkeys only.)
-!macro CONVERTIT_DELETE_IF_EMPTY KEY
-  Push $R0
-  Push $R1
-  ClearErrors
-  EnumRegValue $R0 HKCU "${KEY}" 0
-  ReadRegStr $R1 HKCU "${KEY}" ""
-  ${If} $R0 == ""
-  ${AndIf} ${Errors}
-    DeleteRegKey /ifempty HKCU "${KEY}"
-  ${EndIf}
-  Pop $R1
-  Pop $R0
 !macroend
 
 ; Removes the verb if it is this installation's, so uninstalling an old copy in another folder
@@ -45,8 +30,11 @@
     DeleteRegKey HKCU "${CONVERTIT_MENU_KEY}\.${EXT}\shell\Convertit"
   ${EndIf}
   Pop $R0
-  !insertmacro CONVERTIT_DELETE_IF_EMPTY "${CONVERTIT_MENU_KEY}\.${EXT}\shell"
-  !insertmacro CONVERTIT_DELETE_IF_EMPTY "${CONVERTIT_MENU_KEY}\.${EXT}"
+  ; Then the keys above it, each only if it holds no subkeys and no values of any type, so
+  ; nothing another app or Windows keeps there is lost: /ifempty checks both, where
+  ; /ifnosubkeys would check subkeys only. CI plants values that must survive this.
+  DeleteRegKey /ifempty HKCU "${CONVERTIT_MENU_KEY}\.${EXT}\shell"
+  DeleteRegKey /ifempty HKCU "${CONVERTIT_MENU_KEY}\.${EXT}"
 !macroend
 
 ; Tells Explorer that file type handlers changed, so the menu updates without a restart.
