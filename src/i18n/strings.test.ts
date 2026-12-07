@@ -24,6 +24,8 @@ const MOVED = [
   'split/SplitPanel.tsx',
   'checksums/model.ts',
   'checksums/ChecksumsPanel.tsx',
+  'rename/model.ts',
+  'rename/RenameWorkspace.tsx',
 ];
 
 /** Words a moved file may still hold, by file, because they are not interface text. */

@@ -1,4 +1,5 @@
 /** Pure Rename workspace logic: rule drafts, preview rows, the visible row window and keys. */
+import type { Message, TextKey, Translate } from '../i18n/i18n';
 
 /** A rule as sent to Rust (`RuleInput` in rename_session.rs). */
 export type RuleDraft =
@@ -17,12 +18,13 @@ export type RuleDraft =
 
 export type RuleKind = RuleDraft['kind'];
 
-export const RULE_LABELS: Record<RuleKind, string> = {
-  replace: 'Find and replace',
-  prefix: 'Add prefix',
-  suffix: 'Add suffix',
-  number: 'Add numbers',
-  case: 'Change case',
+/** Each kind of rule's name in the catalogue. */
+export const RULE_LABELS: Record<RuleKind, TextKey> = {
+  replace: 'rename.rule.replace',
+  prefix: 'rename.rule.prefix',
+  suffix: 'rename.rule.suffix',
+  number: 'rename.rule.number',
+  case: 'rename.rule.case',
 };
 
 /** Limits mirrored from Rust, which enforces them again. */
@@ -67,12 +69,13 @@ export interface Preview {
   version: number;
 }
 
-export const STATUS_LABELS: Record<RowStatus, string> = {
-  unchanged: 'Unchanged',
-  ready: 'Ready',
-  staged: 'Ready (two steps)',
-  conflict: 'Conflict',
-  invalid: 'Invalid name',
+/** Each row status's name in the catalogue. */
+export const STATUS_LABELS: Record<RowStatus, TextKey> = {
+  unchanged: 'rename.status.unchanged',
+  ready: 'rename.status.ready',
+  staged: 'rename.status.staged',
+  conflict: 'rename.status.conflict',
+  invalid: 'rename.status.invalid',
 };
 
 export function summarize(rows: readonly PreviewRow[]): Record<RowStatus, number> {
@@ -88,16 +91,16 @@ export function summarize(rows: readonly PreviewRow[]): Record<RowStatus, number
 }
 
 /** A plain-language summary such as "12 files: 10 ready, 1 conflict, 1 invalid name". */
-export function summaryText(rows: readonly PreviewRow[]): string {
+export function summaryText(rows: readonly PreviewRow[], t: Translate): string {
   const counts = summarize(rows);
   const parts: string[] = [];
   const ready = counts.ready + counts.staged;
-  if (ready) parts.push(`${ready} ready`);
-  if (counts.unchanged) parts.push(`${counts.unchanged} unchanged`);
-  if (counts.conflict) parts.push(`${counts.conflict} conflict${counts.conflict === 1 ? '' : 's'}`);
-  if (counts.invalid) parts.push(`${counts.invalid} invalid name${counts.invalid === 1 ? '' : 's'}`);
-  const files = `${rows.length} file${rows.length === 1 ? '' : 's'}`;
-  return parts.length ? `${files}: ${parts.join(', ')}` : files;
+  if (ready) parts.push(t('rename.readyCount', { count: ready }));
+  if (counts.unchanged) parts.push(t('rename.unchangedCount', { count: counts.unchanged }));
+  if (counts.conflict) parts.push(t('rename.conflictCount', { count: counts.conflict }));
+  if (counts.invalid) parts.push(t('rename.invalidCount', { count: counts.invalid }));
+  const files = t('rename.files', { count: rows.length });
+  return parts.length ? t('rename.summary', { files, parts: parts.join(t('queue.separator')) }) : files;
 }
 
 /** The rows to render for a fixed-height list: `[start, end)`, with `overscan` extra rows. */
@@ -155,14 +158,14 @@ export function scrollToShow(
 }
 
 /** The hint under the disabled Rename button: why renaming is blocked, or what comes next. */
-export function applyHint(preview: Preview | null): string {
+export function applyHint(preview: Preview | null): Message {
   if (preview) {
     const counts = summarize(preview.rows);
-    if (counts.conflict || counts.invalid) return 'Fix every conflict and invalid name first.';
-    if (preview.unlistedFolders > 0) return 'Renaming is blocked until every folder can be checked.';
+    if (counts.conflict || counts.invalid) return { key: 'rename.fixFirst' };
+    if (preview.unlistedFolders > 0) return { key: 'rename.foldersBlock' };
     if (preview.rows.length > 0 && counts.unchanged === preview.rows.length) {
-      return 'No name changes yet. Add or edit a rule.';
+      return { key: 'rename.noChanges' };
     }
   }
-  return 'Only names change, never contents. You can undo the last rename.';
+  return { key: 'rename.namesOnly' };
 }

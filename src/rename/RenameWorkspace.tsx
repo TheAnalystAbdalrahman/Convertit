@@ -1,5 +1,6 @@
 import { invoke } from '@tauri-apps/api/core';
 import { useEffect, useId, useLayoutEffect, useRef, useState, type KeyboardEvent } from 'react';
+import { type Message, say, useI18n } from '../i18n/i18n';
 import {
   applyHint,
   clampWhole,
@@ -23,13 +24,12 @@ type RenamePick = { kind: 'chosen'; count: number; skipped: string | null } | { 
 type RenameStatus = { undo: number | null; recovery: string | null };
 type UndoOutput = { restored: number; skipped: string[] };
 
-const files = (count: number) => `${count} file${count === 1 ? '' : 's'}`;
-
 const ROW_HEIGHT = 32;
 const VIEWPORT_HEIGHT = 320;
 const PREVIEW_DELAY_MS = 150;
 
-function errorText(error: unknown, fallback: string) {
+/** Rust's own words, or `fallback` when the error is not text. */
+function errorText(error: unknown, fallback: Message): string | Message {
   return typeof error === 'string' ? error : fallback;
 }
 
@@ -85,13 +85,14 @@ function NumberField({
 }
 
 function RuleFields({ rule, onChange }: { rule: RuleDraft; onChange: (rule: RuleDraft) => void }) {
+  const { t } = useI18n();
   switch (rule.kind) {
     case 'replace':
       return (
         <>
-          <TextField label="Find" value={rule.find} onChange={(find) => onChange({ ...rule, find })} />
+          <TextField label={t('rename.find')} value={rule.find} onChange={(find) => onChange({ ...rule, find })} />
           <TextField
-            label="Replace with"
+            label={t('rename.replaceWith')}
             value={rule.replace}
             onChange={(replace) => onChange({ ...rule, replace })}
           />
@@ -101,52 +102,52 @@ function RuleFields({ rule, onChange }: { rule: RuleDraft; onChange: (rule: Rule
               checked={rule.caseSensitive}
               onChange={(event) => onChange({ ...rule, caseSensitive: event.target.checked })}
             />
-            Match case
+            {t('rename.matchCase')}
           </label>
         </>
       );
     case 'prefix':
     case 'suffix':
       return (
-        <TextField label="Text" value={rule.text} onChange={(text) => onChange({ ...rule, text })} />
+        <TextField label={t('rename.text')} value={rule.text} onChange={(text) => onChange({ ...rule, text })} />
       );
     case 'number':
       return (
         <>
           <NumberField
-            label="Start at"
+            label={t('rename.startAt')}
             value={rule.start}
             min={0}
             max={999_999_999}
             onChange={(start) => onChange({ ...rule, start })}
           />
           <NumberField
-            label="Step"
+            label={t('rename.step')}
             value={rule.step}
             min={0}
             max={999_999}
             onChange={(step) => onChange({ ...rule, step })}
           />
           <NumberField
-            label="Digits"
+            label={t('rename.digits')}
             value={rule.padWidth}
             min={0}
             max={MAX_PAD_WIDTH}
             onChange={(padWidth) => onChange({ ...rule, padWidth })}
           />
           <TextField
-            label="Separator"
+            label={t('rename.separator')}
             value={rule.separator}
             onChange={(separator) => onChange({ ...rule, separator })}
           />
           <label className="field">
-            <span>Position</span>
+            <span>{t('rename.position')}</span>
             <select
               value={rule.atEnd ? 'end' : 'start'}
               onChange={(event) => onChange({ ...rule, atEnd: event.target.value === 'end' })}
             >
-              <option value="start">Before the name</option>
-              <option value="end">After the name</option>
+              <option value="start">{t('rename.before')}</option>
+              <option value="end">{t('rename.after')}</option>
             </select>
           </label>
         </>
@@ -154,16 +155,16 @@ function RuleFields({ rule, onChange }: { rule: RuleDraft; onChange: (rule: Rule
     case 'case':
       return (
         <label className="field">
-          <span>Case</span>
+          <span>{t('rename.case')}</span>
           <select
             value={rule.change}
             onChange={(event) =>
               onChange({ ...rule, change: event.target.value as typeof rule.change })
             }
           >
-            <option value="lower">lowercase</option>
-            <option value="upper">UPPERCASE</option>
-            <option value="title">Title Case</option>
+            <option value="lower">{t('rename.lower')}</option>
+            <option value="upper">{t('rename.upper')}</option>
+            <option value="title">{t('rename.title')}</option>
           </select>
         </label>
       );
@@ -172,6 +173,7 @@ function RuleFields({ rule, onChange }: { rule: RuleDraft; onChange: (rule: Rule
 
 /** A keyboard-navigable, virtualized preview table. Only visible rows are rendered. */
 export function PreviewTable({ preview, visible = true }: { preview: Preview; visible?: boolean }) {
+  const { t } = useI18n();
   const baseId = useId();
   const viewport = useRef<HTMLDivElement>(null);
   const [scrollTop, setScrollTop] = useState(0);
@@ -225,8 +227,9 @@ export function PreviewTable({ preview, visible = true }: { preview: Preview; vi
           {row.proposed}
         </span>
         <span role="gridcell" className="status" title={row.reason ?? undefined}>
-          {STATUS_LABELS[row.status]}
-          {row.reason && <span className="reason">: {row.reason}</span>}
+          {row.reason
+            ? t('rename.reason', { status: t(STATUS_LABELS[row.status]), reason: row.reason })
+            : t(STATUS_LABELS[row.status])}
         </span>
       </div>,
     );
@@ -236,7 +239,7 @@ export function PreviewTable({ preview, visible = true }: { preview: Preview; vi
     <div
       className="preview-table"
       role="grid"
-      aria-label="Rename preview. Use the arrow keys, Page Up, Page Down, Home and End to move."
+      aria-label={t('rename.previewLabel')}
       aria-rowcount={count + 1}
       aria-readonly
       tabIndex={0}
@@ -248,9 +251,9 @@ export function PreviewTable({ preview, visible = true }: { preview: Preview; vi
     >
       <div role="rowgroup">
         <div role="row" aria-rowindex={1} className="preview-head">
-          <span role="columnheader">Current name</span>
-          <span role="columnheader">New name</span>
-          <span role="columnheader">Status</span>
+          <span role="columnheader">{t('rename.currentName')}</span>
+          <span role="columnheader">{t('rename.newName')}</span>
+          <span role="columnheader">{t('rename.statusColumn')}</span>
         </div>
       </div>
       <div
@@ -267,21 +270,22 @@ export function PreviewTable({ preview, visible = true }: { preview: Preview; vi
 }
 
 export function RenameWorkspace({ desktop, visible = true }: { desktop: boolean; visible?: boolean }) {
+  const { t } = useI18n();
   const [rules, setRules] = useState<RuleDraft[]>([defaultRule('replace')]);
   const [addKind, setAddKind] = useState<RuleKind>('prefix');
   const [selectionVersion, setSelectionVersion] = useState(0);
   const [picking, setPicking] = useState(false);
-  const [status, setStatus] = useState(
-    desktop ? 'No files chosen.' : 'Open the desktop app to choose files.',
-  );
+  const [status, setStatus] = useState<string | Message>({
+    key: desktop ? 'rename.noFiles' : 'rename.desktopOnly',
+  });
   const [preview, setPreview] = useState<Preview | null>(null);
   // The rules the shown preview was built from: Rename files applies only those.
   const [previewRules, setPreviewRules] = useState<RuleDraft[] | null>(null);
-  const [previewError, setPreviewError] = useState('');
+  const [previewError, setPreviewError] = useState<string | Message>('');
   const request = useRef(0);
   const [busy, setBusy] = useState<'applying' | 'undoing' | null>(null);
   const [undoCount, setUndoCount] = useState<number | null>(null);
-  const [outcome, setOutcome] = useState('');
+  const [outcome, setOutcome] = useState<string | Message>('');
   const [skipped, setSkipped] = useState<string[]>([]);
 
   async function refreshStatus(first: boolean) {
@@ -315,7 +319,7 @@ export function RenameWorkspace({ desktop, visible = true }: { desktop: boolean;
           if (id !== request.current) return;
           // Hide the old table: it no longer matches the files or rules.
           setPreview(null);
-          setPreviewError(errorText(error, 'Could not build the preview.'));
+          setPreviewError(errorText(error, { key: 'rename.previewFailed' }));
         });
     }, PREVIEW_DELAY_MS);
     return () => window.clearTimeout(timer);
@@ -324,15 +328,18 @@ export function RenameWorkspace({ desktop, visible = true }: { desktop: boolean;
   async function chooseFiles() {
     if (picking) return;
     setPicking(true);
-    setStatus('Waiting for the file dialog…');
+    setStatus({ key: 'rename.waiting' });
     try {
       const outcome = await invoke<RenamePick>('choose_rename_files');
       if (outcome.kind === 'cancelled') {
-        setStatus(
-          selectionVersion ? 'Dialog cancelled. Previous files kept.' : 'Dialog cancelled. No files chosen.',
-        );
+        setStatus({ key: selectionVersion ? 'rename.keptCancelled' : 'rename.noneChosen' });
       } else {
-        setStatus(`${files(outcome.count)} chosen.${outcome.skipped ? ` ${outcome.skipped}.` : ''}`);
+        const count = outcome.count;
+        setStatus(
+          outcome.skipped
+            ? { key: 'rename.chosenSkipped', params: { count, skipped: outcome.skipped } }
+            : { key: 'rename.chosen', params: { count } },
+        );
         // The old rows describe other files: hide them until the new preview arrives, and
         // ignore any answer still on its way for them.
         request.current += 1;
@@ -341,8 +348,8 @@ export function RenameWorkspace({ desktop, visible = true }: { desktop: boolean;
         setSelectionVersion((version) => version + 1);
       }
     } catch (error) {
-      const kept = selectionVersion ? ' Previous files kept.' : '';
-      setStatus(`${errorText(error, 'Could not choose files.')}${kept}`);
+      const failed = errorText(error, { key: 'rename.chooseFailed' });
+      setStatus(selectionVersion ? { key: 'rename.kept', params: { error: failed } } : failed);
     } finally {
       setPicking(false);
     }
@@ -358,16 +365,16 @@ export function RenameWorkspace({ desktop, visible = true }: { desktop: boolean;
   async function applyRenames() {
     if (busy || picking || !previewRules || !preview) return;
     setBusy('applying');
-    setOutcome('Renaming…');
+    setOutcome({ key: 'rename.renaming' });
     setSkipped([]);
     try {
       const renamed = await invoke<number>('apply_renames', {
         rules: previewRules,
         version: preview.version,
       });
-      setOutcome(`Renamed ${files(renamed)}. You can undo this.`);
+      setOutcome({ key: 'rename.renamed', params: { count: renamed } });
     } catch (error) {
-      setOutcome(errorText(error, 'The files could not be renamed.'));
+      setOutcome(errorText(error, { key: 'rename.renameFailed' }));
     } finally {
       setBusy(null);
       reloadPreview();
@@ -378,18 +385,17 @@ export function RenameWorkspace({ desktop, visible = true }: { desktop: boolean;
   async function undoRenames() {
     if (busy || picking) return;
     setBusy('undoing');
-    setOutcome('Putting the old names back…');
+    setOutcome({ key: 'rename.undoing' });
     setSkipped([]);
     try {
       const report = await invoke<UndoOutput>('undo_renames');
       const kept = report.skipped.length;
-      setOutcome(
-        `Gave ${files(report.restored)} ${report.restored === 1 ? 'its' : 'their'} old name back.` +
-          (kept ? ` ${files(kept)} kept the new name:` : ''),
-      );
+      const restored: Message = { key: 'rename.restored', params: { count: report.restored } };
+      const keptNew: Message = { key: 'rename.keptNew', params: { count: kept } };
+      setOutcome(kept ? { key: 'rename.restoredSome', params: { restored, kept: keptNew } } : restored);
       setSkipped(report.skipped);
     } catch (error) {
-      setOutcome(errorText(error, 'The rename could not be undone.'));
+      setOutcome(errorText(error, { key: 'rename.undoFailed' }));
     } finally {
       setBusy(null);
       if (selectionVersion) reloadPreview();
@@ -414,7 +420,7 @@ export function RenameWorkspace({ desktop, visible = true }: { desktop: boolean;
   return (
     <div className="rename">
       <section className="panel" aria-labelledby="rename-files-title" aria-busy={picking}>
-        <h3 id="rename-files-title">Files to rename</h3>
+        <h3 id="rename-files-title">{t('rename.filesTitle')}</h3>
         <div className="row">
           <button
             type="button"
@@ -422,22 +428,20 @@ export function RenameWorkspace({ desktop, visible = true }: { desktop: boolean;
             disabled={!desktop || picking || busy !== null}
             onClick={() => void chooseFiles()}
           >
-            {picking ? 'Choosing…' : 'Choose files'}
+            {t(picking ? 'rename.choosing' : 'rename.choose')}
           </button>
-          <p role="status">{status}</p>
+          <p role="status">{say(status, t)}</p>
         </div>
       </section>
 
       <section className="panel" aria-labelledby="rename-rules-title">
-        <h3 id="rename-rules-title">Rules</h3>
-        <p className="hint">Rules run in order on the name. The extension never changes.</p>
+        <h3 id="rename-rules-title">{t('rename.rulesTitle')}</h3>
+        <p className="hint">{t('rename.rulesHint')}</p>
         <ol className="rules">
           {rules.map((rule, index) => (
             <li key={index} className="rule">
               <fieldset>
-                <legend>
-                  {index + 1}. {RULE_LABELS[rule.kind]}
-                </legend>
+                <legend>{t('rename.ruleTitle', { number: index + 1, rule: t(RULE_LABELS[rule.kind]) })}</legend>
                 <div className="rule-fields">
                   <RuleFields rule={rule} onChange={(next) => updateRule(index, next)} />
                 </div>
@@ -446,27 +450,27 @@ export function RenameWorkspace({ desktop, visible = true }: { desktop: boolean;
                     type="button"
                     className="btn btn-quiet"
                     disabled={index === 0}
-                    aria-label={`Move rule ${index + 1} up`}
+                    aria-label={t('rename.moveUp', { number: index + 1 })}
                     onClick={() => moveRule(index, -1)}
                   >
-                    Up
+                    {t('rename.up')}
                   </button>
                   <button
                     type="button"
                     className="btn btn-quiet"
                     disabled={index === rules.length - 1}
-                    aria-label={`Move rule ${index + 1} down`}
+                    aria-label={t('rename.moveDown', { number: index + 1 })}
                     onClick={() => moveRule(index, 1)}
                   >
-                    Down
+                    {t('rename.down')}
                   </button>
                   <button
                     type="button"
                     className="btn btn-quiet"
-                    aria-label={`Remove rule ${index + 1}`}
+                    aria-label={t('rename.remove', { number: index + 1 })}
                     onClick={() => setRules((list) => list.filter((_, i) => i !== index))}
                   >
-                    Remove
+                    {t('rename.removeShort')}
                   </button>
                 </div>
               </fieldset>
@@ -475,11 +479,11 @@ export function RenameWorkspace({ desktop, visible = true }: { desktop: boolean;
         </ol>
         <div className="row">
           <label className="field">
-            <span>New rule</span>
+            <span>{t('rename.newRule')}</span>
             <select value={addKind} onChange={(event) => setAddKind(event.target.value as RuleKind)}>
               {(Object.keys(RULE_LABELS) as RuleKind[]).map((kind) => (
                 <option key={kind} value={kind}>
-                  {RULE_LABELS[kind]}
+                  {t(RULE_LABELS[kind])}
                 </option>
               ))}
             </select>
@@ -490,26 +494,22 @@ export function RenameWorkspace({ desktop, visible = true }: { desktop: boolean;
             disabled={rules.length >= MAX_RULES}
             onClick={() => setRules((list) => [...list, defaultRule(addKind)])}
           >
-            Add rule
+            {t('rename.addRule')}
           </button>
         </div>
       </section>
 
       <section className="panel" aria-labelledby="rename-preview-title">
-        <h3 id="rename-preview-title">Preview</h3>
+        <h3 id="rename-preview-title">{t('rename.previewTitle')}</h3>
         <p role="status">
-          {previewError ||
-            (preview
-              ? summaryText(preview.rows)
-              : selectionVersion
-                ? 'Updating the preview…'
-                : 'Choose files to see their new names here. Nothing is renamed yet.')}
+          {previewError
+            ? say(previewError, t)
+            : preview
+              ? summaryText(preview.rows, t)
+              : t(selectionVersion ? 'rename.updating' : 'rename.previewEmpty')}
         </p>
         {preview && preview.unlistedFolders > 0 && (
-          <p className="warning">
-            {preview.unlistedFolders} folder{preview.unlistedFolders === 1 ? '' : 's'} could not be
-            checked for existing files, so renaming is blocked.
-          </p>
+          <p className="warning">{t('rename.unlisted', { count: preview.unlistedFolders })}</p>
         )}
         {preview && preview.rows.length > 0 && (
           // A new selection starts at the top with the first row active.
@@ -524,7 +524,7 @@ export function RenameWorkspace({ desktop, visible = true }: { desktop: boolean;
             }
             onClick={() => void applyRenames()}
           >
-            {busy === 'applying' ? 'Renaming…' : 'Rename files'}
+            {t(busy === 'applying' ? 'rename.renaming' : 'rename.apply')}
           </button>
           {undoCount !== null && (
             <button
@@ -533,13 +533,15 @@ export function RenameWorkspace({ desktop, visible = true }: { desktop: boolean;
               disabled={busy !== null || picking}
               onClick={() => void undoRenames()}
             >
-              {busy === 'undoing' ? 'Undoing…' : `Undo last rename (${files(undoCount)})`}
+              {busy === 'undoing'
+                ? t('rename.undoShort')
+                : t('rename.undo', { files: t('rename.files', { count: undoCount }) })}
             </button>
           )}
-          <p className="hint">{applyHint(preview)}</p>
+          <p className="hint">{say(applyHint(preview), t)}</p>
         </div>
         <p role="status" className="rename-outcome">
-          {outcome}
+          {say(outcome, t)}
         </p>
         {skipped.length > 0 && (
           <ul className="skipped">

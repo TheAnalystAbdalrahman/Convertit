@@ -1,14 +1,20 @@
 import { assert, test } from 'vitest';
+import { say } from '../i18n/i18n';
+import { t } from '../testing/english';
 import {
-  applyHint,
+  applyHint as hint,
   clampWhole,
   defaultRule,
   moveActive,
+  type Preview,
   type PreviewRow,
   scrollToShow,
-  summaryText,
+  summaryText as summary,
   visibleWindow,
 } from './model';
+
+const summaryText = (rows: readonly PreviewRow[]) => summary(rows, t);
+const applyHint = (preview: Preview | null) => say(hint(preview), t);
 
 const row = (status: PreviewRow['status']): PreviewRow => ({
   original: 'a.txt',
