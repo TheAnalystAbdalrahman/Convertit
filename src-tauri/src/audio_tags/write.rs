@@ -22,11 +22,21 @@
 //! such as an ID3v1 tag with no year. An Ogg file must be whole pages of one stream from
 //! start to end: lofty copies the audio pages after the tags only as far as it can read
 //! them, and numbers them as one stream.
+//!
+//! The cover is a JPEG or PNG file of up to [`COVER_LIMIT`], decoded whole by the image
+//! converter's decoder before anything is written. Setting it replaces the image the reader shows as the cover: every front cover,
+//! or the first image when none is marked as the front, as in M4A, whose images have no type.
+//! Other images, such as a back cover beside a front one, are kept. Removing the cover
+//! removes every image, because a reader shows any image left as the cover. In an MP3's APE
+//! tag, whose images lofty's generic view leaves out, the same is done to its cover art items.
+//! Images in Vorbis comments keep the width, height and colour depth they declare.
+//! The copy is read back once written, so a file Convertit could not read again is refused.
 
 use std::fs::{File, OpenOptions};
 use std::io::{BufReader, Read, Seek, SeekFrom, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
+use lofty::ape::{ApeItem, ApeTag};
 use lofty::config::{ParseOptions, WriteOptions};
 use lofty::file::AudioFile;
 use lofty::flac::FlacFile;
@@ -34,15 +44,20 @@ use lofty::id3::v1::GENRES;
 use lofty::id3::v2::{Id3v2Tag, Id3v2Version};
 use lofty::mp4::Mp4File;
 use lofty::mpeg::MpegFile;
-use lofty::ogg::{OpusFile, VorbisFile};
+use lofty::ogg::tag::VorbisComments;
+use lofty::ogg::{OggPictureStorage, OpusFile, VorbisFile};
+use lofty::picture::{MimeType, Picture, PictureInformation, PictureType};
 use lofty::tag::items::Timestamp;
-use lofty::tag::{Accessor, ItemKey, MergeTag, SplitTag, Tag, TagExt};
+use lofty::tag::{Accessor, ItemKey, ItemValue, MergeTag, SplitTag, Tag, TagExt};
 use serde::Deserialize;
 
-use super::{AudioFormat, TagError, caused_by_allocation, check_format};
+use super::{AudioFormat, TagError, caused_by_allocation, check_format, read_from};
+use crate::image_convert::{self, Format, ImageError};
 
 /// The longest text a field may be set to, in characters.
 pub const TEXT_LIMIT: usize = 1000;
+/// The largest cover image, in bytes.
+pub const COVER_LIMIT: u64 = 10 * 1024 * 1024;
 /// The highest track number.
 pub const TRACK_LIMIT: u32 = 9999;
 /// The text fields, in the order of [`TagEdit::texts`].
@@ -83,6 +98,8 @@ pub struct TagEdit {
     /// year is the same.
     pub year: Change<u16>,
     pub genre: Change<String>,
+    /// The front cover: the path of a JPEG or PNG image to set it to.
+    pub cover: Change<PathBuf>,
 }
 
 /// Why an edit could not be made.
@@ -99,6 +116,8 @@ pub enum WriteError {
     LyricsNeedId3v1,
     /// An Ogg file with more than one stream, whose pages lofty would number as one.
     OggStreams,
+    /// The copy, once written, has tags too large to read back.
+    TooLarge,
     /// The tags could not be written into the copy.
     NotWritten,
 }
@@ -119,6 +138,10 @@ impl WriteError {
             Self::OggStreams => {
                 "This file holds more than one Ogg stream, and Convertit edits the tags of \
                  single-stream files only."
+            }
+            Self::TooLarge => {
+                "With this cover, the file's tags would be over 32 MB, which is more than \
+                 Convertit reads."
             }
             Self::NotWritten => "The tags could not be written into the copy.",
         }
@@ -210,6 +233,11 @@ impl TagEdit {
 /// copy may be half written, and the caller discards it.
 pub fn edit(copy: &Path, format: AudioFormat, edit: &TagEdit) -> Result<(), WriteError> {
     edit.check()?;
+    let cover = match &edit.cover {
+        Change::Keep => Change::Keep,
+        Change::Clear => Change::Clear,
+        Change::Set(path) => Change::Set(load_cover(path)?),
+    };
     let mut file = OpenOptions::new()
         .read(true)
         .write(true)
@@ -234,7 +262,7 @@ pub fn edit(copy: &Path, format: AudioFormat, edit: &TagEdit) -> Result<(), Writ
             );
             // An ID3v2.3 tag stays 2.3, for older players.
             let v23 = id3v2.original_version() == Id3v2Version::V3;
-            mp3.set_id3v2(edited(id3v2, edit));
+            mp3.set_id3v2(edited(id3v2, edit, &cover));
             // A comment ID3v1 holds in 30 characters, which leaves no room for a track.
             let long_comment = mp3
                 .id3v1()
@@ -245,17 +273,18 @@ pub fn edit(copy: &Path, format: AudioFormat, edit: &TagEdit) -> Result<(), Writ
                 if long_comment.is_some() && matches!(v1_edit.track, Change::Set(_)) {
                     v1_edit.track = Change::Clear;
                 }
-                let tag = edited(tag, &v1_edit);
+                let tag = edited(tag, &v1_edit, &Change::Keep);
                 if tag.is_empty() && (mp3.lyrics3().is_some() || mp3.lyrics3v2().is_some()) {
                     return Err(WriteError::LyricsNeedId3v1);
                 }
                 mp3.set_id3v1(tag);
             }
-            if let Some(tag) = mp3.remove_ape() {
-                mp3.set_ape(edited(tag, edit));
+            if let Some(mut tag) = mp3.remove_ape() {
+                ape_covered(&mut tag, &cover);
+                mp3.set_ape(edited(tag, edit, &Change::Keep));
             }
             if let Some(tag) = mp3.remove_lyrics3v2() {
-                mp3.set_lyrics3v2(edited(tag, &edit.for_latin1()));
+                mp3.set_lyrics3v2(edited(tag, &edit.for_latin1(), &Change::Keep));
             }
             // A Lyrics3 (v1) tag holds only lyrics, and stays as it is.
             rewind(&mut file)?;
@@ -267,7 +296,7 @@ pub fn edit(copy: &Path, format: AudioFormat, edit: &TagEdit) -> Result<(), Writ
         AudioFormat::M4a => {
             let mut m4a = Mp4File::read_from(&mut file, options).map_err(read)?;
             let ilst = m4a.remove_ilst().unwrap_or_default();
-            m4a.set_ilst(edited(ilst, edit));
+            m4a.set_ilst(edited(ilst, edit, &cover));
             rewind(&mut file)?;
             written(m4a.save_to(&mut file, saving(options)))?;
         }
@@ -276,8 +305,16 @@ pub fn edit(copy: &Path, format: AudioFormat, edit: &TagEdit) -> Result<(), Writ
             if flac.id3v2().is_some() {
                 return Err(WriteError::FlacWithId3v2);
             }
-            let comments = flac.remove_vorbis_comments().unwrap_or_default();
-            flac.set_vorbis_comments(edited(comments, edit));
+            let mut comments = flac.remove_vorbis_comments().unwrap_or_default();
+            // Images in the comments come first, as the reader lists them and lofty writes
+            // them, all as picture blocks.
+            let mut images = comments.remove_pictures();
+            images.extend(flac.remove_pictures());
+            flac.set_vorbis_comments(edited(comments, edit, &Change::Keep));
+            for (picture, info) in declared(images, &cover)? {
+                flac.insert_picture(picture, Some(info))
+                    .map_err(|_| WriteError::NotWritten)?;
+            }
             rewind(&mut file)?;
             written(flac.save_to(&mut file, saving(options)))?;
         }
@@ -285,7 +322,7 @@ pub fn edit(copy: &Path, format: AudioFormat, edit: &TagEdit) -> Result<(), Writ
             check_pages(&mut file)?;
             let mut ogg = VorbisFile::read_from(&mut file, options).map_err(read)?;
             let comments = std::mem::take(ogg.vorbis_comments_mut());
-            *ogg.vorbis_comments_mut() = edited(comments, edit);
+            *ogg.vorbis_comments_mut() = edited_comments(comments, edit, &cover)?;
             rewind(&mut file)?;
             written(ogg.save_to(&mut file, saving(options)))?;
         }
@@ -293,14 +330,162 @@ pub fn edit(copy: &Path, format: AudioFormat, edit: &TagEdit) -> Result<(), Writ
             check_pages(&mut file)?;
             let mut opus = OpusFile::read_from(&mut file, options).map_err(read)?;
             let comments = std::mem::take(opus.vorbis_comments_mut());
-            *opus.vorbis_comments_mut() = edited(comments, edit);
+            *opus.vorbis_comments_mut() = edited_comments(comments, edit, &cover)?;
             rewind(&mut file)?;
             written(opus.save_to(&mut file, saving(options)))?;
         }
     }
     file.flush()
         .and_then(|()| file.sync_all())
-        .map_err(|_| WriteError::NotWritten)
+        .map_err(|_| WriteError::NotWritten)?;
+    // Read back as the reader will, from the content.
+    match read_from(&mut file, format) {
+        Ok(_) => Ok(()),
+        Err(TagError::TooLarge) => Err(WriteError::TooLarge),
+        Err(_) => Err(WriteError::NotWritten),
+    }
+}
+
+/// The JPEG or PNG image at `path`, as a front cover.
+fn load_cover(path: &Path) -> Result<Picture, WriteError> {
+    let unreadable = || WriteError::Value("The cover image could not be read.");
+    let file = File::open(path).map_err(|_| unreadable())?;
+    let metadata = file.metadata().map_err(|_| unreadable())?;
+    if !metadata.is_file() {
+        return Err(unreadable());
+    }
+    let too_large = WriteError::Value("The cover image is over 10 MB.");
+    if metadata.len() > COVER_LIMIT {
+        return Err(too_large);
+    }
+    // The file may grow after its size was read.
+    let mut data = Vec::new();
+    file.take(COVER_LIMIT + 1)
+        .read_to_end(&mut data)
+        .map_err(|_| unreadable())?;
+    if data.len() as u64 > COVER_LIMIT {
+        return Err(too_large);
+    }
+    let mime = match image_convert::sniff(&data) {
+        Ok(Format::Jpeg) => MimeType::Jpeg,
+        Ok(Format::Png) => MimeType::Png,
+        _ => return Err(WriteError::Value("The cover must be a JPEG or PNG image.")),
+    };
+    // Decoded whole by the converter's decoder, which refuses an image whose pixels do not
+    // all decode, such as a JPEG cut short, which the JPEG decoder would fill in.
+    match image_convert::decode(&data) {
+        Ok(_) => {}
+        Err(ImageError::TooLarge { .. }) => {
+            return Err(WriteError::Value(
+                "The cover image has too many pixels: it must be at most 100 megapixels.",
+            ));
+        }
+        Err(_) => return Err(unreadable()),
+    }
+    Ok(Picture::unchecked(data)
+        .pic_type(PictureType::CoverFront)
+        .mime_type(mime)
+        .build())
+}
+
+/// Vorbis comments with `edit` and `cover` made. Their images are kept out of lofty's
+/// generic view, which would work out again the width, height and colour depth each
+/// declares, and drop those of an image that is not JPEG or PNG.
+fn edited_comments(
+    mut comments: VorbisComments,
+    edit: &TagEdit,
+    cover: &Change<Picture>,
+) -> Result<VorbisComments, WriteError> {
+    let images = comments.remove_pictures();
+    let mut comments = edited(comments, edit, &Change::Keep);
+    for (picture, info) in declared(images, cover)? {
+        comments
+            .insert_picture(picture, Some(info))
+            .map_err(|_| WriteError::NotWritten)?;
+    }
+    Ok(comments)
+}
+
+/// Vorbis comment `images`, with what each declares of itself, once `cover` is made.
+fn declared(
+    images: Vec<(Picture, PictureInformation)>,
+    cover: &Change<Picture>,
+) -> Result<Vec<(Picture, PictureInformation)>, WriteError> {
+    let cover = match cover {
+        Change::Keep => Change::Keep,
+        Change::Clear => Change::Clear,
+        Change::Set(picture) => Change::Set((picture.clone(), information(picture)?)),
+    };
+    Ok(covered(images, &cover, |(picture, _)| picture))
+}
+
+/// The width, height and colour depth of the new cover, as Vorbis comments and FLAC declare
+/// them.
+fn information(picture: &Picture) -> Result<PictureInformation, WriteError> {
+    let mut info = PictureInformation::from_picture(picture).map_err(|_| WriteError::NotWritten)?;
+    // lofty counts four channels for a PNG of grey with alpha, which has two: its colour type,
+    // after the signature and the IHDR chunk's length, name, width and height, is 4.
+    let data = picture.data();
+    if data.starts_with(b"\x89PNG") && data.get(25) == Some(&4) {
+        info.color_depth = u32::from(data[24]) * 2;
+    }
+    Ok(info)
+}
+
+/// The cover art items of `tag`, an MP3's APE tag, once `cover` is made, as for other tags:
+/// lofty's generic view leaves them out. A tag without cover art does not get one, so an
+/// MP3 has its cover in ID3v2 alone.
+fn ape_covered(tag: &mut ApeTag, cover: &Change<Picture>) {
+    let art: Vec<String> = (&*tag)
+        .into_iter()
+        .filter(|item| item.key().to_ascii_lowercase().starts_with("cover art ("))
+        .map(|item| item.key().to_owned())
+        .collect();
+    match cover {
+        Change::Keep => {}
+        Change::Clear => art.iter().for_each(|key| tag.remove(key)),
+        Change::Set(picture) => {
+            let front = PictureType::CoverFront
+                .as_ape_key()
+                .unwrap_or("Cover Art (Front)");
+            let Some(shown) = art
+                .iter()
+                .find(|key| key.eq_ignore_ascii_case(front))
+                .or_else(|| art.first())
+            else {
+                return;
+            };
+            tag.remove(shown);
+            if let Ok(item) =
+                ApeItem::new(front.to_owned(), ItemValue::Binary(picture.as_ape_bytes()))
+            {
+                tag.insert(item);
+            }
+        }
+    }
+}
+
+/// `pictures` once `cover` is made, in the order readers list them. Setting the cover puts it
+/// first, in place of what the reader shows as the cover: every front cover, or the first
+/// image when none is marked as the front. Clearing it removes them all.
+fn covered<P>(mut pictures: Vec<P>, cover: &Change<P>, picture: impl Fn(&P) -> &Picture) -> Vec<P>
+where
+    P: Clone,
+{
+    match cover {
+        Change::Keep => pictures,
+        Change::Clear => Vec::new(),
+        Change::Set(new) => {
+            let front = |old: &P| picture(old).pic_type() == PictureType::CoverFront;
+            if pictures.iter().any(front) {
+                pictures.retain(|old| !front(old));
+            } else if !pictures.is_empty() {
+                pictures.remove(0);
+            }
+            pictures.insert(0, new.clone());
+            pictures
+        }
+    }
 }
 
 fn read<E: std::error::Error + 'static>(error: E) -> WriteError {
@@ -440,9 +625,9 @@ fn filled_in(id3v2: Id3v2Tag, older: &[Tag]) -> Id3v2Tag {
     rest.merge_tag(generic)
 }
 
-/// `tag` with `edit` made through lofty's generic view, keeping what that view does not
-/// cover. A field the edit keeps is not touched.
-fn edited<T>(tag: T, edit: &TagEdit) -> T
+/// `tag` with `edit` and `cover` made through lofty's generic view, keeping what that view
+/// does not cover. A field the edit keeps is not touched.
+fn edited<T>(tag: T, edit: &TagEdit, cover: &Change<Picture>) -> T
 where
     T: SplitTag,
     T::Remainder: MergeTag<Merged = T>,
@@ -478,6 +663,15 @@ where
                     ..Timestamp::default()
                 });
             }
+        }
+    }
+    if !matches!(cover, Change::Keep) {
+        let mut pictures = Vec::new();
+        while !generic.pictures().is_empty() {
+            pictures.push(generic.remove_picture(0));
+        }
+        for picture in covered(pictures, cover, |picture| picture) {
+            generic.push_picture(picture);
         }
     }
     rest.merge_tag(generic)
