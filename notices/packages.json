@@ -1,0 +1,41 @@
+{
+  "_about": "Licence texts for shipped packages that include none. Keyed by name and version, so an update is looked at again. See docs/licensing.md.",
+  "packages": {
+    "alloc-stdlib 0.3.0": {
+      "files": [
+        "rust-alloc-no-stdlib-LICENSE.txt"
+      ],
+      "source": "LICENSE of https://github.com/dropbox/rust-alloc-no-stdlib at 0a81fd6928ea3b33c8cd484aa4575d50ffb98012, the crate's repository"
+    },
+    "libwebp-sys 0.9.6": {
+      "files": [
+        "libwebp-sys-MIT.txt"
+      ],
+      "source": "The crate and its repository hold no licence file of their own. This is SPDX's MIT text (spdx/license-list-data at cc4fe1ac462bd3ad3c81a07234baf7d9541ee871) with the authors from Cargo.toml. libwebp's own vendor/COPYING and vendor/PATENTS are found in the crate and included as well."
+    },
+    "selectors 0.41.0": {
+      "files": [
+        "MPL-2.0.txt"
+      ],
+      "source": "SPDX's MPL-2.0 text (spdx/license-list-data at cc4fe1ac462bd3ad3c81a07234baf7d9541ee871); the crate holds no licence file"
+    },
+    "webview2-com 0.39.1": {
+      "files": [
+        "webview2-rs-LICENSE.txt"
+      ],
+      "source": "LICENSE of https://github.com/wravery/webview2-rs at edc2caf886175ccaebe86078c9cfe1ae2a187328, the crate's repository"
+    },
+    "webview2-com-macros 0.8.1": {
+      "files": [
+        "webview2-rs-LICENSE.txt"
+      ],
+      "source": "LICENSE of https://github.com/wravery/webview2-rs at edc2caf886175ccaebe86078c9cfe1ae2a187328, the crate's repository"
+    },
+    "webview2-com-sys 0.39.1": {
+      "files": [
+        "webview2-rs-LICENSE.txt"
+      ],
+      "source": "LICENSE of https://github.com/wravery/webview2-rs at edc2caf886175ccaebe86078c9cfe1ae2a187328, the crate's repository"
+    }
+  }
+}
