@@ -2,8 +2,9 @@
 """Check File Explorer's "Convert with Convertit" menu entry in the current user's registry (#134).
 
 With --present, every file type src-tauri/windows/explorer-menu.nsh lists must have the verb, and
-its command must start INSTALL_DIR's convertit.exe with the selected file. With --absent, none
-may have it, as after an uninstall.
+its icon and command must name INSTALL_DIR's convertit.exe, the command passing the selected
+file. With --absent, no file type may keep any part of the verb, not even an empty key, as
+after an uninstall.
 
 Usage, on Windows, after the installer or uninstaller has run:
     python scripts/check_explorer_menu.py --present INSTALL_DIR
@@ -13,18 +14,25 @@ Usage, on Windows, after the installer or uninstaller has run:
 from __future__ import annotations
 
 import argparse
+import ntpath
 import re
 import sys
 from pathlib import Path
-from typing import Callable, Optional
+from typing import Optional, Protocol
 
 ROOT = Path(__file__).resolve().parent.parent
 HOOK = ROOT / 'src-tauri' / 'windows' / 'explorer-menu.nsh'
 VERB = r'Software\Classes\SystemFileAssociations\.{ext}\shell\Convertit'
 COMMAND = r'\command'
 
-# Reads a value of a key under HKEY_CURRENT_USER: None when the key or value is missing.
-Reader = Callable[[str, str], Optional[str]]
+
+class Registry(Protocol):
+    """Keys under HKEY_CURRENT_USER."""
+
+    def exists(self, key: str) -> bool: ...
+
+    def read(self, key: str, value: str) -> Optional[str]:
+        """A string value; None when the key or value is missing or not a string."""
 
 
 def listed_types(hook: str) -> list[str]:
@@ -32,55 +40,71 @@ def listed_types(hook: str) -> list[str]:
     return re.findall(r'^\s*!insertmacro CONVERTIT_ADD_VERB (\S+)\s*$', hook, re.M)
 
 
-def check(types: list[str], read: Reader, install: Optional[Path]) -> list[str]:
+def same_file(a: str, b: str) -> bool:
+    """Whether two Windows paths name the same file, as far as their text says: case and
+    separators are ignored, and `.` and `..` resolved."""
+    return ntpath.normcase(ntpath.normpath(a)) == ntpath.normcase(ntpath.normpath(b))
+
+
+def check(types: list[str], registry: Registry, install: Optional[str]) -> list[str]:
     """The problems found: with `install`, entries missing or wrong; without, entries left."""
     problems = []
     for ext in types:
         key = VERB.format(ext=ext)
-        name = read(key, '')
         if install is None:
-            if name is not None or read(key + COMMAND, '') is not None:
+            if registry.exists(key):
                 problems.append(f'.{ext}: the menu entry was left behind')
             continue
-        exe = install / 'convertit.exe'
-        expected = {
-            (key, ''): 'Convert with Convertit',
-            (key, 'Icon'): f'"{exe}",0',
-            (key, 'MultiSelectModel'): 'Player',
-            (key + COMMAND, ''): f'"{exe}" "%1"',
-        }
-        for (path, value), want in expected.items():
-            got = read(path, value)
+        exe = ntpath.join(install, 'convertit.exe')
+        for value, want in (('', 'Convert with Convertit'), ('MultiSelectModel', 'Player')):
+            got = registry.read(key, value)
             if got != want:
-                problems.append(f'.{ext}: {path} {value or "(default)"} is {got!r}, not {want!r}')
+                problems.append(f'.{ext}: {value or "the label"} is {got!r}, not {want!r}')
+        for path, value, shape in (
+            (key, 'Icon', r'"([^"]+)",0'),
+            (key + COMMAND, '', r'"([^"]+)" "%1"'),
+        ):
+            got = registry.read(path, value)
+            match = re.fullmatch(shape, got or '')
+            if not match or not same_file(match.group(1), exe):
+                name = value or 'the command'
+                problems.append(f'.{ext}: {name} is {got!r}, not {shape} naming {exe}')
     return problems
 
 
-def registry_reader() -> Reader:
-    import winreg
+class WindowsRegistry:
+    def __init__(self) -> None:
+        import winreg
 
-    def read(path: str, value: str) -> Optional[str]:
+        self.winreg = winreg
+
+    def exists(self, key: str) -> bool:
         try:
-            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, path) as key:
-                data, kind = winreg.QueryValueEx(key, value)
-        except OSError:
-            return None
-        return data if kind in (winreg.REG_SZ, winreg.REG_EXPAND_SZ) else repr(data)
+            self.winreg.OpenKey(self.winreg.HKEY_CURRENT_USER, key).Close()
+        except FileNotFoundError:
+            return False
+        return True
 
-    return read
+    def read(self, key: str, value: str) -> Optional[str]:
+        try:
+            with self.winreg.OpenKey(self.winreg.HKEY_CURRENT_USER, key) as handle:
+                data, kind = self.winreg.QueryValueEx(handle, value)
+        except FileNotFoundError:
+            return None
+        return data if kind in (self.winreg.REG_SZ, self.winreg.REG_EXPAND_SZ) else None
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     mode = parser.add_mutually_exclusive_group(required=True)
-    mode.add_argument('--present', type=Path, metavar='INSTALL_DIR', help='the folder the installer wrote')
+    mode.add_argument('--present', metavar='INSTALL_DIR', help='the folder the installer wrote')
     mode.add_argument('--absent', action='store_true', help='check that the uninstaller removed the entry')
     args = parser.parse_args(argv)
     types = listed_types(HOOK.read_text(encoding='utf-8'))
     if not types:
         print(f'error: {HOOK} lists no file types', file=sys.stderr)
         return 1
-    problems = check(types, registry_reader(), None if args.absent else args.present.resolve())
+    problems = check(types, WindowsRegistry(), None if args.absent else args.present)
     for problem in problems:
         print(f'error: {problem}', file=sys.stderr)
     if problems:

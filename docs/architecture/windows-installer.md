@@ -14,7 +14,7 @@
 | Licences | Convertit's `LICENSE` as `LICENSE.txt`, and `THIRD-PARTY-NOTICES.txt` | docs/licensing.md section 5. `scripts/third_party_notices.py` writes the notices file. |
 | Signing | None yet | Signing is part of the 1.0 release (#34). Windows SmartScreen warns about an unsigned installer. |
 | Updates | None | Convertit makes no network requests. |
-| File Explorer menu | "Convert with Convertit" on every file type Convertit opens, for the current user (#134) | `src-tauri/windows/explorer-menu.nsh`, Tauri's `installerHooks`, adds a verb under `HKCU\Software\Classes\SystemFileAssociations\.<type>\shell\Convertit` after install, and removes it, with any keys it leaves empty, after uninstall. `SystemFileAssociations` adds to the menu of whatever app opens the type instead of taking the type over. The command is `"<install folder>\convertit.exe" "%1"`; Explorer starts one copy per selected file, and the running Convertit gathers them into one window. `MultiSelectModel` `Player` shows the entry for any number of files, not only up to 15. A test checks that the hook lists exactly the types in `src-tauri/src/inputs.rs`. |
+| File Explorer menu | "Convert with Convertit" on every file type Convertit opens, for the current user (#134) | `src-tauri/windows/explorer-menu.nsh`, Tauri's `installerHooks`, adds a verb under `HKCU\Software\Classes\SystemFileAssociations\.<type>\shell\Convertit` after install. Uninstalling removes it if it names this installation's `convertit.exe`, so uninstalling an old copy in another folder leaves the menu of the one in use, and then removes the `shell` and `.<type>` keys only if they hold no subkeys and no values. `SystemFileAssociations` adds to the menu of whatever app opens the type instead of taking the type over. The command is `"<install folder>\convertit.exe" "%1"`; Explorer starts one copy per selected file, and the running Convertit gathers them into one window. `MultiSelectModel` `Player` shows the entry for any number of files, not only up to 15. On Windows 11 it is under "Show more options"; PR 3 of #134 tries a top-level entry. Not yet checked by hand: whether Explorer shows the entry when the selection mixes types, such as JPEG and PNG. A test checks that the hook lists exactly the types in `src-tauri/src/inputs.rs`. |
 
 The installer settings live in `src-tauri/tauri.installer.conf.json`, and the offline installer's one change in `src-tauri/tauri.installer-offline.conf.json`. They are merged into `tauri.conf.json` only when an installer is built. Everyday builds, tests and CI's release build do not need the engines to be present.
 
@@ -58,13 +58,14 @@ Every pull request and push to main builds the standard installer in `.github/wo
 1. installs it silently with `/S /D=<folder>`;
 2. runs `scripts/check_install.py` on that folder. It checks that `convertit.exe` and `uninstall.exe` are there, `LICENSE.txt` and `THIRD-PARTY-NOTICES.txt` match the repository's, and `pdf-engine` and `engine` hold exactly the pinned qpdf and FFmpeg files with their sizes and SHA-256s. It then runs the installed engines: qpdf must report the pinned version and count the pages of a small PDF the script writes, and FFmpeg must report its version and make two seconds of tone into a stereo MP3 that the installed FFprobe reads back;
 3. runs `scripts/check_explorer_menu.py --present` on that folder: every file type has the menu entry, and its command starts the installed `convertit.exe`;
-4. uninstalls silently and waits until the folder is gone, then runs `scripts/check_explorer_menu.py --absent`: no menu entry is left;
+4. uninstalls silently, from a copy of the uninstaller run with `_?=` so the step waits for the whole uninstall, checks that the folder is gone, then runs `scripts/check_explorer_menu.py --absent`: no menu entry is left;
 5. uploads the installer and its `SHA256SUMS.txt` as the run's `convertit-installer-<commit>` artifact, kept for 14 days. These are unsigned test builds, not releases.
 
 To run the same check on an installation of your own:
 
 ```powershell
 py -3 -I scripts/check_install.py "$env:LOCALAPPDATA\Convertit"
+py -3 -I scripts/check_explorer_menu.py --present "$env:LOCALAPPDATA\Convertit"
 ```
 
 ## Before an installer is shared
