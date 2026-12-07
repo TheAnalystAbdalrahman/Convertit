@@ -8,6 +8,8 @@ on:
     branches: [main]
     paths:
       - scripts/build_ffmpeg.sh
+      - scripts/ffmpeg_notices.py
+      - scripts/test_ffmpeg_notices.py
       - scripts/ffmpeg-release-key.asc
       - .github/workflows/ffmpeg-engine.yml
   workflow_dispatch:
@@ -37,6 +39,9 @@ jobs:
         run: |
           sudo apt-get update -q
           sudo apt-get install -y -q --no-install-recommends mingw-w64 nasm make pkg-config zip xz-utils
+
+      - name: Test the notices script
+        run: python3 -m unittest discover -s scripts -p 'test_ffmpeg_notices.py'
 
       - name: Build FFmpeg and LAME
         env:
@@ -107,7 +112,8 @@ jobs:
 
       - name: Create the prerelease
         # It holds the engine, its checksum, the exact sources and recipe (the LGPL source
-        # offer) and the licence texts. gh refuses a tag that already exists.
+        # offer) and the licence texts. gh would attach to a tag that already exists, which may
+        # name another commit, so an existing tag stops it.
         env:
           GH_TOKEN: ${{ github.token }}
           BUILD: ${{ inputs.build }}
@@ -117,6 +123,10 @@ jobs:
           version=$(sed -n 's/^FFmpeg \([0-9.]*\) .*/\1/p' BUILD-INFO.txt)
           tag="engine-ffmpeg-$version-$BUILD"
           [ "$zip" = "convertit-ffmpeg-$version-$BUILD-win64.zip" ] || { echo "::error::$zip does not match $tag"; exit 1; }
+          if gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$tag" --silent 2>/dev/null; then
+            echo "::error::tag $tag already exists; run again with the next build number"
+            exit 1
+          fi
           sha256sum "$zip" > "$zip.sha256"
           {
             echo "Convertit's FFmpeg engine: FFmpeg $version with LAME, LGPL-2.1-or-later, built from source with no network code."
@@ -130,5 +140,5 @@ jobs:
           } > notes.md
           gh release create "$tag" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --prerelease \
             --title "FFmpeg engine $version (build $BUILD)" --notes-file notes.md \
-            "$zip" "$zip.sha256" BUILD-INFO.txt sources/*.tar.* sources/build_ffmpeg.sh \
+            "$zip" "$zip.sha256" BUILD-INFO.txt sources/*.tar.* sources/build_ffmpeg.sh sources/ffmpeg_notices.py \
             sources/ffmpeg-release-key.asc licences/*

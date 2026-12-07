@@ -1,0 +1,114 @@
+#!/usr/bin/env python3
+"""Write the notices of the FFmpeg code a build compiled under terms other than the LGPL.
+
+usage: ffmpeg_notices.py FFMPEG_BUILD_DIR OUTPUT_FILE
+
+FFmpeg as a whole is LGPL-2.1-or-later, but some of its files carry their own terms
+(FFmpeg's LICENSE.md). The dependency files (*.d) the compiler and assembler write next to
+each object name every source file and header the build used; this reads each one's licence
+header. LGPL files need nothing beyond FFmpeg's LGPL text. A GPL file stops the build, since
+this engine must not contain one. Every other header is copied out, grouped by identical text,
+after the statement the Independent JPEG Group's licence asks for if any of them is derived
+from its code. See docs/architecture/ffmpeg-packaging.md section 7.
+"""
+
+import re
+import sys
+from pathlib import Path
+
+IJG_STATEMENT = "This software is based in part on the work of the Independent JPEG Group."
+# A source file's first comment: a C block comment, or a run of ; or // lines (assembly).
+FIRST_COMMENT = re.compile(r"\s*(/\*.*?\*/|(?:[ \t]*(?:;|//)[^\n]*\n)+)", re.S)
+OTHER_TERMS = re.compile(r"permission|redistribution|licen[cs]e|public domain|independent jpeg", re.I)
+DECORATION = re.compile(r"^\s*(?:/\*+|\*+/|;\**|//|\*)?[ \t]?")
+
+
+class NoticeError(Exception):
+    """The build includes code it must not, or its dependency files are unusable."""
+
+
+def compiled_sources(build):
+    """The files inside `build` that its dependency files name, relative to it, sorted."""
+    root = build.resolve()
+    found = set()
+    for dep in root.rglob("*.d"):
+        text = dep.read_text(encoding="utf-8", errors="replace").replace("\\\n", " ")
+        for token in text.split():
+            if token.endswith(":") or token.endswith(".o"):
+                continue
+            path = (root / token).resolve()
+            if path.is_file() and path.is_relative_to(root):
+                found.add(path.relative_to(root).as_posix())
+    if not found:
+        raise NoticeError(f"no dependency files under {build}; was it built?")
+    return sorted(found)
+
+
+def licence_header(path):
+    """The file's first comment, or "" if it does not start with one."""
+    text = path.read_text(encoding="utf-8", errors="replace")[:8000]
+    match = FIRST_COMMENT.match(text)
+    return match.group(1) if match else ""
+
+
+def classify(header):
+    if "Lesser General Public" in header:
+        return "lgpl"
+    if "General Public License" in header:
+        return "gpl"
+    return "other" if OTHER_TERMS.search(header) else "none"
+
+
+def plain(header):
+    """The header's text without comment markers and rule lines."""
+    lines = [DECORATION.sub("", line).rstrip(" */") for line in header.splitlines()]
+    lines = [line for line in lines if not re.fullmatch(r"[*=;/-]+", line.strip())]
+    return re.sub(r"\n{3,}", "\n\n", "\n".join(lines)).strip()
+
+
+def notices(build):
+    groups = {}
+    for name in compiled_sources(build):
+        header = licence_header(build / name)
+        kind = classify(header)
+        if kind == "gpl":
+            raise NoticeError(f"{name} is under the GPL, which this engine must not include")
+        if kind == "other":
+            groups.setdefault(plain(header), []).append(name)
+    out = [
+        "Notices for the parts of FFmpeg in Convertit's engine under terms other than the LGPL",
+        "",
+        "FFmpeg as a whole is licensed under the GNU Lesser General Public License version 2.1 or",
+        "later (FFmpeg-COPYING.LGPLv2.1.txt). The files below were compiled into ffmpeg.exe and",
+        "ffprobe.exe and carry their own terms, reproduced from their headers. This list was",
+        "written by scripts/ffmpeg_notices.py from the build's dependency files.",
+    ]
+    if any("Independent JPEG Group" in text for text in groups):
+        out += [
+            "",
+            IJG_STATEMENT,
+            "FFmpeg's copies of the files taken from the Independent JPEG Group's libjpeg differ",
+            "from the originals. FFmpeg's changes are in the files themselves and in their history",
+            "at https://git.ffmpeg.org/ffmpeg.git, and the exact source used is published with this",
+            "build. Convertit does not change FFmpeg's source.",
+        ]
+    for text, names in groups.items():
+        out += ["", "=" * 78, "Files: " + ", ".join(names), "", text]
+    return "\n".join(out) + "\n"
+
+
+def main(argv):
+    if len(argv) != 3:
+        print(__doc__.strip().splitlines()[2], file=sys.stderr)
+        return 2
+    try:
+        text = notices(Path(argv[1]))
+    except NoticeError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+    Path(argv[2]).write_text(text, encoding="utf-8", newline="\n")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

@@ -1,15 +1,17 @@
 #!/usr/bin/env bash
 # Build Convertit's FFmpeg engine: a minimal LGPL-2.1-or-later ffmpeg.exe and ffprobe.exe for
 # Windows x64, with LAME for MP3 and no network code. See docs/architecture/ffmpeg-packaging.md
-# sections 4 to 7. Runs on Ubuntu 24.04 with mingw-w64, nasm, make, pkg-config, curl, gpg and zip.
+# sections 4 to 7. Runs on Ubuntu 24.04 with mingw-w64, nasm, make, pkg-config, curl, gpg, zip
+# and python3.
 #
 # Usage: scripts/build_ffmpeg.sh OUT_DIR BUILD_NUMBER
 #
 # OUT_DIR receives:
 #   convertit-ffmpeg-<version>-<n>-win64.zip   <name>/bin/ffmpeg.exe and ffprobe.exe, the layout
 #                                              scripts/prepare_dev_media_engine.py reads
-#   sources/                                   the exact source tarballs, this script, the
-#                                              signing key and the build record: the source offer
+#   sources/                                   the exact source tarballs, this script and
+#                                              ffmpeg_notices.py, the signing key and the build
+#                                              record: the source offer
 #   licences/                                  the licence texts the installer must ship
 #   BUILD-INFO.txt                             configure line, toolchain and file checksums
 set -euo pipefail
@@ -91,23 +93,39 @@ configure=(
   --enable-filter=atrim,trim,asetpts,setpts
   --enable-filter=sine,aevalsrc,anoisesrc,testsrc,testsrc2,color
 )
+# What configure enables itself because the components above need it (section 5): MPEG-4's
+# decoder and encoder are built on H.263's, the VP9 decoder splits superframes, and the ffmpeg
+# program needs these filters to rotate video and merge alpha planes.
+implied=(
+  --enable-decoder=h263 --enable-encoder=h263 --enable-bsf=vp9_superframe_split
+  --enable-filter=alphamerge,crop,hflip,rotate,transpose,vflip
+)
+# One line per component, as config_components.h names it: CONFIG_<NAME>_<KIND>.
+components() {
+  local option kind component names
+  for option in "$@"; do
+    [[ $option =~ ^--enable-(protocol|indev|demuxer|muxer|decoder|encoder|parser|bsf|filter)=(.*)$ ]] || continue
+    kind=${BASH_REMATCH[1]^^}
+    IFS=, read -ra names <<<"${BASH_REMATCH[2]}"
+    for component in "${names[@]}"; do echo "CONFIG_${component^^}_$kind"; done
+  done | sort -u
+}
 tar -xJf "$out/sources/ffmpeg-$FFMPEG_VERSION.tar.xz" -C "$work"
 (
   cd "$work/ffmpeg-$FFMPEG_VERSION"
   PKG_CONFIG_PATH="$prefix/lib/pkgconfig" ./configure "${configure[@]}"
-  # configure silently drops a component name it does not know, so check each one was enabled.
-  for option in "${configure[@]}"; do
-    [[ $option =~ ^--enable-(protocol|indev|demuxer|muxer|decoder|encoder|parser|bsf|filter)=(.*)$ ]] || continue
-    kind=${BASH_REMATCH[1]^^}
-    IFS=, read -ra names <<<"${BASH_REMATCH[2]}"
-    for component in "${names[@]}"; do
-      grep -qx "#define CONFIG_${component^^}_$kind 1" config_components.h || {
-        echo "configure did not enable the $component ${kind,,}" >&2
-        exit 1
-      }
-    done
-  done
+  # configure silently drops a name it does not know, and enables what the listed components
+  # need, so the enabled components must be exactly the list and the dependencies named above.
+  expected=$(components "${configure[@]}" "${implied[@]}")
+  enabled=$(sed -nE 's/^#define (CONFIG_[A-Z0-9_]+_(PROTOCOL|INDEV|OUTDEV|DEMUXER|MUXER|DECODER|ENCODER|HWACCEL|PARSER|BSF|FILTER)) 1$//p'     config_components.h | sort -u)
+  if [[ $enabled != "$expected" ]]; then
+    echo "configure's components differ from the list (<: listed but off, >: on but not listed):" >&2
+    diff <(echo "$expected") <(echo "$enabled") >&2 || true
+    exit 1
+  fi
   make -j"$jobs"
+  # The notices of compiled code under other terms, such as the IJG's; any GPL code stops here.
+  python3 "$scripts/ffmpeg_notices.py" . "$out/licences/FFmpeg-NOTICES.txt"
   mkdir -p "$work/$name/bin"
   for program in ffmpeg ffprobe; do
     $HOST-strip -o "$work/$name/bin/$program.exe" "$program.exe"
@@ -134,6 +152,7 @@ done
 
 (cd "$work" && zip -q -X -r "$out/$name.zip" "$name")
 cp "$0" "$out/sources/build_ffmpeg.sh"
+cp "$scripts/ffmpeg_notices.py" "$out/sources/"
 cp "$scripts/ffmpeg-release-key.asc" "$out/sources/"
 {
   echo "Convertit FFmpeg engine $name"
