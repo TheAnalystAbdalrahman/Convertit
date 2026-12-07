@@ -104,7 +104,11 @@ pub fn audio_estimate(
     let bits_per_second = match preset {
         // A track copied as it is, into a file with a small header, is never larger than
         // the file it comes from.
-        Preset::Mp3Copy | Preset::FlacCopy | Preset::WavCopy | Preset::Original => {
+        Preset::Mp3Copy
+        | Preset::FlacCopy
+        | Preset::WavCopy
+        | Preset::AlacCopy
+        | Preset::Original => {
             return source_len.map(|len| len.saturating_add(COPY_HEADER_ROOM));
         }
         // LAME's VBR quality 2 stays within MP3's 320 kbit/s ceiling.
@@ -280,7 +284,12 @@ mod tests {
         );
         // A track copied as it is: the source's size and room for a header, whatever its
         // length; unknown when the source's size is.
-        for copy in [Preset::Mp3Copy, Preset::FlacCopy, Preset::WavCopy] {
+        for copy in [
+            Preset::Mp3Copy,
+            Preset::FlacCopy,
+            Preset::WavCopy,
+            Preset::AlacCopy,
+        ] {
             assert_eq!(
                 audio_estimate(copy, None, None, None, Some(1_000_000)),
                 Some(1_065_536)

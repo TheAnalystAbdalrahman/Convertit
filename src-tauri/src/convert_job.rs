@@ -416,7 +416,6 @@ fn converted_note(codec: &str, extension: &str) -> String {
         "eac3" => "E-AC-3".to_string(),
         "opus" => "Opus".to_string(),
         "vorbis" => "Vorbis".to_string(),
-        "alac" => "ALAC".to_string(),
         other if other.starts_with("pcm_") => "This PCM".to_string(),
         other => other.to_uppercase(),
     };
@@ -1418,7 +1417,7 @@ mod tests {
         text.lines().map(str::to_owned).collect()
     }
 
-    /// #131: "Keep original" copies AAC, MP3, FLAC and PCM tracks packet for packet into a
+    /// #131: "Keep original" copies AAC, MP3, FLAC, ALAC and PCM tracks packet for packet into a
     /// file of their own type, leaving the source as it was, and converts AC-3 and
     /// big-endian PCM, which no file Convertit writes holds as they are, saying so.
     #[test]
@@ -1436,7 +1435,20 @@ mod tests {
         noise(&engine, &flac, 2, &["-c:a", "flac", "-f", "mp4"]);
         let wav = tmp.0.join("pcm.wav");
         noise(&engine, &wav, 2, &["-c:a", "pcm_s16le"]);
-        for (source, extension) in [(&aac, "m4a"), (&mp3, "mp3"), (&flac, "flac"), (&wav, "wav")] {
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .join("fixtures")
+            .join("mp4");
+        let alac = tmp.0.join("alac.m4a");
+        fs::copy(fixtures.join("alac.m4a"), &alac).unwrap();
+        for (source, extension) in [
+            (&aac, "m4a"),
+            (&mp3, "mp3"),
+            (&flac, "flac"),
+            (&wav, "wav"),
+            (&alac, "m4a"),
+        ] {
             let before = fs::read(source).unwrap();
             let (end, _) = convert(&engine, source, Preset::Original, None, &idle);
             let JobEnd::Finished { output, note, .. } = end else {
@@ -1450,11 +1462,6 @@ mod tests {
             assert_eq!(fs::read(source).unwrap(), before);
         }
 
-        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .parent()
-            .unwrap()
-            .join("fixtures")
-            .join("mp4");
         for (name, extension, said) in [
             ("ac3.mp4", "mp3", "AC-3 audio cannot be kept as it is"),
             (

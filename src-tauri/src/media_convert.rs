@@ -42,6 +42,9 @@ pub enum Preset {
     /// PCM or ADPCM audio copied into a WAV file. Only [`resolve`] chooses it.
     #[serde(skip)]
     WavCopy,
+    /// ALAC audio copied into an M4A file. Only [`resolve`] chooses it.
+    #[serde(skip)]
+    AlacCopy,
 }
 
 impl Preset {
@@ -50,7 +53,7 @@ impl Preset {
     pub fn extension(self) -> Option<&'static str> {
         match self {
             Self::Mp3 | Self::Mp3Small | Self::Mp3Copy => Some("mp3"),
-            Self::M4aCopy | Self::M4aSmall => Some("m4a"),
+            Self::M4aCopy | Self::M4aSmall | Self::AlacCopy => Some("m4a"),
             Self::Wav | Self::WavCopy => Some("wav"),
             Self::Flac | Self::FlacCopy => Some("flac"),
             Self::Original => None,
@@ -61,7 +64,12 @@ impl Preset {
     pub fn copies(self) -> bool {
         matches!(
             self,
-            Self::M4aCopy | Self::Original | Self::Mp3Copy | Self::FlacCopy | Self::WavCopy
+            Self::M4aCopy
+                | Self::Original
+                | Self::Mp3Copy
+                | Self::FlacCopy
+                | Self::WavCopy
+                | Self::AlacCopy
         )
     }
 
@@ -72,6 +80,7 @@ impl Preset {
             Self::M4aCopy | Self::M4aSmall => "aac",
             Self::Wav => "pcm_s16le",
             Self::Flac | Self::FlacCopy => "flac",
+            Self::AlacCopy => "alac",
             // A copy keeps the source's codec; with none known, nothing can match.
             Self::WavCopy => source.codec.as_deref().unwrap_or("an unknown codec"),
             // Never validated: it is resolved first.
@@ -177,9 +186,9 @@ const WAV_CODECS: [&str; 10] = [
 ];
 
 /// Resolves `preset` for `track`, after checking it can be made (see [`check_compatible`]).
-/// "Keep original" copies AAC into M4A, MP3 into MP3, FLAC into FLAC and what WAV holds
-/// into WAV. Any other codec is converted: lossless ones (ALAC, big-endian PCM) to FLAC,
-/// the rest (such as AC-3, E-AC-3, Opus and Vorbis) to MP3.
+/// "Keep original" copies AAC and ALAC into M4A, MP3 into MP3, FLAC into FLAC and what
+/// WAV holds into WAV. Any other codec is converted: other PCM (such as big-endian) to
+/// FLAC, the rest (such as AC-3, E-AC-3, Opus and Vorbis) to MP3.
 pub fn resolve(preset: Preset, track: &StreamInfo) -> Result<Resolved, PlanError> {
     check_compatible(preset, track)?;
     if preset != Preset::Original {
@@ -193,6 +202,7 @@ pub fn resolve(preset: Preset, track: &StreamInfo) -> Result<Resolved, PlanError
         "aac" => Some(Preset::M4aCopy),
         "mp3" => Some(Preset::Mp3Copy),
         "flac" => Some(Preset::FlacCopy),
+        "alac" => Some(Preset::AlacCopy),
         _ if WAV_CODECS.contains(&codec) => Some(Preset::WavCopy),
         _ => None,
     };
@@ -202,7 +212,7 @@ pub fn resolve(preset: Preset, track: &StreamInfo) -> Result<Resolved, PlanError
             converted_from: None,
         },
         None => Resolved {
-            preset: if codec == "alac" || codec.starts_with("pcm_") {
+            preset: if codec.starts_with("pcm_") {
                 Preset::Flac
             } else {
                 Preset::Mp3
@@ -275,6 +285,7 @@ pub fn encode_args(preset: Preset) -> &'static [&'static str] {
         Preset::Mp3Copy => &["-c:a", "copy", "-f", "mp3"],
         Preset::FlacCopy => &["-c:a", "copy", "-f", "flac"],
         Preset::WavCopy => &["-c:a", "copy", "-rf64", "auto", "-f", "wav"],
+        Preset::AlacCopy => &["-c:a", "copy", "-f", "ipod"],
         // Refused by `ffmpeg_args` and `accurate_args` before this is used.
         Preset::Original => &[],
     }
@@ -574,6 +585,7 @@ mod tests {
         assert_eq!(keep("aac"), copied(Preset::M4aCopy));
         assert_eq!(keep("mp3"), copied(Preset::Mp3Copy));
         assert_eq!(keep("flac"), copied(Preset::FlacCopy));
+        assert_eq!(keep("alac"), copied(Preset::AlacCopy));
         for codec in [
             "pcm_s16le",
             "pcm_s24le",
@@ -588,7 +600,7 @@ mod tests {
             converted_from: Some(codec.into()),
         };
         // Lossless audio stays lossless; the rest becomes MP3.
-        for codec in ["alac", "pcm_s16be", "pcm_f64be"] {
+        for codec in ["pcm_s16be", "pcm_f64be"] {
             assert_eq!(keep(codec), converted(Preset::Flac, codec));
         }
         for codec in ["ac3", "eac3", "opus", "vorbis"] {
@@ -626,6 +638,11 @@ mod tests {
             encode_args(Preset::WavCopy),
             ["-c:a", "copy", "-rf64", "auto", "-f", "wav"]
         );
+        assert_eq!(
+            encode_args(Preset::AlacCopy),
+            ["-c:a", "copy", "-f", "ipod"]
+        );
+        assert_eq!(Preset::AlacCopy.extension(), Some("m4a"));
         assert_eq!(Preset::Original.extension(), None);
         assert!(Preset::Original.copies() && Preset::WavCopy.copies());
         assert!(!Preset::Flac.copies());
