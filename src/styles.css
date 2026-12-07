@@ -164,6 +164,10 @@ button {
   --accent: var(--blue);
 }
 
+[data-tool='tags'] {
+  --accent: var(--lavender);
+}
+
 .tool {
   display: flex;
   align-items: center;
@@ -307,7 +311,8 @@ button {
 }
 
 .rename,
-.checksums {
+.checksums,
+.tags {
   display: grid;
   gap: 1rem;
   margin-top: 1.25rem;
@@ -772,7 +777,8 @@ button {
   white-space: nowrap;
 }
 
-.checksum-list {
+.checksum-list,
+.tag-files {
   max-height: 20rem;
   margin: 0;
   padding-block: 0.5rem;
@@ -783,7 +789,8 @@ button {
   background: var(--sky);
 }
 
-.checksum-list li {
+.checksum-list li,
+.tag-files li {
   display: grid;
   gap: 0.125rem;
   padding: 0.375rem 0;
@@ -794,6 +801,34 @@ button {
   font-family: Consolas, 'Cascadia Mono', monospace;
   overflow-wrap: anywhere;
   user-select: all;
+}
+
+.tag-files {
+  list-style: none;
+  padding-inline-start: 0.75rem;
+}
+
+.tag-files label {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+}
+
+.tag-form {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 16rem), 1fr));
+  gap: 0.75rem 1rem;
+}
+
+.tag-change {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.25rem 0.75rem;
+}
+
+.tag-change [data-error] {
+  font-weight: 600;
 }
 
 .checksum-expected input {

@@ -23,11 +23,12 @@ test('the whole window, in each tool, has nothing axe-core finds wrong, landmark
   const tools = [...document.querySelectorAll<HTMLButtonElement>('.tool')];
   assert.deepEqual(
     tools.map((tool) => tool.textContent),
-    ['Convert', 'Compress', 'Merge', 'Split', 'Pages', 'Rename', 'Checksums'],
+    ['Convert', 'Compress', 'Merge', 'Split', 'Pages', 'Rename', 'Checksums', 'Tags'],
   );
   for (const tool of tools) {
     await act(async () => tool.click());
     assert.equal(tool.getAttribute('aria-pressed'), 'true');
     assert.deepEqual(await axeProblems(document.body, { window: true }), [], tool.textContent!);
   }
-});
+  // One axe pass per tool over the whole window takes several seconds when every test file runs at once.
+}, 20_000);

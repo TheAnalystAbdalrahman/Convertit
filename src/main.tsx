@@ -17,6 +17,7 @@ import { MergePanel } from './merge/MergePanel';
 import { RenameWorkspace } from './rename/RenameWorkspace';
 import { PagesPanel } from './pages/PagesPanel';
 import { SplitPanel } from './split/SplitPanel';
+import { TagsPanel } from './tags/TagsPanel';
 import { StatusLine } from './StatusLine';
 import { type Message, say, useI18n } from './i18n/i18n';
 import './styles.css';
@@ -34,6 +35,7 @@ const TOOLS = [
   { name: 'Pages', plan: 'Rotate, delete or extract PDF pages without re-rendering them.' },
   { name: 'Rename', plan: 'Rename many files with patterns, numbering and a preview first.' },
   { name: 'Checksums', plan: 'Calculate SHA-256 checksums and compare them with an expected value.' },
+  { name: 'Tags', plan: 'Edit the title, artist, album and cover of music files, one or many at once.' },
 ] as const;
 
 type Tool = (typeof TOOLS)[number];
@@ -398,6 +400,7 @@ function App() {
   const hasInputs = usesInputs(active);
   const isRename = active.name === 'Rename';
   const isChecksums = active.name === 'Checksums';
+  const isTags = active.name === 'Tags';
 
   function beginTransition() {
     transitionRef.current = true;
@@ -559,10 +562,13 @@ function App() {
         <div hidden={!isChecksums}>
           <ChecksumsPanel desktop={desktop} />
         </div>
+        <div hidden={!isTags}>
+          <TagsPanel desktop={desktop} />
+        </div>
         <p className="drop-notice" role="status">
           {dropNotice}
         </p>
-        {!isRename && !isChecksums && (
+        {!isRename && !isChecksums && !isTags && (
           <p className="note">
             {isConvert
               ? 'Converted files are saved next to the originals, which are never changed.'
