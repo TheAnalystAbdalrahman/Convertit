@@ -210,12 +210,19 @@ impl Skipped {
 
 /// Why `meta` keeps a folder from being listed, if it does.
 fn folder_skip(meta: &Metadata) -> Option<Skip> {
-    let attributes = attributes(meta);
     if meta.file_type().is_symlink() {
         Some(Skip::Link)
     } else if !meta.is_dir() {
         Some(Skip::Unreadable)
-    } else if attributes & SYSTEM != 0 {
+    } else {
+        marked(meta)
+    }
+}
+
+/// Whether `meta` marks a file or folder as a system one, or as only online.
+fn marked(meta: &Metadata) -> Option<Skip> {
+    let attributes = attributes(meta);
+    if attributes & SYSTEM != 0 {
         Some(Skip::System)
     } else if checksum::is_online_only(attributes) {
         Some(Skip::OnlineOnly)
@@ -224,13 +231,32 @@ fn folder_skip(meta: &Metadata) -> Option<Skip> {
     }
 }
 
+/// Whether `path`, or any folder above it, is now a system file or folder or only online,
+/// as [`scannable`] judges a chosen folder, or is in the Windows folder. A drive's root
+/// folder is marked as system; it doesn't count. Looked at from the drive down; callers
+/// first make sure every folder above `path` is a plain local folder, so no link is
+/// followed.
+fn left_out(path: &Path) -> Option<Skip> {
+    if in_windows_folder(path) {
+        return Some(Skip::System);
+    }
+    let mut chain: Vec<&Path> = path
+        .ancestors()
+        .filter(|above| above.parent().is_some())
+        .collect();
+    chain.reverse();
+    chain
+        .into_iter()
+        .find_map(|above| fs::symlink_metadata(above).ok().as_ref().and_then(marked))
+}
+
 /// Whether `path` is the Windows folder or inside it.
 fn in_windows_folder(path: &Path) -> bool {
     std::env::var_os("SystemRoot").is_some_and(|windows| inside(path, Path::new(&windows)))
 }
 
 /// Whether `folder` may be scanned: a plain folder on a local drive, reached through no
-/// link, neither a system folder nor inside one, and not only online.
+/// link, and neither it nor any folder above it a system folder or only online.
 fn scannable(folder: &Path) -> Result<(), Skip> {
     let checked =
         inputs::classify_any_file(&[folder.to_path_buf()]).map_err(|_| Skip::Unreadable)?;
@@ -241,20 +267,9 @@ fn scannable(folder: &Path) -> Result<(), Skip> {
             Skip::Unreadable
         });
     }
-    if in_windows_folder(folder) {
-        return Err(Skip::System);
-    }
     let meta = fs::symlink_metadata(folder).map_err(|_| Skip::Unreadable)?;
-    if let Some(skip) = folder_skip(&meta) {
+    if let Some(skip) = folder_skip(&meta).or_else(|| left_out(folder)) {
         return Err(skip);
-    }
-    // A drive's root folder is marked as a system folder; the folders between are not.
-    for above in folder.ancestors().skip(1) {
-        if above.parent().is_some()
-            && fs::symlink_metadata(above).is_ok_and(|meta| attributes(&meta) & SYSTEM != 0)
-        {
-            return Err(Skip::System);
-        }
     }
     Ok(())
 }
@@ -455,22 +470,6 @@ fn unchanged(file: &Found) -> bool {
         .is_ok_and(|meta| meta.len() == file.size && meta.modified().ok() == file.modified)
 }
 
-/// Whether `path`, or any folder above it, is now a system file or folder, as
-/// [`scannable`] judges a chosen folder. A drive's root folder is marked as system; it
-/// doesn't count. Looked at from the drive down, and only once [`checksum::still_local`]
-/// has found every folder above `path` to be a plain local folder, so no link is followed.
-fn now_system(path: &Path) -> bool {
-    let mut chain: Vec<&Path> = path
-        .ancestors()
-        .filter(|above| above.parent().is_some())
-        .collect();
-    chain.reverse();
-    in_windows_folder(path)
-        || chain.into_iter().any(|above| {
-            fs::symlink_metadata(above).is_ok_and(|meta| attributes(&meta) & SYSTEM != 0)
-        })
-}
-
 /// Groups `found` by size, then by SHA-256, reading only files that share a size with
 /// another. `None` if cancelled.
 fn compare(
@@ -512,9 +511,10 @@ fn compare(
             // Every folder above the file is checked for links from the drive down before
             // anything at or below one of them is looked at.
             let checked = checksum::still_local(&file.path);
-            // Marked as system since it was listed: left alone, unread.
-            if checked.is_ok() && now_system(&file.path) {
-                skipped.system += 1;
+            // Marked as system or only online since it was listed, or a folder above it:
+            // left alone, unread.
+            if let Some(skip) = checked.as_ref().ok().and_then(|()| left_out(&file.path)) {
+                skipped.add(skip);
                 done += size;
                 continue;
             }
@@ -1354,5 +1354,57 @@ mod tests {
         assert_eq!(files, [tmp.0.join("b.txt"), tmp.0.join("c.txt")]);
         assert_eq!(skipped.changed, 1);
         assert_eq!(skipped.hard_links, 0);
+    }
+
+    /// A folder above the chosen one that is only online: not scanned, and counted as
+    /// online only.
+    #[test]
+    fn a_folder_inside_one_that_is_only_online_is_not_scanned() {
+        let tmp = TempDir::new("online-above");
+        let chosen = tmp.0.join(r"cloud\chosen");
+        tmp.file(r"cloud\chosen\x.txt", "hello");
+        tmp.file(r"cloud\chosen\y.txt", "hello");
+        // FILE_ATTRIBUTE_OFFLINE, as OneDrive marks what is only online.
+        set_attributes(&tmp.0.join("cloud"), 0x1000);
+        assert_eq!(scannable(&chosen), Err(Skip::OnlineOnly));
+        let (groups, skipped) = scanned(std::slice::from_ref(&chosen));
+        assert!(groups.is_empty());
+        assert_eq!(
+            skipped,
+            Skipped {
+                online_only: 1,
+                ..Skipped::default()
+            }
+        );
+    }
+
+    /// A folder holding listed files marked as only online after listing: nothing below it
+    /// is read, and the files are counted as online only.
+    #[test]
+    fn a_folder_marked_as_only_online_after_listing_is_respected() {
+        let tmp = TempDir::new("online-later");
+        tmp.file(r"sub\x.txt", "hello");
+        tmp.file(r"sub\y.txt", "hello");
+        let mut skipped = Skipped::default();
+        let found = list(
+            std::slice::from_ref(&tmp.0),
+            &|| false,
+            &mut |_| {},
+            &mut skipped,
+        )
+        .unwrap();
+        let groups = compare(
+            found,
+            &|| false,
+            &mut |update| {
+                if let ScanUpdate::Comparing { .. } = update {
+                    set_attributes(&tmp.0.join("sub"), 0x1000);
+                }
+            },
+            &mut skipped,
+        )
+        .unwrap();
+        assert!(groups.is_empty(), "{groups:?}");
+        assert_eq!(skipped.online_only, 2);
     }
 }
