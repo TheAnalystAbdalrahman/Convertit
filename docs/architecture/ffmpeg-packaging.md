@@ -1,6 +1,6 @@
 # FFmpeg packaging decision (Windows x64)
 
-- Status: Decided 2026-12-07 (section 4): Convertit builds its own minimal LGPL FFmpeg from source. Sections 1 to 3 describe the development engine it replaces.
+- Status: Decided 2026-12-07 (section 4): Convertit builds its own minimal LGPL FFmpeg from source. Sections 1 to 3 describe the development engine it replaced, until `engine-ffmpeg-9.1-1` was pinned.
 - Tracking: GitHub issue #10
 - Date: 2026-12-04, decided 2026-12-07
 - Scope: how Convertit obtains, pins, bundles and invokes `ffmpeg`/`ffprobe` on Windows x64. This document makes no legal determination.

@@ -113,15 +113,24 @@ jobs:
         # Runs after the release build so ../dist exists for tauri::generate_context!.
         run: cargo clippy --manifest-path src-tauri/Cargo.toml --locked --all-targets -- -D warnings
 
-      - name: Prepare the pinned qpdf engine
-        # See fixtures/QPDF.md. fetch_engines.py downloads the asset its lock names and checks the
-        # archive's size and SHA-256 before reading it, then copies only the pinned files into
-        # src-tauri/engines, where the installer build takes them from. The Rust tests below
-        # then run the real qpdf instead of skipping those checks.
+      - name: Prepare the pinned engines
+        # See fixtures/QPDF.md and fixtures/FFMPEG.md. fetch_engines.py downloads the asset each
+        # lock names and checks the archive's size and SHA-256 before reading it, then copies
+        # only the pinned files into src-tauri/engines, where the installer build takes them
+        # from. With the MP4 corpus from fixtures/VIDEO.md, the Rust tests below then run the
+        # real qpdf, FFmpeg and FFprobe instead of skipping those checks.
         run: |
           python -m unittest discover -s scripts -p 'test_fetch_engines.py'
-          python -I scripts/fetch_engines.py pdf
-          echo "CONVERTIT_PDF_ENGINE_DIR=$(cygpath -w "$PWD")\src-tauri\engines\pdf-engine" >> "$GITHUB_ENV"
+          python -I scripts/fetch_engines.py pdf media
+          engines="$(cygpath -w "$PWD")\src-tauri\engines"
+          corpus="$(cygpath -w "$RUNNER_TEMP")\mp4-corpus"
+          python -I scripts/make_video_fixtures.py --engine-dir "$engines\engine" --out "$corpus"
+          {
+            echo "CONVERTIT_PDF_ENGINE_DIR=$engines\pdf-engine"
+            echo "CONVERTIT_ENGINE_DIR=$engines\engine"
+            echo "CONVERTIT_FFPROBE=$engines\engine\ffprobe.exe"
+            echo "CONVERTIT_MP4_CORPUS=$corpus"
+          } >> "$GITHUB_ENV"
 
       - name: Run Rust tests
         # Also needs ../dist for tauri::generate_context!, so it runs after the build.

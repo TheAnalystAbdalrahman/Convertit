@@ -845,19 +845,13 @@ mod tests {
         assert_ne!(plain.color_space, tagged.color_space);
 
         // Transparent and opaque VP9 clips: only WebM's alpha_mode tag tells them apart,
-        // and the join check refuses them in either order.
-        let dir = std::env::temp_dir().join(format!("convertit-probe-a-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        for (name, format) in [("clear.webm", "yuva420p"), ("solid.webm", "yuv420p")] {
-            let status = std::process::Command::new(&ffmpeg)
-                .args(["-v", "error", "-nostdin", "-f", "lavfi", "-i"])
-                .arg(format!("testsrc2=s=64x48:d=0.2,format={format}"))
-                .args(["-c:v", "libvpx-vp9", "-frames:v", "5", "-y", name])
-                .current_dir(&dir)
-                .status()
-                .unwrap();
-            assert!(status.success(), "{name}");
-        }
+        // and the join check refuses them in either order. Convertit's engine cannot encode
+        // VP9, so they are committed fixtures (fixtures/webm/make_fixtures.py).
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .join("fixtures")
+            .join("webm");
         let info = |name: &str| {
             let probed = std::process::Command::new(&ffprobe)
                 .args(probe_args(&dir.join(name)).unwrap())
@@ -866,7 +860,6 @@ mod tests {
             parse_probe_output(&probed.stdout).unwrap()
         };
         let (clear, solid) = (info("clear.webm"), info("solid.webm"));
-        let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(clear.streams[0].details.alpha_mode.as_deref(), Some("1"));
         assert_eq!(solid.streams[0].details.alpha_mode, None);
         use crate::media_join::check;

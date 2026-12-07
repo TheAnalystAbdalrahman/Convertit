@@ -1,18 +1,18 @@
-# FFmpeg development engine
+# FFmpeg engine
 
-**Development only.** These steps set up FFmpeg/FFprobe on a developer machine for local work. They are not a packaging, bundling or distribution step, and nothing here is a runtime dependency of the app. Whether and how Convertit ships an engine, and which notices must accompany it, is tracked in issue #10 and is not resolved by this document.
+These steps set up Convertit's FFmpeg engine, `ffmpeg.exe` and `ffprobe.exe`, on a developer machine, as CI does. It is Convertit's own minimal LGPL build, compiled from source by `.github/workflows/ffmpeg-engine.yml` and published as a prerelease in this repository with its complete source and licence texts. [ffmpeg-packaging.md](../docs/architecture/ffmpeg-packaging.md) explains what it includes and why. Bundling it into the installer is the next step of #10.
 
 ## Pinned artifact
 
-- Release: <https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/tag/autobuild-2026-12-04-12-45>
-- Asset: `ffmpeg-n9.1-10-g918444b930-win64-lgpl-shared-9.1.zip`
-- Archive: 82,802,849 bytes (~80 MB), SHA256 `a10520afb9358a049ced472f598f4bbefbdf57ae38e0c49e6474518375e264cd`
-- Version: `n9.1-10-g918444b930-20261204`
-- Prepared output: 9 allowlisted files from `<asset name without .zip>/bin/`, 162,174,976 bytes (~162 MB) total
+- Release: <https://github.com/TheAnalystAbdalrahman/Convertit/releases/tag/engine-ffmpeg-9.1-1>
+- Asset: `convertit-ffmpeg-9.1-1-win64.zip`
+- Archive: 9,204,946 bytes (~9.2 MB), SHA256 `26b7a4029cc8742797cf8efdb48036e66ea84735fc1d979e64f602085a987ef1`
+- Version: FFmpeg 9.1 with LAME 3.100, Convertit build 1
+- Prepared output: 2 files from `<asset name without .zip>/bin/`, 24,740,352 bytes (~25 MB) total
 
-Exact per-file names, byte lengths and SHA256 values live in `scripts/dev-media-engine-lock.json`. The script trusts only that lock.
+Exact per-file names, byte lengths and SHA256 values live in `scripts/dev-media-engine-lock.json`. The scripts trust only that lock. The release also holds `BUILD-INFO.txt`, with the configure line and toolchain, and the notices in `FFmpeg-NOTICES.txt`.
 
-Observed when the pin was recorded: the configuration printed by `-version` contains no `--enable-gpl` or `--enable-nonfree` flags, and the archive contains a `LICENSE.txt`. These are observations, not a licensing or permissions conclusion. The script does not copy `LICENSE.txt` or any other notice; that decision belongs to issue #10.
+The engine cannot encode VP9, so the two transparent and opaque WebM clips the probe test reads are committed in `fixtures/webm/`, made by `fixtures/webm/make_fixtures.py` with the FFmpeg-Builds engine this lock pinned before. The cutting test's H.264 clip with B-frames needs an encoder the engine lacks, so that clip is skipped and the test says so.
 
 ## 0. Session setup
 
@@ -31,14 +31,14 @@ $work
 ## 1. Fetch and check the exact asset
 
 ```powershell
-gh release download autobuild-2026-12-04-12-45 --repo FFmpeg-Builds/FFmpeg-Builds --pattern "ffmpeg-n9.1-10-g918444b930-win64-lgpl-shared-9.1.zip" --dir $work
+gh release download engine-ffmpeg-9.1-1 --repo TheAnalystAbdalrahman/Convertit --pattern "convertit-ffmpeg-9.1-1-win64.zip" --dir $work
 Assert-NativeExit
-$zip = Join-Path $work "ffmpeg-n9.1-10-g918444b930-win64-lgpl-shared-9.1.zip"
-if ((Get-Item -LiteralPath $zip).Length -ne 82802849) { throw "archive size mismatch" }
-if ((Get-FileHash -Algorithm SHA256 -LiteralPath $zip).Hash.ToLower() -ne "a10520afb9358a049ced472f598f4bbefbdf57ae38e0c49e6474518375e264cd") { throw "archive sha256 mismatch" }
+$zip = Join-Path $work "convertit-ffmpeg-9.1-1-win64.zip"
+if ((Get-Item -LiteralPath $zip).Length -ne 9204946) { throw "archive size mismatch" }
+if ((Get-FileHash -Algorithm SHA256 -LiteralPath $zip).Hash.ToLower() -ne "26b7a4029cc8742797cf8efdb48036e66ea84735fc1d979e64f602085a987ef1") { throw "archive sha256 mismatch" }
 ```
 
-Autobuild releases can be pruned upstream. If the asset is gone or its size or hash differs, stop. Do not substitute another build; changing the pin is a reviewed change to the lock file.
+If the asset is gone or its size or hash differs, stop. Do not substitute another build; a new engine is a new build number from the workflow, and changing the pin is a reviewed change to the lock file.
 
 ## 2. Prepare the engine directory
 
@@ -57,7 +57,7 @@ The script:
 3. Refuses an existing `--out`, validates the archive before creating anything, then creates the directory and writes each file exclusively, with bounded streaming reads and a SHA256 check per file.
 4. Never runs the extracted binaries.
 
-Exit code 0 means all 9 files were verified. Any failure prints `error: ...` and exits nonzero. If a failure happens after the output directory was created, the message says the directory is incomplete; leave its contents for inspection and retry with a new `--out` path.
+Exit code 0 means both files were verified. Any failure prints `error: ...` and exits nonzero. If a failure happens after the output directory was created, the message says the directory is incomplete; leave its contents for inspection and retry with a new `--out` path.
 
 ## In one step
 
@@ -69,7 +69,7 @@ Assert-NativeExit
 $engine = Join-Path $work "engines\engine"
 ```
 
-The engine lands in `engines\engine`, the folder name the app looks for next to `convertit.exe`. Without `--out`, it goes to `src-tauri\engines`, which Git ignores. This FFmpeg build is not cleared for bundling: see #10.
+The engine lands in `engines\engine`, the folder name the app looks for next to `convertit.exe`. Without `--out`, it goes to `src-tauri\engines`, which Git ignores.
 
 ## 3. Optional manual checks
 

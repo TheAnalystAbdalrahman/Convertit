@@ -95,7 +95,8 @@ class AssetUrlTests(unittest.TestCase):
         self.assertEqual(asset, "qpdf-12.4.3-msvc64.zip")
         self.assertEqual(url, "https://github.com/qpdf/qpdf/releases/download/v12.4.3/qpdf-12.4.3-msvc64.zip")
         url, asset = fetch_engines.asset_url(fetch_engines.ENGINES["media"][0])
-        self.assertTrue(url.startswith("https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/"))
+        self.assertTrue(asset.startswith("convertit-ffmpeg-"))
+        self.assertTrue(url.startswith("https://github.com/TheAnalystAbdalrahman/Convertit/releases/download/engine-ffmpeg-"))
         self.assertTrue(url.endswith("/" + asset))
 
     def test_only_a_github_release_page_for_the_pinned_tag(self):
