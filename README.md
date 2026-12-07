@@ -72,14 +72,14 @@ Compress takes only PDFs so far. To save space with audio or images, use the sma
 | Merge compatible MP4 and M4A files, or WAV files, in the order you choose, without re-encoding | ✅ Available |
 | Split audio and video by time, with fast and accurate cuts | ✅ Available |
 | Saved presets and watched folders | 📋 Planned |
-| Windows installer | 📋 Planned |
+| Windows installer | 🚧 In progress |
 | macOS and Linux | 📋 Planned |
 
 ## What's next
 
 1. **Video.** You will be able to convert and shrink common video files.
 2. **Presets.** You will be able to save the settings you use and run them again.
-3. **Installer.** A Windows installer, so trying Convertit won't need a development setup.
+3. **Installer.** A Windows installer for everything Convertit does, so trying it won't need a development setup.
 
 ## Changelog
 
@@ -102,10 +102,13 @@ Compress takes only PDFs so far. To save space with audio or images, use the sma
 - Split splits a PDF into new PDFs by page ranges, or one per page, next to the original and named after their pages. Each is checked to have exactly its pages and never replaces an existing file. PDF splits are listed in Recent conversions with Retry.
 - Compress makes PDFs smaller without changing what their pages show, and shows each file's size before and after. Only a smaller copy is kept. Signed, encrypted and damaged PDFs, and any that would not get smaller, are left as they are, with the reason.
 - Every change to `main` is built and checked on Windows automatically.
+- A per-user Windows installer is built and test-installed for every pull request and every push to `main`. It includes the PDF engine, Convertit's licence and the notices of everything it ships. FFmpeg is not in it yet.
 
 ## Download
 
-There is no installer yet. To try the current build, follow [Windows development](#windows-development) below.
+There is no release yet. Each CI run builds an unsigned test installer, kept for 14 days as the run's `convertit-installer-<commit>` artifact on the [Windows build](https://github.com/TheAnalystAbdalrahman/Convertit/actions/workflows/windows.yml) page (you need to be signed in to GitHub to download it). It installs for your Windows account only, with no administrator rights, and includes qpdf, so PDF merging, splitting and compressing work, and so does image conversion. It does not include FFmpeg yet, so audio and video do not work in it. Windows may warn that it is from an unknown publisher, because it is not signed.
+
+To try everything, follow [Windows development](#windows-development) below. [docs/architecture/windows-installer.md](docs/architecture/windows-installer.md) explains how the installer is built and checked.
 
 ## Windows development
 
@@ -134,7 +137,7 @@ To type-check and bundle the frontend, run `npm run build`. To run the frontend 
 
 ## Continuous integration
 
-`.github/workflows/windows.yml` runs on pull requests targeting `main` and on pushes to `main`. It uses a `windows-2025` runner, Node.js from `.node-version`, and the Rust toolchain pinned in `rust-toolchain.toml`. It checks formatting, the Cargo lockfile and the licences of third-party code, runs the frontend tests, compiles the release executable without bundling, runs Clippy and runs the Rust tests. Before the Rust tests, it downloads the qpdf release pinned in `scripts/dev-pdf-engine-lock.json` and checks its size and SHA-256, so the PDF tests run the real engine. It does not produce installers or upload artifacts.
+`.github/workflows/windows.yml` runs on pull requests targeting `main` and on pushes to `main`. It uses a `windows-2025` runner, Node.js from `.node-version`, and the Rust toolchain pinned in `rust-toolchain.toml`. It checks formatting, the Cargo lockfile and the licences of third-party code, runs the frontend tests, compiles the release executable without bundling, runs Clippy and runs the Rust tests. Before the Rust tests, it downloads the qpdf release pinned in `scripts/dev-pdf-engine-lock.json` and checks its size and SHA-256, so the PDF tests run the real engine. It then builds the Windows installer, installs it silently, checks the installed files and runs the installed qpdf, uninstalls it, and uploads the installer with its SHA-256 as an artifact.
 
 To reproduce the checks locally, run these from the repository root in the same order:
 
@@ -154,4 +157,4 @@ The release build runs `npm run build` itself, so you don't need a separate fron
 
 ## Licence
 
-Convertit is released under the [MIT licence](LICENSE). The libraries it uses and the engines it runs, such as FFmpeg, keep their own licences. See [docs/licensing.md](docs/licensing.md) for what ships and what each release must include.
+Convertit is released under the [MIT licence](LICENSE). The libraries it uses and the engines it runs, such as FFmpeg, keep their own licences. See [docs/licensing.md](docs/licensing.md) for what ships and what each release must include. The installer adds `LICENSE.txt` and `THIRD-PARTY-NOTICES.txt` to the install folder.
