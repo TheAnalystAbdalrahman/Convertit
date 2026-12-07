@@ -10,6 +10,7 @@ use tauri::ipc::Channel;
 use tauri::{DragDropEvent, Manager, WindowEvent};
 use tauri_plugin_dialog::DialogExt;
 
+mod audio_tags;
 mod batch;
 mod checksum;
 mod checksum_list;
