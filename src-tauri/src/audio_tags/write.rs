@@ -23,11 +23,12 @@
 //! start to end: lofty copies the audio pages after the tags only as far as it can read
 //! them, and numbers them as one stream.
 //!
-//! The cover is a JPEG or PNG file of up to [`COVER_LIMIT`], checked before anything is
-//! written. Setting it replaces the image the reader shows as the cover: every front cover,
+//! The cover is a JPEG or PNG file of up to [`COVER_LIMIT`], decoded whole before anything
+//! is written. Setting it replaces the image the reader shows as the cover: every front cover,
 //! or the first image when none is marked as the front, as in M4A, whose images have no type.
 //! Other images, such as a back cover beside a front one, are kept. Removing the cover
-//! removes every image, because a reader shows any image left as the cover.
+//! removes every image, because a reader shows any image left as the cover. In an MP3's APE
+//! tag, whose images lofty's generic view leaves out, the same is done to its cover art items.
 //! Images in Vorbis comments keep the width, height and colour depth they declare.
 //! The copy is read back once written, so a file Convertit could not read again is refused.
 
@@ -35,6 +36,7 @@ use std::fs::{File, OpenOptions};
 use std::io::{BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
+use lofty::ape::{ApeItem, ApeTag};
 use lofty::config::{ParseOptions, WriteOptions};
 use lofty::file::AudioFile;
 use lofty::flac::FlacFile;
@@ -46,7 +48,7 @@ use lofty::ogg::tag::VorbisComments;
 use lofty::ogg::{OggPictureStorage, OpusFile, VorbisFile};
 use lofty::picture::{MimeType, Picture, PictureInformation, PictureType};
 use lofty::tag::items::Timestamp;
-use lofty::tag::{Accessor, ItemKey, MergeTag, SplitTag, Tag, TagExt};
+use lofty::tag::{Accessor, ItemKey, ItemValue, MergeTag, SplitTag, Tag, TagExt};
 use serde::Deserialize;
 
 use super::{AudioFormat, TagError, caused_by_allocation, check_format, read_from};
@@ -55,6 +57,8 @@ use super::{AudioFormat, TagError, caused_by_allocation, check_format, read_from
 pub const TEXT_LIMIT: usize = 1000;
 /// The largest cover image, in bytes.
 pub const COVER_LIMIT: u64 = 10 * 1024 * 1024;
+/// The most pixels a cover image may have.
+pub const COVER_PIXELS: u64 = 64_000_000;
 /// The highest track number.
 pub const TRACK_LIMIT: u32 = 9999;
 /// The text fields, in the order of [`TagEdit::texts`].
@@ -276,14 +280,9 @@ pub fn edit(copy: &Path, format: AudioFormat, edit: &TagEdit) -> Result<(), Writ
                 }
                 mp3.set_id3v1(tag);
             }
-            if let Some(tag) = mp3.remove_ape() {
-                // APE gets a new cover only if it has images of its own, which some players
-                // show instead of ID3v2's.
-                let cover = match &cover {
-                    Change::Set(_) if Tag::from(tag.clone()).pictures().is_empty() => &Change::Keep,
-                    cover => cover,
-                };
-                mp3.set_ape(edited(tag, edit, cover));
+            if let Some(mut tag) = mp3.remove_ape() {
+                ape_covered(&mut tag, &cover);
+                mp3.set_ape(edited(tag, edit, &Change::Keep));
             }
             if let Some(tag) = mp3.remove_lyrics3v2() {
                 mp3.set_lyrics3v2(edited(tag, &edit.for_latin1(), &Change::Keep));
@@ -375,11 +374,31 @@ fn load_cover(path: &Path) -> Result<Picture, WriteError> {
     } else {
         return Err(WriteError::Value("The cover must be a JPEG or PNG image."));
     };
-    let size = image::ImageReader::with_format(std::io::Cursor::new(&data), format)
-        .into_dimensions()
-        .map_err(|_| unreadable())?;
-    if size.0 == 0 || size.1 == 0 {
+    let reader = || image::ImageReader::with_format(std::io::Cursor::new(&data), format);
+    let (width, height) = reader().into_dimensions().map_err(|_| unreadable())?;
+    if width == 0 || height == 0 {
         return Err(unreadable());
+    }
+    if u64::from(width) * u64::from(height) > COVER_PIXELS {
+        return Err(WriteError::Value(
+            "The cover image has too many pixels: it must be at most 64 megapixels.",
+        ));
+    }
+    // Decoded whole, so an image whose headers read but whose pixels do not is refused. At
+    // most 16-bit RGBA, eight bytes a pixel.
+    let mut decoder = reader();
+    let mut limits = image::Limits::default();
+    limits.max_alloc = Some(COVER_PIXELS * 8);
+    decoder.limits(limits);
+    decoder.decode().map_err(|_| unreadable())?;
+    // The JPEG decoder fills in the pixels of a file cut short, so a JPEG must also reach its
+    // end marker after its last scan. Within a scan, a 0xFF byte is followed by 0 or a restart
+    // marker, never by either of these.
+    if format == image::ImageFormat::Jpeg {
+        let last = |marker: u8| data.windows(2).rposition(|pair| pair == [0xFF, marker]);
+        if !matches!((last(0xDA), last(0xD9)), (Some(scan), Some(end)) if end > scan) {
+            return Err(unreadable());
+        }
     }
     Ok(Picture::unchecked(data)
         .pic_type(PictureType::CoverFront)
@@ -413,12 +432,55 @@ fn declared(
     let cover = match cover {
         Change::Keep => Change::Keep,
         Change::Clear => Change::Clear,
-        Change::Set(picture) => Change::Set((
-            picture.clone(),
-            PictureInformation::from_picture(picture).map_err(|_| WriteError::NotWritten)?,
-        )),
+        Change::Set(picture) => Change::Set((picture.clone(), information(picture)?)),
     };
     Ok(covered(images, &cover, |(picture, _)| picture))
+}
+
+/// The width, height and colour depth of the new cover, as Vorbis comments and FLAC declare
+/// them.
+fn information(picture: &Picture) -> Result<PictureInformation, WriteError> {
+    let mut info = PictureInformation::from_picture(picture).map_err(|_| WriteError::NotWritten)?;
+    // lofty counts four channels for a PNG of grey with alpha, which has two: its colour type,
+    // after the signature and the IHDR chunk's length, name, width and height, is 4.
+    let data = picture.data();
+    if data.starts_with(b"\x89PNG") && data.get(25) == Some(&4) {
+        info.color_depth = u32::from(data[24]) * 2;
+    }
+    Ok(info)
+}
+
+/// The cover art items of `tag`, an MP3's APE tag, once `cover` is made, as for other tags:
+/// lofty's generic view leaves them out. A tag without cover art does not get one, so an
+/// MP3 has its cover in ID3v2 alone.
+fn ape_covered(tag: &mut ApeTag, cover: &Change<Picture>) {
+    let art: Vec<String> = (&*tag)
+        .into_iter()
+        .filter(|item| item.key().to_ascii_lowercase().starts_with("cover art ("))
+        .map(|item| item.key().to_owned())
+        .collect();
+    match cover {
+        Change::Keep => {}
+        Change::Clear => art.iter().for_each(|key| tag.remove(key)),
+        Change::Set(picture) => {
+            let front = PictureType::CoverFront
+                .as_ape_key()
+                .unwrap_or("Cover Art (Front)");
+            let Some(shown) = art
+                .iter()
+                .find(|key| key.eq_ignore_ascii_case(front))
+                .or_else(|| art.first())
+            else {
+                return;
+            };
+            tag.remove(shown);
+            if let Ok(item) =
+                ApeItem::new(front.to_owned(), ItemValue::Binary(picture.as_ape_bytes()))
+            {
+                tag.insert(item);
+            }
+        }
+    }
 }
 
 /// `pictures` once `cover` is made, in the order readers list them. Setting the cover puts it
