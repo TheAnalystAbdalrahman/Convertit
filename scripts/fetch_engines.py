@@ -18,6 +18,7 @@ decided in docs/licensing.md, not here.
 """
 
 import argparse
+import http.client
 import importlib.util
 import json
 import shutil
@@ -143,7 +144,8 @@ def fetch(engine, out_root, from_dir=None, opener=_open, attempts=ATTEMPTS):
             try:
                 download(url, archive, archive_bytes, opener)
                 break
-            except (urllib.error.URLError, OSError) as exc:
+            # A connection that drops mid-transfer raises http.client.IncompleteRead.
+            except (urllib.error.URLError, http.client.HTTPException, OSError) as exc:
                 archive.unlink(missing_ok=True)
                 if attempt == attempts:
                     raise PrepError(f"could not download {url}: {exc}") from exc
@@ -176,7 +178,14 @@ def main(argv=None):
         out_root.mkdir(parents=True, exist_ok=True)
         for engine in dict.fromkeys(args.engines):
             fetch(engine, out_root, args.from_dir)
-    except (PrepError, OSError, prepare_engine.zipfile.BadZipFile, RuntimeError, EOFError) as exc:
+    except (
+        PrepError,
+        OSError,
+        http.client.HTTPException,
+        prepare_engine.zipfile.BadZipFile,
+        RuntimeError,
+        EOFError,
+    ) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
     return 0

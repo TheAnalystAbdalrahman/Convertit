@@ -70,6 +70,7 @@ Exit code 0 means all 5 files were verified.
 ```powershell
 py -3 -I scripts/fetch_engines.py pdf --out (Join-Path $work "engines")
 Assert-NativeExit
+$pdfEngine = Join-Path $work "engines\pdf-engine"
 ```
 
 The engine lands in `engines\pdf-engine`, the folder name the app looks for next to `convertit.exe`. Without `--out`, it goes to `src-tauri\engines`, which Git ignores; the installer will be built from there.

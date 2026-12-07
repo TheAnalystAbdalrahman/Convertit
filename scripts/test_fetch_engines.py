@@ -3,6 +3,7 @@
 """
 
 import hashlib
+import http.client
 import io
 import json
 import os
@@ -49,22 +50,34 @@ def write_lock(folder, archive, release="https://github.com/owner/tool/releases/
 
 
 class Response(io.BytesIO):
-    def __init__(self, data, url=URL):
+    def __init__(self, data, url=URL, cut=None):
         super().__init__(data)
         self.url = url
+        # Drops the connection after this many bytes, as a truncated transfer does.
+        self.cut = cut
+
+    def read(self, size=-1):
+        if self.cut is not None and self.tell() >= self.cut:
+            raise http.client.IncompleteRead(b"", 1)
+        if self.cut is not None and size is not None and size >= 0:
+            size = min(size, self.cut - self.tell())
+        return super().read(size)
 
     def geturl(self):
         return self.url
 
 
-def serving(data, url=URL, failures=0):
-    """An opener that fails `failures` times, then serves `data` as if from `url`."""
+def serving(data, url=URL, failures=0, dropped=0):
+    """An opener that fails to connect `failures` times, then drops `dropped` transfers
+    halfway, then serves `data` as if from `url`."""
     calls = []
 
     def opener(requested):
         calls.append(requested)
         if len(calls) <= failures:
             raise urllib.error.URLError("network is down")
+        if len(calls) <= failures + dropped:
+            return Response(data, url, cut=len(data) // 2)
         return Response(data, url)
 
     opener.calls = calls
@@ -179,6 +192,17 @@ class FetchTests(unittest.TestCase):
         with self.assertRaisesRegex(PrepError, "could not download"):
             self.fetch(opener)
         self.assertEqual(len(opener.calls), 3)
+        self.assertFalse((self.out / "pdf-engine").exists())
+
+    def test_retries_a_transfer_that_drops_midway(self):
+        opener = serving(self.archive, dropped=2)
+        made = self.fetch(opener)
+        self.assertEqual(len(opener.calls), 3)
+        self.assertEqual({p.name: p.read_bytes() for p in made.iterdir()}, FILES)
+        os.rename(made, self.root / "first")
+        opener = serving(self.archive, dropped=3)
+        with self.assertRaisesRegex(PrepError, "could not download"):
+            self.fetch(opener)
         self.assertFalse((self.out / "pdf-engine").exists())
 
     def test_never_replaces_an_existing_folder(self):

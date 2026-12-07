@@ -66,6 +66,7 @@ Exit code 0 means all 9 files were verified. Any failure prints `error: ...` and
 ```powershell
 py -3 -I scripts/fetch_engines.py media --out (Join-Path $work "engines")
 Assert-NativeExit
+$engine = Join-Path $work "engines\engine"
 ```
 
 The engine lands in `engines\engine`, the folder name the app looks for next to `convertit.exe`. Without `--out`, it goes to `src-tauri\engines`, which Git ignores. This FFmpeg build is not cleared for bundling: see #10.
