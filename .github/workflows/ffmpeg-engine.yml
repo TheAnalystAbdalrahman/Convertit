@@ -1,0 +1,134 @@
+name: FFmpeg engine
+
+# Builds Convertit's FFmpeg engine from source (docs/architecture/ffmpeg-packaging.md).
+# Pull requests that change the recipe build and test it; a manual run from main also
+# publishes it as a prerelease, with its sources, for scripts/dev-media-engine-lock.json to pin.
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - scripts/build_ffmpeg.sh
+      - scripts/ffmpeg-release-key.asc
+      - .github/workflows/ffmpeg-engine.yml
+  workflow_dispatch:
+    inputs:
+      build:
+        description: Build number for this FFmpeg version (1, 2, ...); the tag is engine-ffmpeg-<version>-<build>
+        required: true
+        default: '1'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ffmpeg-engine-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  build:
+    name: Build (ubuntu-24.04, mingw-w64)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+
+      - name: Install the cross toolchain
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends mingw-w64 nasm make pkg-config zip xz-utils
+
+      - name: Build FFmpeg and LAME
+        env:
+          BUILD: ${{ github.event_name == 'workflow_dispatch' && inputs.build || '1' }}
+        run: bash scripts/build_ffmpeg.sh "$RUNNER_TEMP/engine" "$BUILD"
+
+      - name: Keep the build
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ffmpeg-engine
+          path: ${{ runner.temp }}/engine
+          if-no-files-found: error
+          retention-days: 14
+
+  test:
+    name: Smoke test (windows-2025)
+    needs: build
+    runs-on: windows-2025
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Fetch the build
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ffmpeg-engine
+          path: engine
+
+      - name: Run the engine
+        # No network protocols, and the three outputs Convertit makes read back as expected.
+        run: |
+          cd engine
+          unzip -q convertit-ffmpeg-*-win64.zip
+          bin=$(ls -d convertit-ffmpeg-*-win64)/bin
+          "$bin/ffmpeg.exe" -hide_banner -version | head -3
+          protocols=$("$bin/ffmpeg.exe" -hide_banner -protocols | sed -n '/^Input:/,$p' | grep -vE '^(Input|Output):$' | tr -d ' ' | sort -u | tr '\n' ' ')
+          echo "protocols: $protocols"
+          [ "$protocols" = "file pipe " ] || { echo "::error::unexpected protocols: $protocols"; exit 1; }
+          tone=(-f lavfi -i "sine=frequency=440:sample_rate=48000:duration=2" -ac 2)
+          "$bin/ffmpeg.exe" -hide_banner -loglevel error "${tone[@]}" -c:a libmp3lame -q:a 2 -f mp3 tone.mp3
+          "$bin/ffmpeg.exe" -hide_banner -loglevel error "${tone[@]}" -c:a aac -b:a 128k -f ipod tone.m4a
+          "$bin/ffmpeg.exe" -hide_banner -loglevel error -protocol_whitelist file -i tone.m4a -c:a pcm_s16le -f wav tone.wav
+          for file in tone.mp3 tone.m4a tone.wav; do
+            codec=$("$bin/ffprobe.exe" -v error -protocol_whitelist file -select_streams a:0 \
+              -show_entries stream=codec_name -of csv=p=0 "$file")
+            echo "$file: $codec"
+            case $file:$codec in
+              tone.mp3:mp3|tone.m4a:aac|tone.wav:pcm_s16le) ;;
+              *) echo "::error::$file has codec $codec"; exit 1 ;;
+            esac
+          done
+
+  publish:
+    name: Publish the prerelease
+    needs: test
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Fetch the build
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ffmpeg-engine
+          path: engine
+
+      - name: Create the prerelease
+        # It holds the engine, its checksum, the exact sources and recipe (the LGPL source
+        # offer) and the licence texts. gh refuses a tag that already exists.
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BUILD: ${{ inputs.build }}
+        run: |
+          cd engine
+          zip=$(ls convertit-ffmpeg-*-win64.zip)
+          version=$(sed -n 's/^FFmpeg \([0-9.]*\) .*/\1/p' BUILD-INFO.txt)
+          tag="engine-ffmpeg-$version-$BUILD"
+          [ "$zip" = "convertit-ffmpeg-$version-$BUILD-win64.zip" ] || { echo "::error::$zip does not match $tag"; exit 1; }
+          sha256sum "$zip" > "$zip.sha256"
+          {
+            echo "Convertit's FFmpeg engine: FFmpeg $version with LAME, LGPL-2.1-or-later, built from source with no network code."
+            echo "For Convertit's installer; see docs/architecture/ffmpeg-packaging.md. Not a Convertit release."
+            echo
+            echo "The source tarballs, build script and signing key here are the complete corresponding source."
+            echo
+            echo '```'
+            cat BUILD-INFO.txt
+            echo '```'
+          } > notes.md
+          gh release create "$tag" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --prerelease \
+            --title "FFmpeg engine $version (build $BUILD)" --notes-file notes.md \
+            "$zip" "$zip.sha256" BUILD-INFO.txt sources/*.tar.* sources/build_ffmpeg.sh \
+            sources/ffmpeg-release-key.asc licences/*
