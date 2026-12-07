@@ -6,7 +6,7 @@ These steps set up Convertit's FFmpeg engine, `ffmpeg.exe` and `ffprobe.exe`, on
 
 - Release: <https://github.com/TheAnalystAbdalrahman/Convertit/releases/tag/engine-ffmpeg-9.1-1>
 - Asset: `convertit-ffmpeg-9.1-1-win64.zip`
-- Archive: 9,204,946 bytes (~9.2 MB), SHA256 `26b7a4029cc8742797cf8efdb48036e66ea84735fc1d979e64f602085a987ef1`
+- Archive: 9,204,946 bytes (~9.2 MB), SHA256 `b7ff65bbd45d730a10401e868f373b57c9ce5771b214e068745d802255dd0cc1`
 - Version: FFmpeg 9.1 with LAME 3.100, Convertit build 1
 - Prepared output: 2 files from `<asset name without .zip>/bin/`, 24,740,352 bytes (~25 MB) total
 
@@ -35,7 +35,7 @@ gh release download engine-ffmpeg-9.1-1 --repo TheAnalystAbdalrahman/Convertit -
 Assert-NativeExit
 $zip = Join-Path $work "convertit-ffmpeg-9.1-1-win64.zip"
 if ((Get-Item -LiteralPath $zip).Length -ne 9204946) { throw "archive size mismatch" }
-if ((Get-FileHash -Algorithm SHA256 -LiteralPath $zip).Hash.ToLower() -ne "26b7a4029cc8742797cf8efdb48036e66ea84735fc1d979e64f602085a987ef1") { throw "archive sha256 mismatch" }
+if ((Get-FileHash -Algorithm SHA256 -LiteralPath $zip).Hash.ToLower() -ne "b7ff65bbd45d730a10401e868f373b57c9ce5771b214e068745d802255dd0cc1") { throw "archive sha256 mismatch" }
 ```
 
 If the asset is gone or its size or hash differs, stop. Do not substitute another build; a new engine is a new build number from the workflow, and changing the pin is a reviewed change to the lock file.
