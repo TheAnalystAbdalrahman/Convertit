@@ -87,6 +87,10 @@ def asset_url(lock_path):
     return f"https://github.com/{path[1]}/{path[2]}/releases/download/{path[5]}/{asset}", asset
 
 
+class ShortDownload(OSError):
+    """The transfer ended before the pinned size: retried like any other network error."""
+
+
 class _HttpsOnly(urllib.request.HTTPRedirectHandler):
     """Follows a redirect only to HTTPS on a GitHub host."""
 
@@ -122,6 +126,9 @@ def download(url, dest, limit, opener=_open):
             if written > limit:
                 raise PrepError(f"download is larger than the pinned {limit} bytes")
             out.write(chunk)
+    # A connection that closes early can end the body without an error.
+    if written < limit:
+        raise ShortDownload(f"download ended after {written} of the pinned {limit} bytes")
     return written
 
 

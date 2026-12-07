@@ -7,6 +7,7 @@ import http.client
 import io
 import json
 import os
+import shutil
 import tempfile
 import unittest
 import urllib.error
@@ -50,14 +51,18 @@ def write_lock(folder, archive, release="https://github.com/owner/tool/releases/
 
 
 class Response(io.BytesIO):
-    def __init__(self, data, url=URL, cut=None):
+    def __init__(self, data, url=URL, cut=None, quietly=False):
         super().__init__(data)
         self.url = url
-        # Drops the connection after this many bytes, as a truncated transfer does.
+        # Drops the connection after this many bytes, as a truncated transfer does: with an
+        # error, or `quietly`, as an early end of the body.
         self.cut = cut
+        self.quietly = quietly
 
     def read(self, size=-1):
         if self.cut is not None and self.tell() >= self.cut:
+            if self.quietly:
+                return b""
             raise http.client.IncompleteRead(b"", 1)
         if self.cut is not None and size is not None and size >= 0:
             size = min(size, self.cut - self.tell())
@@ -67,7 +72,7 @@ class Response(io.BytesIO):
         return self.url
 
 
-def serving(data, url=URL, failures=0, dropped=0):
+def serving(data, url=URL, failures=0, dropped=0, quietly=False):
     """An opener that fails to connect `failures` times, then drops `dropped` transfers
     halfway, then serves `data` as if from `url`."""
     calls = []
@@ -77,7 +82,7 @@ def serving(data, url=URL, failures=0, dropped=0):
         if len(calls) <= failures:
             raise urllib.error.URLError("network is down")
         if len(calls) <= failures + dropped:
-            return Response(data, url, cut=len(data) // 2)
+            return Response(data, url, cut=len(data) // 2, quietly=quietly)
         return Response(data, url)
 
     opener.calls = calls
@@ -120,6 +125,10 @@ class DownloadTests(unittest.TestCase):
     def test_writes_exactly_what_was_served(self):
         self.assertEqual(fetch_engines.download(URL, self.dest, 10, serving(b"0123456789")), 10)
         self.assertEqual(self.dest.read_bytes(), b"0123456789")
+
+    def test_a_short_body_is_a_network_error(self):
+        with self.assertRaisesRegex(fetch_engines.ShortDownload, "after 9 of the pinned 10 bytes"):
+            fetch_engines.download(URL, self.dest, 10, serving(b"012345678"))
 
     def test_stops_past_the_pinned_size(self):
         with self.assertRaisesRegex(PrepError, "larger than the pinned 9 bytes"):
@@ -195,15 +204,18 @@ class FetchTests(unittest.TestCase):
         self.assertFalse((self.out / "pdf-engine").exists())
 
     def test_retries_a_transfer_that_drops_midway(self):
-        opener = serving(self.archive, dropped=2)
-        made = self.fetch(opener)
-        self.assertEqual(len(opener.calls), 3)
-        self.assertEqual({p.name: p.read_bytes() for p in made.iterdir()}, FILES)
-        os.rename(made, self.root / "first")
-        opener = serving(self.archive, dropped=3)
-        with self.assertRaisesRegex(PrepError, "could not download"):
-            self.fetch(opener)
-        self.assertFalse((self.out / "pdf-engine").exists())
+        for quietly in (False, True):
+            with self.subTest(quietly=quietly):
+                opener = serving(self.archive, dropped=2, quietly=quietly)
+                made = self.fetch(opener)
+                self.assertEqual(len(opener.calls), 3)
+                self.assertEqual({p.name: p.read_bytes() for p in made.iterdir()}, FILES)
+                shutil.rmtree(made)
+                opener = serving(self.archive, dropped=3, quietly=quietly)
+                with self.assertRaisesRegex(PrepError, "could not download"):
+                    self.fetch(opener)
+                self.assertEqual(len(opener.calls), 3)
+                self.assertFalse((self.out / "pdf-engine").exists())
 
     def test_never_replaces_an_existing_folder(self):
         (self.out / "pdf-engine").mkdir()
