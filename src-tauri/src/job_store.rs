@@ -163,7 +163,8 @@ pub struct Details {
 /// supported, an image format and quality, stored as an object, or a merge of several
 /// files (#30), stored as `"merge"`, or a part cut out of a file (#31), stored as an
 /// object with `part` and `cut`, or pages copied out of a PDF (#26), stored as an object
-/// with `pdfPages`, or a PDF made smaller (#22), stored as `"pdfOptimize"`.
+/// with `pdfPages`, or a PDF made smaller (#22), stored as `"pdfOptimize"`, or a PDF's
+/// pages changed (#128), stored as an object with `pdfEdit`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum JobPreset {
@@ -173,6 +174,14 @@ pub enum JobPreset {
     Cut(CutPreset),
     PdfPages(PdfPagesPreset),
     Optimize(OptimizePreset),
+    PdfEdit(PdfEditPreset),
+}
+
+/// A change to a PDF's pages; the pages, as typed, are the job's one `pages` entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PdfEditPreset {
+    pub pdf_edit: crate::pdf_edit::PageEdit,
 }
 
 /// A lossless rewrite that makes a PDF smaller (#22), stored as `"pdfOptimize"`.
@@ -226,7 +235,8 @@ pub struct JobRecord {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub also: Vec<Fingerprint>,
     /// The pages a PDF merge takes from each file, `source` first, as typed: blank is every
-    /// page. Empty when every page of every file is merged, and for other jobs.
+    /// page. Empty when every page of every file is merged. For a change to a PDF's pages,
+    /// the one page list it changes. Empty for other jobs.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pages: Vec<String>,
     pub preset: JobPreset,
@@ -401,6 +411,16 @@ impl JobStore {
             JobPreset::Merge(MergePreset::Merge),
             None,
         )
+    }
+
+    /// Records a new queued job that takes `pages` of `source`, and returns its ID.
+    pub fn queue_pages(
+        &mut self,
+        source: Fingerprint,
+        pages: Vec<String>,
+        preset: JobPreset,
+    ) -> Result<String, JobError> {
+        self.queue_job(source, Vec::new(), pages, preset, None)
     }
 
     fn queue_job(
@@ -849,6 +869,41 @@ mod tests {
                 "{refused}"
             );
         }
+    }
+
+    #[test]
+    fn page_edits_keep_their_pages_and_stay_apart_from_other_presets() {
+        use crate::pdf_edit::{PageEdit, Turn};
+        let rotate = JobPreset::PdfEdit(PdfEditPreset {
+            pdf_edit: PageEdit::Rotate(Turn::Half),
+        });
+        let text = serde_json::to_string(&rotate).unwrap();
+        assert_eq!(text, r#"{"pdfEdit":{"rotate":180}}"#);
+        assert_eq!(serde_json::from_str::<JobPreset>(&text).unwrap(), rotate);
+        for refused in [
+            r#"{"pdfEdit":{"rotate":45}}"#,
+            r#"{"pdfEdit":{"rotate":90},"pdfPages":{"first":1,"last":3}}"#,
+            r#"{"pdfEdit":"rotate"}"#,
+        ] {
+            assert!(
+                serde_json::from_str::<JobPreset>(refused).is_err(),
+                "{refused}"
+            );
+        }
+
+        let dir = Dir::new();
+        let (mut store, _) = dir.store();
+        let source = dir.source("a.pdf", "a");
+        let id = store
+            .queue_pages(source.clone(), vec!["3-1, 5".into()], rotate)
+            .unwrap();
+        drop(store);
+        let (store, _) = dir.store();
+        let job = store.get(&id).unwrap();
+        assert_eq!(job.preset, rotate);
+        assert_eq!(job.source, source);
+        assert!(job.also.is_empty());
+        assert_eq!(job.pages, ["3-1, 5"]);
     }
 
     #[test]

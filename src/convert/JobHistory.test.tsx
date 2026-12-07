@@ -214,4 +214,6 @@ test('image jobs name their format and quality', () => {
   assert.strictEqual(describeJob(cut), 'Split 0:00 to 0:01, accurate, MP3 · Saved to clip 0m00s-0m01s.mp3');
   const pages = job({ name: 'report.pdf', preset: { pdfPages: { first: 2, last: 3 } }, output: 'report pages 2-3.pdf' });
   assert.strictEqual(describeJob(pages), 'Pages 2-3 · Saved to report pages 2-3.pdf');
+  const rotated = job({ name: 'report.pdf', preset: { pdfEdit: { rotate: 90 } }, output: 'report rotated.pdf' });
+  assert.strictEqual(describeJob(rotated), 'Rotate pages 90° · Saved to report rotated.pdf');
 });
