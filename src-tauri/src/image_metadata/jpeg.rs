@@ -123,8 +123,9 @@ pub(crate) fn parse(bytes: &[u8]) -> Result<Jpeg, Unreadable> {
     }
 }
 
-/// Where the coded data of a scan, from `at`, ends: at the next marker, an 0xFF byte
-/// followed by neither a stuffed zero nor a restart marker.
+/// Where the coded data of a scan, from `at`, ends: at the next marker, a run of 0xFF
+/// bytes followed by neither a stuffed zero nor a restart marker. As in libjpeg, the extra
+/// 0xFF bytes of a run are fill, also before a stuffed zero or a restart marker.
 fn coded_end(bytes: &[u8], mut at: usize) -> Result<usize, Unreadable> {
     loop {
         let next = bytes[at..]
@@ -132,9 +133,13 @@ fn coded_end(bytes: &[u8], mut at: usize) -> Result<usize, Unreadable> {
             .position(|&byte| byte == 0xFF)
             .ok_or(Unreadable)?;
         let found = at + next;
-        match bytes.get(found + 1) {
+        let mut after = found + 1;
+        while bytes.get(after) == Some(&0xFF) {
+            after += 1;
+        }
+        match bytes.get(after) {
             None => return Err(Unreadable),
-            Some(0x00 | 0xD0..=0xD7) => at = found + 2,
+            Some(0x00 | 0xD0..=0xD7) => at = after + 1,
             Some(_) => return Ok(found),
         }
     }
@@ -247,6 +252,9 @@ pub(crate) fn header_exif(bytes: &[u8]) -> impl Iterator<Item = Range<usize>> + 
     };
     std::iter::from_fn(move || {
         loop {
+            while bytes.get(at..at + 2) == Some(&[0xFF, 0xFF]) {
+                at += 1; // Fill bytes before a marker.
+            }
             let Some(&[0xFF, marker, high, low]) = bytes.get(at..at + 4) else {
                 return None;
             };
@@ -516,6 +524,37 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn fill_bytes_in_coded_data_are_part_of_the_scan() {
+        let bytes = fixture("restarts.jpg");
+        let scan = parse(&bytes)
+            .unwrap()
+            .parts
+            .into_iter()
+            .find(|part| !part.body.is_empty() && bytes[part.body.start - 3] == 0xDA)
+            .unwrap();
+        let coded = &bytes[scan.body.end..scan.range.end];
+        // Fill before a restart marker, and before a stuffed zero, as libjpeg reads them.
+        for follows in [0xD0..=0xD7, 0x00..=0x00] {
+            let at = scan.body.end
+                + coded
+                    .windows(2)
+                    .position(|pair| pair[0] == 0xFF && follows.contains(&pair[1]))
+                    .unwrap();
+            let mut filled = bytes.clone();
+            filled.insert(at, 0xFF);
+            let jpeg = parse(&filled).unwrap();
+            assert_contiguous(&filled, &jpeg);
+            let scans = jpeg
+                .parts
+                .iter()
+                .filter(|part| !part.body.is_empty() && filled[part.body.start - 3] == 0xDA);
+            assert_eq!(scans.count(), 1);
+            let image = image::load_from_memory(&filled).unwrap();
+            assert_eq!(image, image::load_from_memory(&bytes).unwrap());
+        }
+    }
+
+    #[test]
     fn the_fixture_photo_has_a_camera_and_a_location() {
         assert_eq!(
             inspect(&fixture("orientation-6.jpg")),
@@ -576,8 +615,11 @@ pub(crate) mod tests {
             };
             let thumb = thumbnail(&phone(big_endian, Some(located(big_endian)), None));
             assert!(check(&thumb));
-            // A thumbnail cut short is read as far as it goes.
+            // A thumbnail cut short is read as far as it goes, past fill bytes.
             assert!(check(&thumb[..thumb.len() - 2]));
+            let mut filled = thumb.clone();
+            filled.insert(2, 0xFF);
+            assert!(check(&filled));
             assert!(!check(&thumbnail(&phone(big_endian, None, None))));
             assert!(check(&thumbnail(b"not tiff")));
             // EXIF in a thumbnail's own thumbnail is not read, and counts.
