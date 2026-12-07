@@ -115,7 +115,7 @@ fn open_plain(path: &Path) -> Result<File, HashError> {
 
 /// Checks the path again as the picker did: on a local drive, below no linked folder. A
 /// folder may have been swapped for a junction since the files were chosen.
-fn still_local(path: &Path) -> Result<(), HashError> {
+pub(crate) fn still_local(path: &Path) -> Result<(), HashError> {
     let checked =
         inputs::classify_any_file(&[path.to_path_buf()]).map_err(|_| HashError::Unreadable)?;
     let skipped = &checked.skipped;

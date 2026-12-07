@@ -457,15 +457,18 @@ fn unchanged(file: &Found) -> bool {
 
 /// Whether `path`, or any folder above it, is now a system file or folder, as
 /// [`scannable`] judges a chosen folder. A drive's root folder is marked as system; it
-/// doesn't count.
+/// doesn't count. Looked at from the drive down, and only once [`checksum::still_local`]
+/// has found every folder above `path` to be a plain local folder, so no link is followed.
 fn now_system(path: &Path) -> bool {
+    let mut chain: Vec<&Path> = path
+        .ancestors()
+        .filter(|above| above.parent().is_some())
+        .collect();
+    chain.reverse();
     in_windows_folder(path)
-        || path
-            .ancestors()
-            .filter(|above| above.parent().is_some())
-            .any(|above| {
-                fs::symlink_metadata(above).is_ok_and(|meta| attributes(&meta) & SYSTEM != 0)
-            })
+        || chain.into_iter().any(|above| {
+            fs::symlink_metadata(above).is_ok_and(|meta| attributes(&meta) & SYSTEM != 0)
+        })
 }
 
 /// Groups `found` by size, then by SHA-256, reading only files that share a size with
@@ -506,19 +509,24 @@ fn compare(
                 last = Instant::now();
                 send(ScanUpdate::Progress { done_bytes: done });
             }
+            // Every folder above the file is checked for links from the drive down before
+            // anything at or below one of them is looked at.
+            let checked = checksum::still_local(&file.path);
             // Marked as system since it was listed: left alone, unread.
-            if now_system(&file.path) {
+            if checked.is_ok() && now_system(&file.path) {
                 skipped.system += 1;
                 done += size;
                 continue;
             }
-            let result = checksum::hash_file(&file.path, cancelled, &mut |read| {
-                if last.elapsed() >= PROGRESS_EVERY {
-                    last = Instant::now();
-                    send(ScanUpdate::Progress {
-                        done_bytes: done + read.min(size),
-                    });
-                }
+            let result = checked.and_then(|()| {
+                checksum::hash_file(&file.path, cancelled, &mut |read| {
+                    if last.elapsed() >= PROGRESS_EVERY {
+                        last = Instant::now();
+                        send(ScanUpdate::Progress {
+                            done_bytes: done + read.min(size),
+                        });
+                    }
+                })
             });
             done += size;
             match result {
@@ -1272,16 +1280,18 @@ mod tests {
         }
     }
 
-    /// A folder above listed files swapped for a junction after listing: no file is opened
-    /// through it, as the link is found before any file below it is opened.
+    /// A folder above listed files swapped for a junction after listing: nothing is opened
+    /// or looked at through it, as the link is found before anything below it. The files
+    /// it leads to are marked as system, which would be counted if they were looked at.
     #[test]
     fn a_folder_above_listed_files_swapped_for_a_junction_is_not_followed() {
         let tmp = TempDir::new("swap-before-read");
         let elsewhere = TempDir::new("swap-before-read-target");
         tmp.file(r"sub\a.txt", "hello");
         tmp.file(r"sub\b.txt", "hello");
-        elsewhere.file("a.txt", "hello");
-        elsewhere.file("b.txt", "hello");
+        for name in ["a.txt", "b.txt"] {
+            set_attributes(&elsewhere.file(name, "hello"), SYSTEM);
+        }
         let mut skipped = Skipped::default();
         let found = list(
             std::slice::from_ref(&tmp.0),
@@ -1304,6 +1314,7 @@ mod tests {
         .unwrap();
         assert!(groups.is_empty(), "{groups:?}");
         assert_eq!(skipped.links, 2);
+        assert_eq!(skipped.system, 0);
     }
 
     /// Of two hard links to one file, the one that can be read stands for it: the first
