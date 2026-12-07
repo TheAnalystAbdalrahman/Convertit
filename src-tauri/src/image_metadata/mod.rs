@@ -11,6 +11,7 @@ use serde::Serialize;
 pub mod jpeg;
 pub mod png;
 pub mod tiff;
+pub mod webp;
 
 /// What a photo's metadata holds, as the tool shows it before removing anything.
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize)]
