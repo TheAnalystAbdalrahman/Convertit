@@ -127,6 +127,7 @@ tar -xJf "$out/sources/ffmpeg-$FFMPEG_VERSION.tar.xz" -C "$work"
   make -j"$jobs"
   # The notices of compiled code under other terms, such as the IJG's; any GPL code stops here.
   python3 "$scripts/ffmpeg_notices.py" . "$out/licences/FFmpeg-NOTICES.txt"
+  echo DEBUG-ASM; ls libavutil/x86/ | head -40; for f in libavutil/x86/*.d; do echo "== $f"; cat -A "$f"; done | head -60; echo DEBUG-END
   mkdir -p "$work/$name/bin"
   for program in ffmpeg ffprobe; do
     $HOST-strip -o "$work/$name/bin/$program.exe" "$program.exe"
