@@ -422,14 +422,23 @@ mod tests {
     impl TempDir {
         fn new(name: &str) -> Self {
             static NEXT: AtomicUsize = AtomicUsize::new(0);
-            let dir = std::env::temp_dir().join(format!(
-                "convertit-checksum-{name}-{}-{}",
-                std::process::id(),
-                NEXT.fetch_add(1, Ordering::Relaxed)
-            ));
-            let _ = fs::remove_dir_all(&dir);
-            fs::create_dir(&dir).expect("create temp dir");
-            Self(dir)
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |elapsed| elapsed.as_nanos());
+            for _ in 0..64 {
+                let dir = std::env::temp_dir().join(format!(
+                    "convertit-checksum-{name}-{}-{nanos}-{}",
+                    std::process::id(),
+                    NEXT.fetch_add(1, Ordering::Relaxed)
+                ));
+                // create_dir fails if the folder exists, so an existing folder is never adopted.
+                match fs::create_dir(&dir) {
+                    Ok(()) => return Self(dir),
+                    Err(error) if error.kind() == ErrorKind::AlreadyExists => continue,
+                    Err(error) => panic!("create temp dir: {error}"),
+                }
+            }
+            panic!("no unused temp dir name");
         }
 
         fn file(&self, name: &str, content: &[u8]) -> PathBuf {
