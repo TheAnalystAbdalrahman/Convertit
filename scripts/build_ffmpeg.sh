@@ -117,7 +117,8 @@ tar -xJf "$out/sources/ffmpeg-$FFMPEG_VERSION.tar.xz" -C "$work"
   # configure silently drops a name it does not know, and enables what the listed components
   # need, so the enabled components must be exactly the list and the dependencies named above.
   expected=$(components "${configure[@]}" "${implied[@]}")
-  enabled=$(sed -nE 's/^#define (CONFIG_[A-Z0-9_]+_(PROTOCOL|INDEV|OUTDEV|DEMUXER|MUXER|DECODER|ENCODER|HWACCEL|PARSER|BSF|FILTER)) 1$//p'     config_components.h | sort -u)
+  enabled=$(sed -nE 's/^#define (CONFIG_[A-Z0-9_]+_(PROTOCOL|INDEV|OUTDEV|DEMUXER|MUXER|DECODER|ENCODER|HWACCEL|PARSER|BSF|FILTER)) 1$/\1/p' \
+    config_components.h | sort -u)
   if [[ $enabled != "$expected" ]]; then
     echo "configure's components differ from the list (<: listed but off, >: on but not listed):" >&2
     diff <(echo "$expected") <(echo "$enabled") >&2 || true
