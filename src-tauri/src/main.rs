@@ -15,6 +15,7 @@ mod batch;
 mod checksum;
 mod checksum_list;
 mod convert_job;
+mod duplicates;
 mod engine_locator;
 mod engine_process;
 mod free_space;
@@ -1722,6 +1723,7 @@ fn main() -> Result<(), tauri::Error> {
         .manage(InputSelection::default())
         .manage(rename_session::RenameSelection::default())
         .manage(checksum::ChecksumState::default())
+        .manage(duplicates::DuplicateState::default())
         .manage(media_inspect::EngineCache::default())
         .manage(pdf_engine::PdfEngineCache::default())
         .manage(convert_job::ActiveJob::default())
@@ -1792,6 +1794,9 @@ fn main() -> Result<(), tauri::Error> {
             checksum::compute_checksums,
             checksum::cancel_checksums,
             checksum::export_checksums,
+            duplicates::choose_duplicate_folders,
+            duplicates::scan_duplicates,
+            duplicates::cancel_duplicates,
             inspect_inputs,
             start_conversion,
             start_merge,

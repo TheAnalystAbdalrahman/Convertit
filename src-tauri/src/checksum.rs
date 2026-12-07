@@ -50,7 +50,7 @@ pub enum HashError {
 }
 
 impl HashError {
-    fn message(&self) -> &'static str {
+    pub(crate) fn message(&self) -> &'static str {
         match self {
             Self::Cancelled => "Stopped before this file was finished.",
             Self::OnlineOnly => {
@@ -230,7 +230,7 @@ impl ChecksumState {
 }
 
 /// Clears a flag however the command ends.
-struct Flag<'a>(&'a AtomicBool);
+pub(crate) struct Flag<'a>(&'a AtomicBool);
 
 impl Drop for Flag<'_> {
     fn drop(&mut self) {
@@ -238,7 +238,7 @@ impl Drop for Flag<'_> {
     }
 }
 
-fn claim(flag: &AtomicBool) -> Option<Flag<'_>> {
+pub(crate) fn claim(flag: &AtomicBool) -> Option<Flag<'_>> {
     flag.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
         .ok()
         .map(|_| Flag(flag))
