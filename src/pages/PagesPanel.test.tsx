@@ -248,3 +248,54 @@ test('a new selection goes back to its first file while a change keeps running',
   send({ kind: 'finished', name: 'b rotated.pdf' });
   assert.equal(status(), 'Saved b rotated.pdf next to the original.');
 });
+
+test('events from an earlier change are ignored', async () => {
+  respond(1);
+  render();
+  await act(async () => button('Rotate pages')!.click());
+  const first = sent!;
+  send({ kind: 'finished', name: 'report rotated.pdf' });
+  respond(2);
+  await act(async () => button('Rotate pages')!.click());
+  assert.notEqual(sent, first);
+  act(() => first({ kind: 'failed', message: 'Old news.', cleaned: true }));
+  assert.equal(status(), 'Reading the PDF…');
+  send({ kind: 'finished', name: 'report rotated (2).pdf' });
+  await act(async () => button('Show in folder')!.click());
+  assert.deepEqual(invoke.mock.calls.at(-1), ['show_conversion_output', { job: 2 }]);
+});
+
+test('Cancel waits for the job ID, and a change that ends first still shows its folder', async () => {
+  let claim!: (job: number) => void;
+  respond(new Promise<number>((resolve) => (claim = resolve)));
+  render();
+  await act(async () => button('Rotate pages')!.click());
+  assert.isTrue(button('Cancel')!.disabled);
+  send({ kind: 'finished', name: 'report rotated.pdf' });
+  assert.equal(status(), 'Saved report rotated.pdf next to the original.');
+  // No job ID yet, so nothing to show.
+  assert.isNull(button('Show in folder') ?? null);
+  await act(async () => claim(3));
+  assert.isNull(button('Cancel') ?? null);
+  await act(async () => button('Show in folder')!.click());
+  assert.deepEqual(invoke.mock.calls.at(-1), ['show_conversion_output', { job: 3 }]);
+});
+
+test('a change that ends while Cancel is pending says how it ended', async () => {
+  respond(4);
+  render();
+  await act(async () => button('Rotate pages')!.click());
+  let answer!: (done: boolean) => void;
+  invoke.mockImplementationOnce(() => new Promise<boolean>((resolve) => (answer = resolve)));
+  await act(async () => button('Cancel')!.click());
+  assert.equal(status(), 'Cancelling…');
+  assert.isTrue(button('Cancelling…')!.disabled);
+  send({ kind: 'cancelled', cleaned: true });
+  await act(async () => answer(true));
+  assert.equal(status(), 'Cancelled. No new PDF was kept.');
+  assert.isFalse(button('Rotate pages')!.disabled);
+
+  // The next change can be cancelled again.
+  await act(async () => button('Rotate pages')!.click());
+  assert.equal(button('Cancel')!.textContent, 'Cancel');
+});

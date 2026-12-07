@@ -2,7 +2,7 @@
  * `pdf_edit` checks it, and how a running change reads. Rust checks the pages again before
  * it writes anything. */
 import type { ConvertEvent } from '../convert/job';
-import { isBlank, readPages } from '../merge/pages';
+import { isBlank, MAX_PAGES_TEXT, readPages, trim } from '../merge/pages';
 
 export type PageAction = 'rotate' | 'delete' | 'extract';
 /** A clockwise turn in degrees; 270 turns a quarter counterclockwise. */
@@ -46,7 +46,7 @@ function distinctPages(text: string): number {
   const spans = text.split(',').map((part) => {
     const dash = part.indexOf('-');
     const ends = (dash === -1 ? [part] : [part.slice(0, dash), part.slice(dash + 1)]).map((end) =>
-      Number(end.trim()),
+      Number(trim(end)),
     );
     const [first, last = first] = ends;
     return [Math.min(first, last), Math.max(first, last)];
@@ -64,10 +64,14 @@ function distinctPages(text: string): number {
 
 /** How many pages the new PDF will hold, or why the pages typed cannot be used. */
 export function planPages(action: PageAction, text: string, pages: number): { pages: number } | { error: string } {
+  // In Rust's order: a list too long, blank pages to delete or extract, a PDF with no pages,
+  // then the pages themselves.
+  if (new TextEncoder().encode(text).length > MAX_PAGES_TEXT) return { error: 'This page list is too long.' };
+  if (action !== 'rotate' && isBlank(text)) return { error: `Type the pages to ${action}.` };
+  if (pages === 0) return { error: 'This PDF has no pages.' };
   const read = readPages(text, pages);
   if ('error' in read) return read;
   if (action === 'rotate') return { pages };
-  if (isBlank(text)) return { error: `Type the pages to ${action}.` };
   if (action === 'extract') return { pages: read.count };
   const left = pages - distinctPages(text);
   return left === 0 ? { error: 'A PDF needs at least one page, so not every page can be deleted.' } : { pages: left };

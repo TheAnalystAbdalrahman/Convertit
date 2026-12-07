@@ -43,6 +43,29 @@ test('deleting or extracting needs pages, and refuses pages that are not there',
   assert.deepEqual(planPages('extract', '2', 1), { error: 'There is no page 2: this PDF has 1 page.' });
 });
 
+test('pages are read with white space as Rust reads it', () => {
+  // U+0085 is white space to Rust's trim but not to JavaScript's.
+  assert.deepEqual(planPages('delete', '1-3', 3), {
+    error: 'A PDF needs at least one page, so not every page can be deleted.',
+  });
+  assert.deepEqual(planPages('delete', '1, 2', 3), { pages: 1 });
+  assert.deepEqual(planPages('extract', '', 3), { error: 'Type the pages to extract.' });
+});
+
+test('checks come in the order Rust makes them', () => {
+  const long = ' '.repeat(1001);
+  assert.deepEqual(planPages('delete', long, 9), { error: 'This page list is too long.' });
+  assert.deepEqual(planPages('rotate', long, 9), { error: 'This page list is too long.' });
+  // A list of 1,000 bytes is not too long, though 1,000 characters of two bytes are.
+  assert.deepEqual(planPages('extract', ','.repeat(999) + '1', 9), {
+    error: 'Type pages as numbers and ranges separated by commas, such as 1-3, 5.',
+  });
+  assert.deepEqual(planPages('rotate', 'é'.repeat(501), 9), { error: 'This page list is too long.' });
+  assert.deepEqual(planPages('delete', '', 0), { error: 'Type the pages to delete.' });
+  assert.deepEqual(planPages('rotate', '', 0), { error: 'This PDF has no pages.' });
+  assert.deepEqual(planPages('extract', '2', 0), { error: 'This PDF has no pages.' });
+});
+
 test('the new PDF is named as Rust names it', () => {
   assert.equal(outputName('report.pdf', 'rotate'), 'report rotated.pdf');
   assert.equal(outputName('scan.final.PDF', 'delete'), 'scan.final pages deleted.pdf');
