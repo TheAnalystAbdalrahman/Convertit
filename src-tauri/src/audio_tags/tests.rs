@@ -326,4 +326,26 @@ fn mp3_frames_are_measured_from_their_headers() {
         assert_eq!(mp3_frame(&header), None, "{header:02X?}");
     }
     assert_eq!(mp3_frame(&[0xFF, 0xFB]), None);
+    assert_eq!(mp3_frame(&[0xFF, 0xFB, 0x90]), None);
+    // Version and sample rate stay apart: MPEG-1 at 32 kHz is not MPEG-1 at 44.1 kHz,
+    // nor MPEG-2 at 16 kHz.
+    let kind = |header: [u8; 4]| mp3_frame(&header).map(|f| f.1);
+    assert_ne!(kind([0xFF, 0xFB, 0x90, 0]), kind([0xFF, 0xFB, 0x98, 0]));
+    assert_ne!(kind([0xFF, 0xFB, 0x98, 0]), kind([0xFF, 0xF3, 0x48, 0]));
+}
+
+#[test]
+fn an_mp3_with_padding_before_its_audio_is_read() {
+    let dir = TempDir::new("tags-padding");
+    // 4 KiB of zeros between the ID3v2 tag and the first frame, as some taggers leave.
+    let mp3 = fs::read(fixture("v24.mp3")).unwrap();
+    let tag_end = 10
+        + mp3[6..10]
+            .iter()
+            .fold(0usize, |size, byte| (size << 7) | usize::from(*byte));
+    let mut padded = mp3[..tag_end].to_vec();
+    padded.extend(std::iter::repeat_n(0, 4096));
+    padded.extend(&mp3[tag_end..]);
+    let tags = read_tags(&write(&dir, "padded.mp3", &padded)).unwrap();
+    assert_eq!(tags.title.as_deref(), Some("Song ü 音"));
 }

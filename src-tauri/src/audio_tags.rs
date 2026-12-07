@@ -132,12 +132,15 @@ pub fn read_tags(path: &Path) -> Result<Tags, TagError> {
     // lofty's limits apply to the thread that reads.
     lofty::config::apply_global_options(GlobalOptions::new().allocation_limit(TAG_LIMIT));
     // From the content alone: a path would let lofty fall back on the extension.
+    let mut options = ParseOptions::new();
+    options.read_properties(false);
+    options.parsing_mode(ParsingMode::BestAttempt);
+    if named == AudioFormat::Mp3 {
+        // As far as check_mp3 looked for the audio.
+        options.max_junk_bytes(MP3_SCAN);
+    }
     let probe = Probe::new(BufReader::new(file))
-        .options(
-            ParseOptions::new()
-                .read_properties(false)
-                .parsing_mode(ParsingMode::BestAttempt),
-        )
+        .options(options)
         .guess_file_type()
         .map_err(|_| TagError::Unreadable)?;
     let found = probe.file_type().ok_or(TagError::NotItsType)?;
@@ -211,7 +214,7 @@ fn check_mp3(file: &mut File) -> Result<(), TagError> {
 /// The length of the MPEG Layer III frame whose header starts `bytes`, and its version and
 /// sample rate bits, which the next frame shares.
 fn mp3_frame(bytes: &[u8]) -> Option<(usize, u8)> {
-    let [sync, b1, b2, ..] = *bytes else {
+    let [sync, b1, b2, _, ..] = *bytes else {
         return None;
     };
     // Frame sync, then Layer III.
@@ -236,7 +239,7 @@ fn mp3_frame(bytes: &[u8]) -> Option<(usize, u8)> {
     };
     let padding = u32::from((b2 >> 1) & 1);
     let length = usize::try_from(factor * kbps / rate + padding).ok()?;
-    Some((length, (b1 & 0x18) | (b2 & 0x0C)))
+    Some((length, (b1 & 0x18) | ((b2 & 0x0C) >> 2)))
 }
 
 fn empty(format: AudioFormat) -> Tags {
