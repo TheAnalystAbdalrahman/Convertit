@@ -338,13 +338,8 @@ async fn choose_input_files(
 enum InspectUpdate {
     Started {
         count: usize,
-        engine_version: String,
         /// Which selection these results describe; Start sends it back.
         generation: u64,
-    },
-    /// The engine is missing or failed verification; no file was inspected.
-    EngineUnavailable {
-        message: String,
     },
     /// One file: `summary` for media, `image` for an image, `pdf` for a PDF, or `error`.
     File {
@@ -379,16 +374,8 @@ async fn inspect_inputs(
             let _ = channel.send(InspectUpdate::Superseded);
             return Ok(());
         };
-        let engine = match app.state::<media_inspect::EngineCache>().get() {
-            Ok(engine) => engine,
-            Err(message) => {
-                let _ = channel.send(InspectUpdate::EngineUnavailable { message });
-                return Ok(());
-            }
-        };
         let _ = channel.send(InspectUpdate::Started {
             count: paths.len(),
-            engine_version: engine.version.clone(),
             generation,
         });
         for (index, path) in paths.iter().enumerate() {
@@ -396,52 +383,12 @@ async fn inspect_inputs(
                 let _ = channel.send(InspectUpdate::Superseded);
                 return Ok(());
             }
-            let failed = |error: String| InspectUpdate::File {
+            let update = inspect_one(
                 index,
-                summary: None,
-                image: None,
-                pdf: None,
-                error: Some(error),
-            };
-            let update = if inputs::has_image_extension(path) {
-                match image_convert::inspect(path) {
-                    Ok(image) => InspectUpdate::File {
-                        index,
-                        summary: None,
-                        image: Some(image),
-                        pdf: None,
-                        error: None,
-                    },
-                    Err(error) => failed(error.to_string()),
-                }
-            } else if inputs::has_pdf_extension(path) {
-                // The engine is found on the first PDF; a failure is retried on the next one.
-                let read = app
-                    .state::<pdf_engine::PdfEngineCache>()
-                    .get()
-                    .and_then(|qpdf| pdf_info::page_count(&qpdf, path).map_err(|e| e.to_string()));
-                match read {
-                    Ok(pdf) => InspectUpdate::File {
-                        index,
-                        summary: None,
-                        image: None,
-                        pdf: Some(pdf),
-                        error: None,
-                    },
-                    Err(error) => failed(error),
-                }
-            } else {
-                match media_inspect::inspect_file(&engine, path) {
-                    Ok(info) => InspectUpdate::File {
-                        index,
-                        summary: Some((&info).into()),
-                        image: None,
-                        pdf: None,
-                        error: None,
-                    },
-                    Err(error) => failed(error),
-                }
-            };
+                path,
+                &|| app.state::<media_inspect::EngineCache>().get(),
+                &|| app.state::<pdf_engine::PdfEngineCache>().get(),
+            );
             let _ = channel.send(update);
         }
         let _ = channel.send(InspectUpdate::Done);
@@ -450,6 +397,61 @@ async fn inspect_inputs(
     .await
     .map_err(|_| "The files could not be inspected.".to_string())?
     .map_err(str::to_string)
+}
+
+/// Inspects one chosen file. Each engine is fetched only for a file that needs it, so
+/// images and PDFs are read even where FFmpeg is missing, as in an installer without it.
+fn inspect_one(
+    index: usize,
+    path: &std::path::Path,
+    media_engine: &dyn Fn() -> Result<engine_locator::Engine, String>,
+    pdf_engine: &dyn Fn() -> Result<pdf_engine::PdfEngine, String>,
+) -> InspectUpdate {
+    let failed = |error: String| InspectUpdate::File {
+        index,
+        summary: None,
+        image: None,
+        pdf: None,
+        error: Some(error),
+    };
+    if inputs::has_image_extension(path) {
+        match image_convert::inspect(path) {
+            Ok(image) => InspectUpdate::File {
+                index,
+                summary: None,
+                image: Some(image),
+                pdf: None,
+                error: None,
+            },
+            Err(error) => failed(error.to_string()),
+        }
+    } else if inputs::has_pdf_extension(path) {
+        // The engine is found on the first PDF; a failure is retried on the next one.
+        match pdf_engine()
+            .and_then(|qpdf| pdf_info::page_count(&qpdf, path).map_err(|e| e.to_string()))
+        {
+            Ok(pdf) => InspectUpdate::File {
+                index,
+                summary: None,
+                image: None,
+                pdf: Some(pdf),
+                error: None,
+            },
+            Err(error) => failed(error),
+        }
+    } else {
+        // Likewise for FFmpeg: a missing engine fails only the media files.
+        match media_engine().and_then(|engine| media_inspect::inspect_file(&engine, path)) {
+            Ok(info) => InspectUpdate::File {
+                index,
+                summary: Some((&info).into()),
+                image: None,
+                pdf: None,
+                error: None,
+            },
+            Err(error) => failed(error),
+        }
+    }
 }
 
 /// A file's size in bytes before and after a job.
@@ -1554,6 +1556,58 @@ fn main() -> Result<(), tauri::Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn images_and_pdfs_are_inspected_without_the_media_engine() {
+        let dir =
+            std::env::temp_dir().join(format!("convertit-main-inspect-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir(&dir).unwrap();
+        let picture = dir.join("picture.png");
+        image::RgbImage::new(4, 4).save(&picture).unwrap();
+        let no_media =
+            || -> Result<engine_locator::Engine, String> { Err("FFmpeg is missing.".into()) };
+        let no_pdf = || -> Result<pdf_engine::PdfEngine, String> { Err("qpdf is missing.".into()) };
+        let media_asked = std::cell::Cell::new(0);
+        let counting_media = || {
+            media_asked.set(media_asked.get() + 1);
+            no_media()
+        };
+
+        let InspectUpdate::File {
+            index: 0,
+            image: Some(_),
+            error: None,
+            ..
+        } = inspect_one(0, &picture, &counting_media, &|| {
+            panic!("images do not need qpdf")
+        })
+        else {
+            panic!("the image was not inspected");
+        };
+        let InspectUpdate::File {
+            index: 1,
+            error: Some(error),
+            ..
+        } = inspect_one(1, &dir.join("report.pdf"), &counting_media, &no_pdf)
+        else {
+            panic!("a PDF without qpdf should fail on its own");
+        };
+        assert_eq!(error, "qpdf is missing.");
+        assert_eq!(media_asked.get(), 0, "images and PDFs must not need FFmpeg");
+
+        let InspectUpdate::File {
+            index: 2,
+            error: Some(error),
+            ..
+        } = inspect_one(2, &dir.join("talk.mp4"), &counting_media, &no_pdf)
+        else {
+            panic!("a media file without FFmpeg should fail on its own");
+        };
+        assert_eq!(error, "FFmpeg is missing.");
+        assert_eq!(media_asked.get(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn image_presets_run_without_the_media_engine() {

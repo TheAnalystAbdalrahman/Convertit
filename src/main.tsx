@@ -129,8 +129,9 @@ function InputPicker({
   const [generation, setGeneration] = useState<number | null>(null);
   const inspectRun = useRef(0);
 
-  /** Reads selection `selected` with FFprobe. Updates from an older run are ignored, and
-   * Rust refuses the run if another selection was committed first. */
+  /** Reads selection `selected`: media with FFprobe, images and PDFs without it. Updates
+   * from an older run are ignored, and Rust refuses the run if another selection was
+   * committed first. */
   function inspect(count: number, selected: number) {
     const run = ++inspectRun.current;
     setSelection(run);
@@ -144,11 +145,6 @@ function InputPicker({
     const channel = new Channel<InspectUpdate>((update) => {
       if (run !== inspectRun.current) return;
       switch (update.kind) {
-        case 'engineUnavailable':
-          setInspectStatus(`Files could not be read. ${update.message}`);
-          setReading(false);
-          setUnreadable(update.message);
-          break;
         case 'file': {
           read += 1;
           const detail: FileDetail = detailOf(update);

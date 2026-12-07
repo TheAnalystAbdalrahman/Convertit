@@ -31,8 +31,7 @@ export interface PdfSummary {
 
 /** Sent by Rust while it inspects the chosen files. Indexes follow the chosen order. */
 export type InspectUpdate =
-  | { kind: 'started'; count: number; engineVersion: string; generation: number }
-  | { kind: 'engineUnavailable'; message: string }
+  | { kind: 'started'; count: number; generation: number }
   | {
       kind: 'file';
       index: number;
