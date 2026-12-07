@@ -125,7 +125,12 @@ impl TagError {
 pub fn read_tags(path: &Path) -> Result<Tags, TagError> {
     let named = AudioFormat::from_path(path).ok_or(TagError::Unsupported)?;
     let mut file = File::open(path).map_err(|_| TagError::Unreadable)?;
-    let (format, options) = check_format(&mut file, named)?;
+    read_from(&mut file, named)
+}
+
+/// Reads the tags of `file`, whose name says it holds `named`.
+fn read_from(file: &mut File, named: AudioFormat) -> Result<Tags, TagError> {
+    let (format, options) = check_format(file, named)?;
     let file = Probe::new(BufReader::new(file))
         .options(options)
         .guess_file_type()
@@ -147,11 +152,13 @@ pub fn read_tags(path: &Path) -> Result<Tags, TagError> {
 }
 
 /// Checks that `file` holds what its name says, `named`, judged from its content alone, and
-/// gives the format it holds with the options to read it. Leaves `file` at its start.
+/// gives the format it holds with the options to read it. Reads from the start of `file`, and
+/// leaves it there.
 fn check_format(
     file: &mut File,
     named: AudioFormat,
 ) -> Result<(AudioFormat, ParseOptions), TagError> {
+    file.rewind().map_err(|_| TagError::Unreadable)?;
     if named == AudioFormat::Mp3 {
         check_mp3(file)?;
     }

@@ -36,6 +36,7 @@ fn clear_all() -> TagEdit {
         track: Change::Clear,
         year: Change::Clear,
         genre: Change::Clear,
+        cover: Change::Keep,
     }
 }
 
@@ -150,6 +151,7 @@ fn every_format_keeps_its_audio_and_reads_the_edit_back() {
             track: Change::Set(7),
             year: Change::Set(1999),
             genre: Change::Keep,
+            cover: Change::Keep,
         };
         edit(&path, format, &change).unwrap_or_else(|error| panic!("{name}: {error:?}"));
         let after = read_tags(&path).unwrap();
@@ -700,6 +702,7 @@ fn ffprobe_reads_the_edit_back() {
             track: Change::Set(7),
             year: Change::Set(1999),
             genre: set("Folk"),
+            cover: Change::Keep,
         };
         edit(&path, format, &change).unwrap();
         let tags = probe(&path).unwrap();
@@ -951,5 +954,316 @@ fn a_30_character_id3v1_comment_is_kept_whole() {
         assert_eq!(id3v1.track(), None, "no room beside the comment");
         assert_eq!(read_tags(&path).unwrap().track, track);
         assert_eq!(audio(&path, AudioFormat::Mp3), sound);
+    }
+}
+
+/// A `width` by `height` image file in `format`.
+fn image_file(dir: &TempDir, name: &str, width: u32, height: u32) -> PathBuf {
+    let path = dir.0.join(name);
+    image::RgbImage::new(width, height).save(&path).unwrap();
+    path
+}
+
+fn cover(path: &Path) -> TagEdit {
+    TagEdit {
+        cover: Change::Set(path.to_owned()),
+        ..TagEdit::default()
+    }
+}
+
+#[test]
+fn a_cover_is_set_replaced_and_removed_in_every_format() {
+    let dir = TempDir::new("tags-cover");
+    let png = image_file(&dir, "new.png", 20, 10);
+    let jpeg = image_file(&dir, "new.jpg", 12, 30);
+    for (name, format) in FIXTURES {
+        let path = copy(&dir, name, name);
+        let before = read_tags(&path).unwrap();
+        let sound = audio(&path, format);
+        edit(&path, format, &cover(&png)).unwrap_or_else(|error| panic!("{name}: {error:?}"));
+        let set = read_tags(&path).unwrap();
+        let shown = set.cover.clone().unwrap();
+        assert_eq!(shown.mime.as_deref(), Some("image/png"), "{name}");
+        assert_eq!((shown.width, shown.height), (Some(20), Some(10)), "{name}");
+        assert_eq!(
+            shown.bytes,
+            fs::metadata(&png).unwrap().len() as usize,
+            "{name}"
+        );
+        assert!(set.images >= 1, "{name}");
+        assert_eq!(set.title, before.title, "{name}");
+        // Replacing the cover does not pile up images.
+        edit(&path, format, &cover(&jpeg)).unwrap();
+        let replaced = read_tags(&path).unwrap();
+        let shown = replaced.cover.unwrap();
+        assert_eq!(shown.mime.as_deref(), Some("image/jpeg"), "{name}");
+        assert_eq!((shown.width, shown.height), (Some(12), Some(30)), "{name}");
+        assert_eq!(replaced.images, set.images, "{name}");
+        let removed = TagEdit {
+            cover: Change::Clear,
+            ..TagEdit::default()
+        };
+        edit(&path, format, &removed).unwrap();
+        let cleared = read_tags(&path).unwrap();
+        assert_eq!((cleared.cover, cleared.images), (None, 0), "{name}");
+        assert_eq!(cleared.title, before.title, "{name}");
+        assert_eq!(audio(&path, format), sound, "{name}: the audio changed");
+    }
+}
+
+/// Every image `path` holds, as lofty's generic view lists them.
+fn pictures(path: &Path) -> Vec<lofty::picture::Picture> {
+    let tagged = lofty::read_from_path(path).unwrap();
+    tagged
+        .tags()
+        .iter()
+        .flat_map(|tag| tag.pictures().iter().cloned())
+        .collect()
+}
+
+/// With a front and a back cover, a new cover replaces the front one; with only a back
+/// cover, which the reader shows as the cover, it replaces that.
+#[test]
+fn setting_the_cover_replaces_the_front_and_keeps_a_back_cover() {
+    let dir = TempDir::new("tags-back-cover");
+    let back = fs::read(image_file(&dir, "back.png", 4, 4)).unwrap();
+    let png = image_file(&dir, "new.png", 20, 10);
+    let front = image_file(&dir, "front.png", 6, 6);
+    for (name, format) in [
+        ("v24.mp3", AudioFormat::Mp3),
+        ("tone.flac", AudioFormat::Flac),
+        ("vorbis.ogg", AudioFormat::OggVorbis),
+    ] {
+        let path = copy(&dir, name, name);
+        let mut tagged = lofty::read_from_path(&path).unwrap();
+        let tag = tagged.primary_tag_mut().unwrap();
+        while !tag.pictures().is_empty() {
+            tag.remove_picture(0);
+        }
+        tag.push_picture(
+            lofty::picture::Picture::unchecked(back.clone())
+                .pic_type(lofty::picture::PictureType::CoverBack)
+                .mime_type(lofty::picture::MimeType::Png)
+                .build(),
+        );
+        tagged.save_to_path(&path, WriteOptions::default()).unwrap();
+        let only_back = fs::read(&path).unwrap();
+        assert_eq!(read_tags(&path).unwrap().images, 1, "{name}");
+        // A back cover alone is what the reader shows, so it is replaced.
+        edit(&path, format, &cover(&front)).unwrap();
+        let after = read_tags(&path).unwrap();
+        assert_eq!(after.images, 1, "{name}");
+        assert_eq!(after.cover.unwrap().width, Some(6), "{name}");
+        // Beside a front cover, the back one is kept.
+        fs::write(&path, &only_back).unwrap();
+        let mut tagged = lofty::read_from_path(&path).unwrap();
+        tagged.primary_tag_mut().unwrap().push_picture(
+            lofty::picture::Picture::unchecked(fs::read(&front).unwrap())
+                .pic_type(lofty::picture::PictureType::CoverFront)
+                .mime_type(lofty::picture::MimeType::Png)
+                .build(),
+        );
+        tagged.save_to_path(&path, WriteOptions::default()).unwrap();
+        assert_eq!(read_tags(&path).unwrap().images, 2, "{name}");
+        edit(&path, format, &cover(&png)).unwrap();
+        let after = read_tags(&path).unwrap();
+        assert_eq!(after.images, 2, "{name}");
+        assert_eq!(after.cover.unwrap().width, Some(20), "{name}");
+        let kept = pictures(&path);
+        assert!(
+            kept.iter().any(
+                |picture| picture.pic_type() == lofty::picture::PictureType::CoverBack
+                    && picture.data() == back.as_slice()
+            ),
+            "{name}"
+        );
+    }
+}
+
+/// An image in Vorbis comments keeps the width, height and colour depth it declares, even
+/// when lofty could not work them out again, as for a BMP.
+#[test]
+fn vorbis_images_keep_what_they_declare() {
+    let dir = TempDir::new("tags-declared");
+    let info = PictureInformation {
+        width: 3,
+        height: 4,
+        color_depth: 24,
+        num_colors: 0,
+    };
+    let bmp = || {
+        lofty::picture::Picture::unchecked(b"BM not really a bitmap".to_vec())
+            .pic_type(lofty::picture::PictureType::CoverFront)
+            .mime_type(lofty::picture::MimeType::Bmp)
+            .build()
+    };
+    let options = || ParseOptions::new().read_properties(false);
+    let title = TagEdit {
+        title: set("New"),
+        ..TagEdit::default()
+    };
+    let path = copy(&dir, "vorbis.ogg", "song.ogg");
+    let mut ogg = VorbisFile::read_from(&mut File::open(&path).unwrap(), options()).unwrap();
+    ogg.vorbis_comments_mut()
+        .insert_picture(bmp(), Some(info))
+        .unwrap();
+    ogg.save_to_path(&path, WriteOptions::default()).unwrap();
+    edit(&path, AudioFormat::OggVorbis, &title).unwrap();
+    let ogg = VorbisFile::read_from(&mut File::open(&path).unwrap(), options()).unwrap();
+    assert_eq!(ogg.vorbis_comments().pictures()[0].1, info);
+    assert_eq!(ogg.vorbis_comments().title().as_deref(), Some("New"));
+
+    let path = copy(&dir, "tone.opus", "song.opus");
+    let mut opus = OpusFile::read_from(&mut File::open(&path).unwrap(), options()).unwrap();
+    opus.vorbis_comments_mut()
+        .insert_picture(bmp(), Some(info))
+        .unwrap();
+    opus.save_to_path(&path, WriteOptions::default()).unwrap();
+    edit(&path, AudioFormat::Opus, &title).unwrap();
+    let opus = OpusFile::read_from(&mut File::open(&path).unwrap(), options()).unwrap();
+    assert_eq!(opus.vorbis_comments().pictures()[0].1, info);
+
+    // In FLAC, a new cover leaves the other images as they were.
+    let path = copy(&dir, "tone.flac", "song.flac");
+    let mut flac = FlacFile::read_from(&mut File::open(&path).unwrap(), options()).unwrap();
+    flac.remove_pictures();
+    let mut back = bmp();
+    back.set_pic_type(lofty::picture::PictureType::CoverBack);
+    flac.insert_picture(back, Some(info)).unwrap();
+    let front = fs::read(image_file(&dir, "front.png", 6, 6)).unwrap();
+    flac.insert_picture(
+        lofty::picture::Picture::unchecked(front)
+            .pic_type(lofty::picture::PictureType::CoverFront)
+            .mime_type(lofty::picture::MimeType::Png)
+            .build(),
+        None,
+    )
+    .unwrap();
+    flac.save_to_path(&path, WriteOptions::default()).unwrap();
+    edit(
+        &path,
+        AudioFormat::Flac,
+        &cover(&image_file(&dir, "new.png", 20, 10)),
+    )
+    .unwrap();
+    let flac = FlacFile::read_from(&mut File::open(&path).unwrap(), options()).unwrap();
+    let declared: Vec<_> = flac.pictures().iter().map(|(_, info)| *info).collect();
+    assert_eq!(declared.len(), 2);
+    assert!(declared.contains(&info));
+    assert!(
+        declared
+            .iter()
+            .any(|info| (info.width, info.height) == (20, 10))
+    );
+}
+
+#[test]
+fn a_cover_that_is_not_a_jpeg_or_png_of_10_mb_or_less_is_refused() {
+    let dir = TempDir::new("tags-bad-cover");
+    let path = copy(&dir, "v24.mp3", "song.mp3");
+    let bytes = fs::read(&path).unwrap();
+    let gif = dir.0.join("cover.gif");
+    fs::write(&gif, b"GIF89a     ;").unwrap();
+    let cut = dir.0.join("cut.png");
+    fs::write(
+        &cut,
+        &fs::read(image_file(&dir, "whole.png", 4, 4)).unwrap()[..12],
+    )
+    .unwrap();
+    let huge = dir.0.join("huge.png");
+    let mut head = fs::read(image_file(&dir, "small.png", 4, 4)).unwrap();
+    head.resize(usize::try_from(COVER_LIMIT).unwrap() + 1, 0);
+    fs::write(&huge, &head).unwrap();
+    for (image, message) in [
+        (
+            dir.0.join("missing.png"),
+            "The cover image could not be read.",
+        ),
+        (dir.0.clone(), "The cover image could not be read."),
+        (gif, "The cover must be a JPEG or PNG image."),
+        (cut, "The cover image could not be read."),
+        (huge, "The cover image is over 10 MB."),
+    ] {
+        let error = edit(&path, AudioFormat::Mp3, &cover(&image)).unwrap_err();
+        assert_eq!(error, WriteError::Value(message), "{}", image.display());
+        assert_eq!(fs::read(&path).unwrap(), bytes, "{}", image.display());
+    }
+    // Exactly 10 MB is allowed.
+    head.truncate(usize::try_from(COVER_LIMIT).unwrap());
+    let limit = dir.0.join("limit.png");
+    fs::write(&limit, &head).unwrap();
+    edit(&path, AudioFormat::Mp3, &cover(&limit)).unwrap();
+    assert_eq!(read_tags(&path).unwrap().cover.unwrap().bytes, head.len());
+}
+
+/// A copy whose tags would grow past what the reader reads is refused once written.
+#[test]
+fn a_cover_that_makes_the_tags_too_large_is_refused() {
+    let dir = TempDir::new("tags-too-large");
+    let path = copy(&dir, "v24.mp3", "song.mp3");
+    let mut tagged = lofty::read_from_path(&path).unwrap();
+    tagged.primary_tag_mut().unwrap().push_picture(
+        lofty::picture::Picture::unchecked(vec![0; 23 * 1024 * 1024])
+            .pic_type(lofty::picture::PictureType::Artist)
+            .mime_type(lofty::picture::MimeType::Png)
+            .build(),
+    );
+    tagged.save_to_path(&path, WriteOptions::default()).unwrap();
+    read_tags(&path).unwrap();
+    let mut large = fs::read(image_file(&dir, "small.png", 4, 4)).unwrap();
+    large.resize(usize::try_from(COVER_LIMIT).unwrap(), 0);
+    let image = dir.0.join("large.png");
+    fs::write(&image, &large).unwrap();
+    let error = edit(&path, AudioFormat::Mp3, &cover(&image)).unwrap_err();
+    assert_eq!(error, WriteError::TooLarge);
+}
+
+#[test]
+fn a_cover_arrives_from_the_page_as_a_path() {
+    let edit: TagEdit =
+        serde_json::from_str(r#"{"cover":{"change":"set","value":"C:/Music/front.png"}}"#).unwrap();
+    assert_eq!(edit.cover, Change::Set(PathBuf::from("C:/Music/front.png")));
+    let edit: TagEdit = serde_json::from_str(r#"{"cover":{"change":"clear"}}"#).unwrap();
+    assert_eq!(edit.cover, Change::Clear);
+}
+
+/// FFprobe, an independent reader, sees the new cover as the file's attached picture. Runs
+/// when `CONVERTIT_FFPROBE` is set.
+#[test]
+fn ffprobe_sees_the_new_cover() {
+    let Some(ffprobe) = std::env::var_os("CONVERTIT_FFPROBE") else {
+        eprintln!("skipped: CONVERTIT_FFPROBE is not set");
+        return;
+    };
+    let dir = TempDir::new("tags-ffprobe-cover");
+    let png = image_file(&dir, "new.png", 20, 10);
+    for (name, format) in [
+        ("v24.mp3", AudioFormat::Mp3),
+        ("aac.m4a", AudioFormat::M4a),
+        ("tone.flac", AudioFormat::Flac),
+    ] {
+        let path = copy(&dir, name, name);
+        edit(&path, format, &cover(&png)).unwrap();
+        let output = Command::new(&ffprobe)
+            .args([
+                "-v",
+                "error",
+                "-of",
+                "json",
+                "-show_entries",
+                "stream=codec_name:stream_disposition=attached_pic",
+            ])
+            .arg(&path)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{name}");
+        let found: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        let streams = found["streams"].as_array().unwrap();
+        let pictures: Vec<_> = streams
+            .iter()
+            .filter(|stream| stream["disposition"]["attached_pic"] == 1)
+            .collect();
+        assert_eq!(pictures.len(), 1, "{name}: {streams:?}");
+        assert_eq!(pictures[0]["codec_name"], "png", "{name}");
     }
 }
