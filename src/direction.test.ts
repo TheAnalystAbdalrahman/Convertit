@@ -30,23 +30,57 @@ function declarations(text: string) {
   return found;
 }
 
+/** Shorthands whose four values run top, right, bottom, left. */
+const BOX = /^(margin|padding|inset|border-(width|style|color)|scroll-(margin|padding))$/;
+
+/** Whether a shorthand's right and left values differ, as in `padding: 0 1rem 0 2rem`. */
+function lopsided(property: string, value: string) {
+  const parts = value.split(/\s+(?![^(]*\))/);
+  if (BOX.test(property)) return parts.length === 4 && parts[1] !== parts[3];
+  if (property === 'border-radius') {
+    // Corners run top-left, top-right, bottom-right, bottom-left; a value after / is vertical.
+    return value.split('/').some((half) => {
+      const [a, b = a, c = a, d = b] = half.trim().split(/\s+/);
+      return a !== b || c !== d;
+    });
+  }
+  return false;
+}
+
 /** The declarations of `text` that place something by a physical left or right. */
 function physical(text: string) {
   return declarations(text).filter(
     ({ property, value }) =>
       /(^|-)(left|right)($|-)/.test(property) ||
-      (/^(text-align|float|clear)$/.test(property) && /\b(left|right)\b/.test(value)),
+      (/^(text-align|float|clear|background-position|background)$/.test(property) && /\b(left|right)\b/.test(value)) ||
+      /translate(x|3d)?\(\s*[^0\s)]/.test(value.replace(/translatey\([^)]*\)/g, '')) ||
+      lopsided(property, value),
   );
 }
 
 test('the finder catches physical sides and lets logical ones be', () => {
   const sample = `
     a { left: 0; margin-right: 1px; border-top-left-radius: 2px; text-align: right; float: left; }
-    b { inset-inline: 0; margin-inline-end: 1px; text-align: start; transform: rotate(-6deg); }
+    b { padding: 0 1rem 0 2rem; border-radius: 1px 2px; background-position: right top; }
+    c { transform: translateX(4px); inset: 0 auto 0 0; }
+    d { inset-inline: 0; margin-inline-end: 1px; text-align: start; transform: rotate(-6deg); }
+    e { padding: 0.5rem 1rem 0.75rem; margin: 0 auto; border-radius: 50%; transform: translateY(2px); }
+    f { padding-inline: 2rem 1rem; border-radius: 1px 1px 2px 2px; inset: 0 1px 0 1px; }
   `;
   assert.deepEqual(
     physical(sample).map(({ property }) => property),
-    ['left', 'margin-right', 'border-top-left-radius', 'text-align', 'float'],
+    [
+      'left',
+      'margin-right',
+      'border-top-left-radius',
+      'text-align',
+      'float',
+      'padding',
+      'border-radius',
+      'background-position',
+      'transform',
+      'inset',
+    ],
   );
 });
 
