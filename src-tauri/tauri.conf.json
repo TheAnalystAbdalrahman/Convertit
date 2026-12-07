@@ -11,7 +11,7 @@
   },
   "app": {
     "windows": [
-      { "label": "main", "title": "Convertit", "width": 800, "height": 480 }
+      { "label": "main", "title": "Convertit", "width": 800, "height": 480, "create": false }
     ],
     "security": {
       "capabilities": [

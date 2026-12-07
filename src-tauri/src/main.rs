@@ -36,6 +36,7 @@ mod pdf_merge;
 mod pdf_optimize;
 mod pdf_pages;
 mod pdf_split;
+mod portable;
 mod rename_apply;
 mod rename_preview;
 mod rename_session;
@@ -1711,15 +1712,38 @@ fn main() -> Result<(), tauri::Error> {
         .manage(LastOutput::default())
         .manage(BatchOutputs::default())
         .setup(|app| {
+            // A portable copy keeps its data beside it, and stops at once if it cannot.
+            let portable = portable::exe_dir().as_deref().and_then(portable::data_dir);
+            if let Some(dir) = &portable
+                && let Err(error) = portable::check_writable(dir)
+            {
+                portable::show_error(&portable::unwritable_message(dir, &error));
+                std::process::exit(1);
+            }
+            let data = match &portable {
+                Some(dir) => dir.clone(),
+                None => app.path().app_local_data_dir()?,
+            };
             // Settles any rename a crash interrupted before the page can start another.
-            let journal = app.path().app_local_data_dir()?.join("rename-journal");
-            app.manage(rename_session::RenameJournal::open(journal));
-            let dir = app
-                .path()
-                .app_local_data_dir()
-                .ok()
-                .map(|dir| dir.join("jobs"));
-            app.manage(job_history::JobHistory::new(dir));
+            app.manage(rename_session::RenameJournal::open(
+                data.join("rename-journal"),
+            ));
+            app.manage(job_history::JobHistory::new(Some(data.join("jobs"))));
+            // The main window is made here, not from the configuration alone, so a portable
+            // copy can give WebView2 its own folder.
+            let config = app
+                .config()
+                .app
+                .windows
+                .iter()
+                .find(|window| window.label == MAIN_WINDOW)
+                .cloned()
+                .ok_or("The main window is missing from the configuration.")?;
+            let mut window = tauri::WebviewWindowBuilder::from_config(app.handle(), &config)?;
+            if let Some(dir) = &portable {
+                window = window.data_directory(dir.join(portable::WEBVIEW));
+            }
+            window.build()?;
             let args: Vec<std::ffi::OsString> = std::env::args_os().collect();
             let cwd = std::env::current_dir().unwrap_or_default();
             app.state::<launch::LaunchFiles>().add(
