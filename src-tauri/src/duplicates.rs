@@ -3,8 +3,9 @@
 //! Chosen folders stay in Rust; the page gets display names, sizes, dates and digests. A
 //! scan first lists the folders without opening any file, then groups the files by size
 //! and reads only those that share a size with another, as a stream with progress and
-//! Stop (see [`checksum::sha256_file`]). A file reached through several hard links counts
-//! once, so it is never reported as a duplicate of itself. Links and junctions, system
+//! Stop (see [`checksum::hash_file`]). A file reached through several hard links counts
+//! once, judged by the handle it is read through, so it is never reported as a duplicate
+//! of itself. Links and junctions, system
 //! folders and files, and OneDrive files or folders that are only online are never
 //! followed, listed or read. Empty files are not compared. Nothing is changed.
 
@@ -108,11 +109,6 @@ pub enum ScanUpdate {
         files: usize,
         to_compare: usize,
         total_bytes: u64,
-    },
-    /// Files checked so far for hard links, of `files` that share a size with another.
-    Preparing {
-        checked: usize,
-        files: usize,
     },
     /// Bytes read so far, of `total_bytes`.
     Progress {
@@ -453,29 +449,6 @@ fn list(
     Some(found)
 }
 
-/// The volume and file ID of the file at `path`, read without opening its data, so an
-/// online-only file is not downloaded. Hard links of one file share it.
-#[cfg(windows)]
-fn file_id(path: &Path) -> Option<(u64, [u8; 16])> {
-    use std::os::windows::fs::OpenOptionsExt;
-    use windows_sys::Win32::Storage::FileSystem::{
-        FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
-        FILE_SHARE_WRITE,
-    };
-    let file = fs::OpenOptions::new()
-        .access_mode(FILE_READ_ATTRIBUTES)
-        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
-        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-        .open(path)
-        .ok()?;
-    crate::output_file::file_identity(&file).ok()
-}
-
-#[cfg(not(windows))]
-fn file_id(_path: &Path) -> Option<(u64, [u8; 16])> {
-    None
-}
-
 /// Whether `file` still has the size and date it was listed with.
 fn unchanged(file: &Found) -> bool {
     fs::symlink_metadata(&file.path)
@@ -508,36 +481,8 @@ fn compare(
     for file in found {
         by_size.entry(file.size).or_default().push(file);
     }
-    let shared: Vec<Vec<Found>> = by_size.into_values().filter(|set| set.len() > 1).collect();
-    let sharing = shared.iter().map(Vec::len).sum();
-    let mut checked = 0;
+    let mut sets: Vec<Vec<Found>> = by_size.into_values().filter(|set| set.len() > 1).collect();
     let mut last = Instant::now();
-    let mut sets = Vec::new();
-    for candidates in shared {
-        let mut ids = HashSet::new();
-        let mut set = Vec::with_capacity(candidates.len());
-        for file in candidates {
-            if cancelled() {
-                return None;
-            }
-            checked += 1;
-            if last.elapsed() >= PROGRESS_EVERY {
-                last = Instant::now();
-                send(ScanUpdate::Preparing {
-                    checked,
-                    files: sharing,
-                });
-            }
-            if file_id(&file.path).is_none_or(|id| ids.insert(id)) {
-                set.push(file);
-            } else {
-                skipped.hard_links += 1;
-            }
-        }
-        if set.len() > 1 {
-            sets.push(set);
-        }
-    }
     // Largest first, so the most space is found early.
     sets.sort_by_key(|set| std::cmp::Reverse(set[0].size));
     send(ScanUpdate::Comparing {
@@ -550,8 +495,8 @@ fn compare(
     for set in sets {
         let size = set[0].size;
         let mut by_hash: HashMap<String, Vec<Found>> = HashMap::new();
-        // Judged again by the handle each file is read through, so a path made a hard link
-        // of another since the check above still counts once.
+        // A file counts once however many of its hard links were listed, judged by the
+        // handle each path is read through: the first link that can be read stands for it.
         let mut read = HashSet::new();
         for file in set {
             if cancelled() {
@@ -1075,7 +1020,7 @@ mod tests {
         assert!(listed.is_none());
         assert_eq!(asked.get(), 4);
 
-        // And while hard links are looked for, before any file is read.
+        // And between the files compared, long before all 50 are read.
         let found = list(
             std::slice::from_ref(&tmp.0),
             &|| false,
@@ -1092,11 +1037,11 @@ mod tests {
             &mut skipped,
         );
         assert!(compared.is_none());
-        assert_eq!(asked.get(), 4);
+        assert!(asked.get() < 10, "{}", asked.get());
         assert!(
             updates
                 .iter()
-                .all(|update| matches!(update, ScanUpdate::Preparing { .. }))
+                .all(|update| !matches!(update, ScanUpdate::Done { .. }))
         );
     }
 
@@ -1325,5 +1270,78 @@ mod tests {
             );
             assert!(compared.is_none(), "{leave_out}");
         }
+    }
+
+    /// A folder above listed files swapped for a junction after listing: no file is opened
+    /// through it, as the link is found before any file below it is opened.
+    #[test]
+    fn a_folder_above_listed_files_swapped_for_a_junction_is_not_followed() {
+        let tmp = TempDir::new("swap-before-read");
+        let elsewhere = TempDir::new("swap-before-read-target");
+        tmp.file(r"sub\a.txt", "hello");
+        tmp.file(r"sub\b.txt", "hello");
+        elsewhere.file("a.txt", "hello");
+        elsewhere.file("b.txt", "hello");
+        let mut skipped = Skipped::default();
+        let found = list(
+            std::slice::from_ref(&tmp.0),
+            &|| false,
+            &mut |_| {},
+            &mut skipped,
+        )
+        .unwrap();
+        let groups = compare(
+            found,
+            &|| false,
+            &mut |update| {
+                if let ScanUpdate::Comparing { .. } = update {
+                    fs::rename(tmp.0.join("sub"), tmp.0.join("old")).unwrap();
+                    junction(&tmp.0.join("sub"), &elsewhere.0);
+                }
+            },
+            &mut skipped,
+        )
+        .unwrap();
+        assert!(groups.is_empty(), "{groups:?}");
+        assert_eq!(skipped.links, 2);
+    }
+
+    /// Of two hard links to one file, the one that can be read stands for it: the first
+    /// moved away before it is read, the other still pairs with a copy.
+    #[test]
+    fn a_hard_link_moved_before_reading_leaves_the_other_to_stand_for_the_file() {
+        let tmp = TempDir::new("link-gone");
+        let first = tmp.file("a.txt", "hello");
+        fs::hard_link(&first, tmp.0.join("b.txt")).unwrap();
+        tmp.file("c.txt", "hello");
+        let mut skipped = Skipped::default();
+        let mut found = list(
+            std::slice::from_ref(&tmp.0),
+            &|| false,
+            &mut |_| {},
+            &mut skipped,
+        )
+        .unwrap();
+        found.sort_by(|a, b| a.path.cmp(&b.path));
+        let groups = compare(
+            found,
+            &|| false,
+            &mut |update| {
+                if let ScanUpdate::Comparing { .. } = update {
+                    fs::rename(&first, tmp.0.join("moved")).unwrap();
+                }
+            },
+            &mut skipped,
+        )
+        .unwrap();
+        assert_eq!(groups.len(), 1, "{groups:?}");
+        let files: Vec<_> = groups[0]
+            .files
+            .iter()
+            .map(|file| file.path.clone())
+            .collect();
+        assert_eq!(files, [tmp.0.join("b.txt"), tmp.0.join("c.txt")]);
+        assert_eq!(skipped.changed, 1);
+        assert_eq!(skipped.hard_links, 0);
     }
 }
