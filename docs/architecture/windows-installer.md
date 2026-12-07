@@ -48,8 +48,22 @@ As installed on 2026-12-07 by the standard installer, run with `/S` for a silent
 
 The installed app opened its window, and each qpdf file's SHA-256 matched the lock. `uninstall.exe /S` removed the folder and the uninstall entry under `HKCU`. The uninstaller's "Delete the application data" box, or `/DELETEAPPDATA` in a silent uninstall, also removes `%APPDATA%\app.convertit.desktop` and `%LOCALAPPDATA%\app.convertit.desktop`: Convertit's own data, such as Recent conversions and the rename journal. Without it, that data is kept for a later install.
 
+## Checked in CI
+
+Every pull request and push to main builds the standard installer in `.github/workflows/windows.yml`, from a fresh, verified qpdf fetch and freshly written notices. The workflow then:
+
+1. installs it silently with `/S /D=<folder>`;
+2. runs `scripts/check_install.py` on that folder. It checks that `convertit.exe` and `uninstall.exe` are there, `LICENSE.txt` and `THIRD-PARTY-NOTICES.txt` match the repository's, and `pdf-engine` holds exactly the pinned qpdf files with their sizes and SHA-256s. It then runs the installed qpdf: it must report the pinned version and count the pages of a small PDF the script writes;
+3. uninstalls silently and waits until the folder is gone;
+4. uploads the installer and its `SHA256SUMS.txt` as the run's `convertit-installer-<commit>` artifact, kept for 14 days. These are unsigned test builds, not releases.
+
+To run the same check on an installation of your own:
+
+```powershell
+py -3 -I scripts/check_install.py "$env:LOCALAPPDATA\Convertit"
+```
+
 ## Before an installer is shared
 
 - The rest of the third-party notices: the WebView2 SDK's licence, and qpdf's and its libraries' notices (docs/licensing.md sections 4 and 5).
-- CI builds the installer from a fresh fetch, installs it, checks the engines and archives the installer with its checksums (installer PR 3).
 - The offline clean-VM checklist in #28.

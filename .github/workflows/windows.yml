@@ -115,14 +115,61 @@ jobs:
 
       - name: Prepare the pinned qpdf engine
         # See fixtures/QPDF.md. fetch_engines.py downloads the asset its lock names and checks the
-        # archive's size and SHA-256 before reading it, then copies only the pinned files. The
-        # Rust tests below then run the real qpdf instead of skipping those checks.
+        # archive's size and SHA-256 before reading it, then copies only the pinned files into
+        # src-tauri/engines, where the installer build takes them from. The Rust tests below
+        # then run the real qpdf instead of skipping those checks.
         run: |
           python -m unittest discover -s scripts -p 'test_fetch_engines.py'
-          engines="$(cygpath -w "$RUNNER_TEMP")\engines"
-          python -I scripts/fetch_engines.py pdf --out "$engines"
-          echo "CONVERTIT_PDF_ENGINE_DIR=$engines\pdf-engine" >> "$GITHUB_ENV"
+          python -I scripts/fetch_engines.py pdf
+          echo "CONVERTIT_PDF_ENGINE_DIR=$(cygpath -w "$PWD")\src-tauri\engines\pdf-engine" >> "$GITHUB_ENV"
 
       - name: Run Rust tests
         # Also needs ../dist for tauri::generate_context!, so it runs after the build.
         run: cargo test --manifest-path src-tauri/Cargo.toml --locked
+
+      - name: Build the installer
+        # See docs/architecture/windows-installer.md. It bundles the qpdf fetched above and the
+        # notices written earlier, and stops if either is missing.
+        run: |
+          npm run installer -- -- --locked
+          ls -l src-tauri/target/release/bundle/nsis/
+
+      - name: Install, check and uninstall
+        # PowerShell, because Git Bash would rewrite the installer's /S and /D= switches as paths.
+        # check_install.py compares the installed files with the lock and the notices, and runs
+        # the installed qpdf. The uninstaller hands over to a copy of itself and returns at
+        # once, so the step waits for the folder to go.
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          # CONVERTIT_PDF_ENGINE_DIR is set, so the test that runs the pinned qpdf runs too.
+          python -m unittest discover -s scripts -p 'test_check_install.py'
+          if ($LASTEXITCODE -ne 0) { throw 'the check_install tests failed' }
+          $setup = @(Get-ChildItem src-tauri/target/release/bundle/nsis/*-setup.exe)
+          if ($setup.Count -ne 1) { throw "expected one installer, found $($setup.Count)" }
+          $dir = Join-Path $env:RUNNER_TEMP 'convertit-install'
+          $install = Start-Process -FilePath $setup[0].FullName -ArgumentList '/S', "/D=$dir" -Wait -PassThru
+          if ($install.ExitCode -ne 0) { throw "the installer exited with $($install.ExitCode)" }
+          python -I scripts/check_install.py $dir
+          if ($LASTEXITCODE -ne 0) { throw 'the installation does not match' }
+          $uninstall = Start-Process -FilePath (Join-Path $dir 'uninstall.exe') -ArgumentList '/S' -Wait -PassThru
+          if ($uninstall.ExitCode -ne 0) { throw "the uninstaller exited with $($uninstall.ExitCode)" }
+          for ($i = 0; $i -lt 120 -and (Test-Path $dir); $i++) { Start-Sleep -Milliseconds 500 }
+          if (Test-Path $dir) { Get-ChildItem -Recurse $dir; throw 'the uninstaller left files behind' }
+          Write-Output 'uninstalled; the folder is gone'
+
+      - name: Record the installer's checksum
+        working-directory: src-tauri/target/release/bundle/nsis
+        run: sha256sum --binary *-setup.exe | tee SHA256SUMS.txt
+
+      - name: Upload the installer
+        # Unsigned and for testing only; docs/architecture/windows-installer.md lists what must
+        # happen before an installer is shared.
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: convertit-installer-${{ github.sha }}
+          path: |
+            src-tauri/target/release/bundle/nsis/*-setup.exe
+            src-tauri/target/release/bundle/nsis/SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 14
