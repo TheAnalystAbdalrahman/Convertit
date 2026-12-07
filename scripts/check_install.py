@@ -1,0 +1,107 @@
+#!/usr/bin/env python3
+"""Check a Convertit installation against the files it should hold (docs/architecture/windows-installer.md).
+
+Given the folder the installer wrote, it checks that:
+- convertit.exe and uninstall.exe are there;
+- LICENSE.txt is the repository's LICENSE, and THIRD-PARTY-NOTICES.txt is the generated notices file;
+- pdf-engine holds exactly the files the qpdf lock pins, each with the pinned size and SHA-256;
+- the installed qpdf runs from there: it reports the pinned version and counts the pages of a
+  small PDF this script writes.
+
+Usage, from the repository root, after the installer has run:
+    python scripts/check_install.py INSTALL_DIR [--notices FILE]
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+PDF_LOCK = ROOT / 'scripts' / 'dev-pdf-engine-lock.json'
+DEFAULT_NOTICES = ROOT / 'src-tauri' / 'generated' / 'THIRD-PARTY-NOTICES.txt'
+TIMEOUT = 60
+
+
+def sample_pdf(pages: int) -> bytes:
+    """A minimal valid PDF with the given number of empty pages and a correct xref table."""
+    kids = ' '.join(f'{3 + n} 0 R' for n in range(pages))
+    objects = [
+        '<< /Type /Catalog /Pages 2 0 R >>',
+        f'<< /Type /Pages /Kids [{kids}] /Count {pages} >>',
+    ] + ['<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Resources << >> >>'] * pages
+    out = bytearray(b'%PDF-1.7\n')
+    offsets = []
+    for number, body in enumerate(objects, start=1):
+        offsets.append(len(out))
+        out += f'{number} 0 obj\n{body}\nendobj\n'.encode('ascii')
+    xref = len(out)
+    out += f'xref\n0 {len(objects) + 1}\n0000000000 65535 f \n'.encode('ascii')
+    out += b''.join(f'{offset:010d} 00000 n \n'.encode('ascii') for offset in offsets)
+    out += f'trailer\n<< /Size {len(objects) + 1} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n'.encode('ascii')
+    return bytes(out)
+
+
+def check(install: Path, notices: Path, lock: dict) -> list[str]:
+    """The problems found; empty if the installation is as expected."""
+    problems = []
+    for name in ('convertit.exe', 'uninstall.exe'):
+        if not (install / name).is_file():
+            problems.append(f'{name} is missing')
+    for installed, expected in (('LICENSE.txt', ROOT / 'LICENSE'), ('THIRD-PARTY-NOTICES.txt', notices)):
+        path = install / installed
+        if not path.is_file():
+            problems.append(f'{installed} is missing')
+        elif path.read_bytes().replace(b'\r\n', b'\n') != expected.read_bytes().replace(b'\r\n', b'\n'):
+            problems.append(f'{installed} differs from {expected.relative_to(ROOT) if expected.is_relative_to(ROOT) else expected}')
+
+    engine = install / 'pdf-engine'
+    pinned = {file['name']: file for file in lock['files']}
+    present = {path.name for path in engine.iterdir()} if engine.is_dir() else set()
+    for name in sorted(set(pinned) - present):
+        problems.append(f'pdf-engine/{name} is missing')
+    for name in sorted(present - set(pinned)):
+        problems.append(f'pdf-engine/{name} is not in the lock')
+    for name in sorted(set(pinned) & present):
+        data = (engine / name).read_bytes()
+        if len(data) != pinned[name]['bytes'] or hashlib.sha256(data).hexdigest() != pinned[name]['sha256']:
+            problems.append(f'pdf-engine/{name} does not match the lock')
+    if problems:
+        return problems
+
+    qpdf = str(engine / 'qpdf.exe')
+    version = subprocess.run([qpdf, '--version'], capture_output=True, text=True, timeout=TIMEOUT)
+    first = version.stdout.splitlines()[0] if version.stdout else ''
+    if version.returncode != 0 or first != f"qpdf version {lock['version']}":
+        problems.append(f'qpdf --version printed {first!r} (exit {version.returncode})')
+    with tempfile.TemporaryDirectory() as folder:
+        sample = Path(folder) / 'three pages.pdf'
+        sample.write_bytes(sample_pdf(3))
+        pages = subprocess.run([qpdf, '--show-npages', str(sample)], capture_output=True, text=True, timeout=TIMEOUT)
+        if pages.returncode != 0 or pages.stdout.strip() != '3':
+            problems.append(f'qpdf --show-npages printed {pages.stdout.strip()!r} (exit {pages.returncode}): {pages.stderr.strip()}')
+    return problems
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument('install', type=Path, help='the folder the installer wrote')
+    parser.add_argument('--notices', type=Path, default=DEFAULT_NOTICES, help='the generated notices file (default: %(default)s)')
+    args = parser.parse_args(argv)
+    lock = json.loads(PDF_LOCK.read_text(encoding='utf-8'))
+    problems = check(args.install, args.notices, lock)
+    for problem in problems:
+        print(f'error: {problem}', file=sys.stderr)
+    if problems:
+        return 1
+    print(f'{args.install}: installation matches; qpdf {lock["version"]} runs from pdf-engine')
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())
