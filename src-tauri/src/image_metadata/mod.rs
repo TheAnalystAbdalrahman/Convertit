@@ -9,6 +9,7 @@
 use serde::Serialize;
 
 pub mod jpeg;
+pub mod png;
 pub mod tiff;
 
 /// What a photo's metadata holds, as the tool shows it before removing anything.

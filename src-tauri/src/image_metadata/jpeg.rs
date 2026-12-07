@@ -11,7 +11,7 @@ use super::{Found, Unreadable, mentions_location, tiff};
 
 pub mod remove;
 
-const EXIF: &[u8] = b"Exif\0\0";
+pub(crate) const EXIF: &[u8] = b"Exif\0\0";
 /// The name EXIF headers start with; some writers follow it with a byte other than zero.
 const EXIF_NAME: &[u8] = b"Exif\0";
 const XMP: &[u8] = b"http://ns.adobe.com/xap/1.0/\0";
@@ -23,10 +23,10 @@ const MPF: &[u8] = b"MPF\0";
 const XMP_CHUNK_HEADER: usize = 32 + 4 + 4;
 /// How many thumbnails deep EXIF is read. EXIF in a thumbnail deeper still counts as
 /// location, unread.
-const THUMBNAILS_READ: u32 = 1;
+pub(crate) const THUMBNAILS_READ: u32 = 1;
 /// The most EXIF headers looked for in segments not read as EXIF and in data after the
 /// end of the image, across a file. One more counts as location, unread.
-const MAX_EMBEDDED_EXIF: usize = 16;
+pub(crate) const MAX_EMBEDDED_EXIF: usize = 16;
 
 /// What a part of a JPEG holds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -182,21 +182,7 @@ pub(crate) fn found(bytes: &[u8], jpeg: &Jpeg) -> Found {
         let body = &bytes[part.body.clone()];
         match part.kind {
             Kind::Image | Kind::Display => {}
-            Kind::Exif => {
-                let data = &body[EXIF.len()..];
-                found.personal |= personal_exif(data);
-                match tiff::read(data) {
-                    Ok(facts) => {
-                        found.location |= exif_location(data, &facts, THUMBNAILS_READ);
-                        if !described {
-                            found.camera = facts.camera;
-                            found.taken = facts.taken;
-                            described = true;
-                        }
-                    }
-                    Err(tiff::Damaged) => found.location = true,
-                }
-            }
+            Kind::Exif => add_exif(&mut found, &mut described, &body[EXIF.len()..]),
             Kind::Xmp => {
                 found.personal = true;
                 xmp.push(body);
@@ -219,6 +205,24 @@ pub(crate) fn found(bytes: &[u8], jpeg: &Jpeg) -> Found {
     found
 }
 
+/// Adds what EXIF `data` holds to `found`. Unreadable EXIF counts as saying where the
+/// photo was taken. The camera and date come from the first EXIF that can be read, which
+/// sets `described`.
+pub(crate) fn add_exif(found: &mut Found, described: &mut bool, data: &[u8]) {
+    found.personal |= personal_exif(data);
+    match tiff::read(data) {
+        Ok(facts) => {
+            found.location |= exif_location(data, &facts, THUMBNAILS_READ);
+            if !*described {
+                found.camera = facts.camera;
+                found.taken = facts.taken;
+                *described = true;
+            }
+        }
+        Err(tiff::Damaged) => found.location = true,
+    }
+}
+
 /// Whether EXIF `data` holds more than the orientation-only EXIF "All personal data"
 /// leaves.
 fn personal_exif(data: &[u8]) -> bool {
@@ -238,7 +242,7 @@ fn exif_location(data: &[u8], facts: &tiff::ExifFacts, depth: u32) -> bool {
 
 /// Whether EXIF `data` says where the photo was taken, as [`exif_location`] does, or
 /// cannot be read and so may.
-fn exif_or_damage_location(data: &[u8], depth: u32) -> bool {
+pub(crate) fn exif_or_damage_location(data: &[u8], depth: u32) -> bool {
     match tiff::read(data) {
         Ok(facts) => exif_location(data, &facts, depth),
         Err(tiff::Damaged) => true,
@@ -393,7 +397,7 @@ fn photoshop_location(mut bytes: &[u8]) -> bool {
 /// header, which readers such as ExifTool also look for in such places. EXIF that cannot
 /// be read there is ignored, since the header may be chance bytes. `budget` is how many
 /// more headers may be read, across the whole file; past it, a header counts, unread.
-fn embedded_location(bytes: &[u8], budget: &mut usize) -> bool {
+pub(crate) fn embedded_location(bytes: &[u8], budget: &mut usize) -> bool {
     if mentions_location(bytes) {
         return true;
     }
