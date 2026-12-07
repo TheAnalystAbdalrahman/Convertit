@@ -9,7 +9,7 @@
 //! followed, listed or read. Empty files are not compared. Nothing is changed.
 
 use std::collections::{HashMap, HashSet};
-use std::fs::{self, Metadata};
+use std::fs::{self, File, Metadata};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -109,6 +109,11 @@ pub enum ScanUpdate {
         to_compare: usize,
         total_bytes: u64,
     },
+    /// Files checked so far for hard links, of `files` that share a size with another.
+    Preparing {
+        checked: usize,
+        files: usize,
+    },
     /// Bytes read so far, of `total_bytes`.
     Progress {
         done_bytes: u64,
@@ -187,73 +192,171 @@ fn outermost(folders: Vec<PathBuf>) -> Vec<PathBuf> {
     kept
 }
 
-/// Whether `folder` is still a plain folder on a local drive, reached through no link.
-fn plain_local_folder(folder: &Path) -> bool {
-    inputs::classify_any_file(&[folder.to_path_buf()])
-        .is_ok_and(|checked| checked.skipped.folders == 1)
-        && fs::symlink_metadata(folder)
-            .is_ok_and(|meta| !checksum::is_online_only(attributes(&meta)))
+/// Why a folder or file is left out, before anything in it is read.
+#[derive(Debug, PartialEq, Eq)]
+enum Skip {
+    Link,
+    System,
+    OnlineOnly,
+    Unreadable,
+}
+
+impl Skipped {
+    fn add(&mut self, skip: Skip) {
+        match skip {
+            Skip::Link => self.links += 1,
+            Skip::System => self.system += 1,
+            Skip::OnlineOnly => self.online_only += 1,
+            Skip::Unreadable => self.unreadable += 1,
+        }
+    }
+}
+
+/// Why `meta` keeps a folder from being listed, if it does.
+fn folder_skip(meta: &Metadata) -> Option<Skip> {
+    let attributes = attributes(meta);
+    if meta.file_type().is_symlink() {
+        Some(Skip::Link)
+    } else if !meta.is_dir() {
+        Some(Skip::Unreadable)
+    } else if attributes & SYSTEM != 0 {
+        Some(Skip::System)
+    } else if checksum::is_online_only(attributes) {
+        Some(Skip::OnlineOnly)
+    } else {
+        None
+    }
+}
+
+/// Whether `path` is the Windows folder or inside it.
+fn in_windows_folder(path: &Path) -> bool {
+    std::env::var_os("SystemRoot").is_some_and(|windows| inside(path, Path::new(&windows)))
+}
+
+/// Whether `folder` may be scanned: a plain folder on a local drive, reached through no
+/// link, neither a system folder nor inside one, and not only online.
+fn scannable(folder: &Path) -> Result<(), Skip> {
+    let checked =
+        inputs::classify_any_file(&[folder.to_path_buf()]).map_err(|_| Skip::Unreadable)?;
+    if checked.skipped.folders != 1 {
+        return Err(if checked.skipped.links + checked.skipped.not_local > 0 {
+            Skip::Link
+        } else {
+            Skip::Unreadable
+        });
+    }
+    if in_windows_folder(folder) {
+        return Err(Skip::System);
+    }
+    let meta = fs::symlink_metadata(folder).map_err(|_| Skip::Unreadable)?;
+    if let Some(skip) = folder_skip(&meta) {
+        return Err(skip);
+    }
+    // A drive's root folder is marked as a system folder; the folders between are not.
+    for above in folder.ancestors().skip(1) {
+        if above.parent().is_some()
+            && fs::symlink_metadata(above).is_ok_and(|meta| attributes(&meta) & SYSTEM != 0)
+        {
+            return Err(Skip::System);
+        }
+    }
+    Ok(())
+}
+
+/// Opens `dir` for listing and returns it if it is still a plain folder. Until the handle
+/// closes, nobody can move, rename or delete the folder, or put a link in its place by
+/// moving it: it is opened for reading and does not share deletion. A link at `dir` is
+/// opened as the link, and refused.
+fn open_folder(dir: &Path) -> Result<File, Skip> {
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ,
+            FILE_SHARE_WRITE,
+        };
+        options
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let held = options.open(dir).map_err(|_| Skip::Unreadable)?;
+    match folder_skip(&held.metadata().map_err(|_| Skip::Unreadable)?) {
+        Some(skip) => Err(skip),
+        None => Ok(held),
+    }
 }
 
 /// Lists the plain files below `roots` from the folder listings alone: no file is opened
-/// and no link is followed. `None` if cancelled.
+/// and no link is followed. Each folder is held open while it is listed and checked again
+/// afterwards, so a folder that became a link meanwhile adds nothing. `None` if cancelled.
 fn list(
     roots: &[PathBuf],
     cancelled: &dyn Fn() -> bool,
     listed: &mut dyn FnMut(usize),
     skipped: &mut Skipped,
 ) -> Option<Vec<Found>> {
-    let windows = std::env::var_os("SystemRoot").map(PathBuf::from);
     let mut found = Vec::new();
     let mut last = Instant::now();
-    let is_windows = |path: &Path| {
-        windows
-            .as_deref()
-            .is_some_and(|windows| inside(path, windows))
-    };
     for (root, folder) in roots.iter().enumerate() {
-        if is_windows(folder) {
-            skipped.system += 1;
-            continue;
-        }
-        if !plain_local_folder(folder) {
-            skipped.unreadable += 1;
+        if let Err(skip) = scannable(folder) {
+            skipped.add(skip);
             continue;
         }
         let mut folders = vec![folder.clone()];
         while let Some(dir) = folders.pop() {
-            if cancelled() {
-                return None;
-            }
+            let held = match open_folder(&dir) {
+                Ok(held) => held,
+                Err(skip) => {
+                    skipped.add(skip);
+                    continue;
+                }
+            };
             let Ok(entries) = fs::read_dir(&dir) else {
                 skipped.unreadable += 1;
                 continue;
             };
+            let mut here = Skipped::default();
+            let (mut files, mut subfolders) = (Vec::new(), Vec::new());
+            let mut full = false;
             for entry in entries {
+                if cancelled() {
+                    return None;
+                }
+                if last.elapsed() >= PROGRESS_EVERY {
+                    last = Instant::now();
+                    listed(found.len() + files.len());
+                }
                 // On Windows this comes from the listing itself and does not follow links.
-                let Ok(meta) = entry.and_then(|entry| Ok((entry.path(), entry.metadata()?))) else {
-                    skipped.unreadable += 1;
+                let Ok((path, meta)) =
+                    entry.and_then(|entry| Ok((entry.path(), entry.metadata()?)))
+                else {
+                    here.unreadable += 1;
                     continue;
                 };
-                let (path, meta) = meta;
+                if meta.is_dir() || meta.file_type().is_symlink() {
+                    match folder_skip(&meta) {
+                        _ if in_windows_folder(&path) => here.system += 1,
+                        Some(skip) => here.add(skip),
+                        None => subfolders.push(path),
+                    }
+                    continue;
+                }
                 let attributes = attributes(&meta);
-                if meta.file_type().is_symlink() {
-                    skipped.links += 1;
-                } else if attributes & SYSTEM != 0 || is_windows(&path) {
-                    skipped.system += 1;
+                if attributes & SYSTEM != 0 {
+                    here.system += 1;
                 } else if checksum::is_online_only(attributes) {
-                    skipped.online_only += 1;
-                } else if meta.is_dir() {
-                    folders.push(path);
+                    here.online_only += 1;
                 } else if !meta.is_file() {
-                    skipped.unreadable += 1;
+                    here.unreadable += 1;
                 } else if meta.len() == 0 {
-                    skipped.empty += 1;
-                } else if found.len() == MAX_FILES {
-                    skipped.too_many = true;
-                    return Some(found);
+                    here.empty += 1;
+                } else if found.len() + files.len() == MAX_FILES {
+                    full = true;
+                    break;
                 } else {
-                    found.push(Found {
+                    files.push(Found {
                         path,
                         root,
                         size: meta.len(),
@@ -261,9 +364,28 @@ fn list(
                     });
                 }
             }
-            if last.elapsed() >= PROGRESS_EVERY {
-                last = Instant::now();
-                listed(found.len());
+            // What was listed counts only if the folder is still the one that was opened.
+            match held
+                .metadata()
+                .map_err(|_| Skip::Unreadable)
+                .and_then(|meta| folder_skip(&meta).map_or(Ok(()), Err))
+            {
+                Ok(()) => {}
+                Err(skip) => {
+                    skipped.add(skip);
+                    continue;
+                }
+            }
+            skipped.links += here.links;
+            skipped.system += here.system;
+            skipped.online_only += here.online_only;
+            skipped.unreadable += here.unreadable;
+            skipped.empty += here.empty;
+            folders.append(&mut subfolders);
+            found.append(&mut files);
+            if full {
+                skipped.too_many = true;
+                return Some(found);
             }
         }
     }
@@ -312,17 +434,32 @@ fn compare(
     for file in found {
         by_size.entry(file.size).or_default().push(file);
     }
+    let shared: Vec<Vec<Found>> = by_size.into_values().filter(|set| set.len() > 1).collect();
+    let sharing = shared.iter().map(Vec::len).sum();
+    let mut checked = 0;
+    let mut last = Instant::now();
     let mut sets = Vec::new();
-    for mut set in by_size.into_values().filter(|set| set.len() > 1) {
-        if cancelled() {
-            return None;
-        }
+    for candidates in shared {
         let mut ids = HashSet::new();
-        set.retain(|file| {
-            let first = file_id(&file.path).is_none_or(|id| ids.insert(id));
-            skipped.hard_links += usize::from(!first);
-            first
-        });
+        let mut set = Vec::with_capacity(candidates.len());
+        for file in candidates {
+            if cancelled() {
+                return None;
+            }
+            checked += 1;
+            if last.elapsed() >= PROGRESS_EVERY {
+                last = Instant::now();
+                send(ScanUpdate::Preparing {
+                    checked,
+                    files: sharing,
+                });
+            }
+            if file_id(&file.path).is_none_or(|id| ids.insert(id)) {
+                set.push(file);
+            } else {
+                skipped.hard_links += 1;
+            }
+        }
         if set.len() > 1 {
             sets.push(set);
         }
@@ -336,7 +473,6 @@ fn compare(
     });
     let mut groups = Vec::new();
     let mut done = 0u64;
-    let mut last = Instant::now();
     for set in sets {
         let size = set[0].size;
         let mut by_hash: HashMap<String, Vec<Found>> = HashMap::new();
@@ -382,17 +518,36 @@ fn compare(
     Some(groups)
 }
 
-/// How the page names a file: its chosen folder's name, then the path below it.
+/// How the page names a chosen folder: its own name, or "C drive" for a drive's root
+/// folder, which has none. Never a full path.
+fn label(folder: &Path) -> String {
+    use std::path::{Component, Prefix};
+    if let Some(name) = folder.file_name() {
+        return name.to_string_lossy().into_owned();
+    }
+    match folder.components().next() {
+        Some(Component::Prefix(prefix)) => match prefix.kind() {
+            Prefix::Disk(letter) | Prefix::VerbatimDisk(letter) => {
+                format!("{} drive", char::from(letter.to_ascii_uppercase()))
+            }
+            _ => "Folder".into(),
+        },
+        _ => "Folder".into(),
+    }
+}
+
+/// How the page names a file: its chosen folder's [`label`], then the path below it.
 fn shown(roots: &[PathBuf], file: &Found) -> String {
     let root = &roots[file.root];
-    let below = file.path.strip_prefix(root).unwrap_or(&file.path);
-    match root.file_name() {
-        Some(name) => Path::new(name).join(below),
-        // A drive's root folder has no name of its own.
-        None => root.join(below),
-    }
-    .to_string_lossy()
-    .into_owned()
+    // Every file is found below its chosen folder; the file name alone is the fallback.
+    let below = file
+        .path
+        .strip_prefix(root)
+        .unwrap_or_else(|_| Path::new(file.path.file_name().unwrap_or_default()));
+    Path::new(&label(root))
+        .join(below)
+        .to_string_lossy()
+        .into_owned()
 }
 
 fn view(roots: &[PathBuf], group: &Group) -> GroupView {
@@ -442,7 +597,7 @@ fn scan(roots: &[PathBuf], cancelled: &dyn Fn() -> bool, send: &mut dyn FnMut(Sc
 pub enum FolderPick {
     Chosen {
         names: Vec<String>,
-        /// Folders left out because they are not on a local drive or are reached through a link.
+        /// Folders left out: not on a local drive, reached through a link, or system folders.
         skipped: usize,
         /// Sent back to scan exactly these folders.
         version: u64,
@@ -481,7 +636,7 @@ pub async fn choose_duplicate_folders(
         let local: Vec<PathBuf> = picked
             .into_iter()
             .filter_map(|folder| folder.into_path().ok())
-            .filter(|folder| plain_local_folder(folder))
+            .filter(|folder| scannable(folder).is_ok())
             .collect();
         Some(Ok((offered - local.len(), outermost(local))))
     })
@@ -492,17 +647,9 @@ pub async fn choose_duplicate_folders(
         Some(result) => result?,
     };
     if folders.is_empty() {
-        return Err("None of these folders can be scanned: each must be on a local drive and not reached through a link.".into());
+        return Err("None of these folders can be scanned: each must be on a local drive, not reached through a link, and not a system folder.".into());
     }
-    let names = folders
-        .iter()
-        .map(|folder| {
-            folder.file_name().map_or_else(
-                || folder.to_string_lossy().into_owned(),
-                |name| name.to_string_lossy().into_owned(),
-            )
-        })
-        .collect();
+    let names = folders.iter().map(|folder| label(folder)).collect();
     let version = state.replace(folders)?;
     Ok(FolderPick::Chosen {
         names,
@@ -773,5 +920,107 @@ mod tests {
             updates.push(update)
         });
         assert!(matches!(updates.as_slice(), [ScanUpdate::Cancelled]));
+    }
+
+    #[test]
+    fn a_chosen_system_folder_or_one_inside_it_is_not_scanned() {
+        let tmp = TempDir::new("system-root");
+        tmp.file(r"system\x.txt", "hello");
+        tmp.file(r"system\inner\y.txt", "hello");
+        tmp.file(r"system\inner\z.txt", "hello");
+        set_attributes(&tmp.0.join("system"), SYSTEM);
+        for chosen in [tmp.0.join("system"), tmp.0.join(r"system\inner")] {
+            assert_eq!(scannable(&chosen), Err(Skip::System));
+            let (groups, skipped) = scanned(std::slice::from_ref(&chosen));
+            assert!(groups.is_empty());
+            assert_eq!(
+                skipped,
+                Skipped {
+                    system: 1,
+                    ..Skipped::default()
+                }
+            );
+        }
+        assert_eq!(scannable(&tmp.0), Ok(()));
+    }
+
+    #[test]
+    fn a_folder_is_held_while_it_is_listed_and_a_link_is_never_opened_as_one() {
+        let tmp = TempDir::new("held");
+        let elsewhere = TempDir::new("held-elsewhere");
+        let folder = tmp.0.join("folder");
+        fs::create_dir(&folder).unwrap();
+        junction(&tmp.0.join("linked"), &elsewhere.0);
+        assert_eq!(open_folder(&tmp.0.join("linked")).err(), Some(Skip::Link));
+        let held = open_folder(&folder).unwrap();
+        // Moving it away, to put a junction in its place, is refused while it is held.
+        assert!(fs::rename(&folder, tmp.0.join("moved")).is_err());
+        drop(held);
+        fs::rename(&folder, tmp.0.join("moved")).unwrap();
+    }
+
+    #[test]
+    fn stop_is_noticed_between_files_of_one_large_folder() {
+        let tmp = TempDir::new("flat");
+        for n in 0..50 {
+            tmp.file(&format!("{n}.txt"), "hello");
+        }
+        let asked = std::cell::Cell::new(0);
+        let cancelled = || {
+            asked.set(asked.get() + 1);
+            asked.get() > 3
+        };
+        let mut skipped = Skipped::default();
+        let listed = list(
+            std::slice::from_ref(&tmp.0),
+            &cancelled,
+            &mut |_| {},
+            &mut skipped,
+        );
+        assert!(listed.is_none());
+        assert_eq!(asked.get(), 4);
+
+        // And while hard links are looked for, before any file is read.
+        let found = list(
+            std::slice::from_ref(&tmp.0),
+            &|| false,
+            &mut |_| {},
+            &mut skipped,
+        )
+        .unwrap();
+        asked.set(0);
+        let mut updates = Vec::new();
+        let compared = compare(
+            found,
+            &cancelled,
+            &mut |update| updates.push(update),
+            &mut skipped,
+        );
+        assert!(compared.is_none());
+        assert_eq!(asked.get(), 4);
+        assert!(
+            updates
+                .iter()
+                .all(|update| matches!(update, ScanUpdate::Preparing { .. }))
+        );
+    }
+
+    #[test]
+    fn a_drive_root_is_named_without_a_full_path() {
+        let roots = [PathBuf::from(r"C:\"), PathBuf::from(r"\\?\d:\")];
+        assert_eq!(label(&roots[0]), "C drive");
+        assert_eq!(label(&roots[1]), "D drive");
+        assert_eq!(label(Path::new(r"C:\Users\me\Photos")), "Photos");
+        let file = |root, path: &str| Found {
+            path: PathBuf::from(path),
+            root,
+            size: 1,
+            modified: None,
+        };
+        assert_eq!(
+            shown(&roots, &file(0, r"C:\Users\me\a.txt")),
+            r"C drive\Users\me\a.txt"
+        );
+        assert_eq!(shown(&roots, &file(1, r"\\?\d:\b.txt")), r"D drive\b.txt");
     }
 }
