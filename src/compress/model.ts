@@ -1,7 +1,7 @@
 /** Compress page model (#22): which chosen files can be compressed, and how each result
  * reads. PDFs only so far: Rust rewrites them losslessly and keeps only a smaller copy. */
 import type { FileDetail } from '../convert/inspection';
-import type { Translate } from '../i18n/i18n';
+import type { Message, Translate } from '../i18n/i18n';
 import { type Row, rowStatus } from '../convert/queue';
 
 /** A file's size in bytes before and after, as Rust reports it for a finished file. */
@@ -32,7 +32,7 @@ export function savingText({ before, after }: Sizes): string {
 }
 
 /** Why a chosen file cannot be compressed, or `null` when it can. */
-export function compressBlocker(detail: FileDetail | undefined): string | null {
+export function compressBlocker(detail: FileDetail | undefined): string | Message | null {
   if (!detail) return 'Wait until this file has been read.';
   if ('error' in detail) return detail.error;
   if ('pdf' in detail) return null;

@@ -1,5 +1,5 @@
 /** Convert job model: what can be converted, and how a running job reads on the page. */
-import type { Translate } from '../i18n/i18n';
+import type { Message, Translate } from '../i18n/i18n';
 import { IMAGE_FORMAT_NAMES, type FileDetail, type ImageFormat } from './inspection';
 
 export type AudioPreset = 'mp3' | 'original' | 'm4aCopy' | 'mp3Small' | 'm4aSmall' | 'wav' | 'flac';
@@ -150,38 +150,55 @@ export type ConvertEvent =
   | { kind: 'failed'; message: string; cleaned: boolean }
   | { kind: 'skipped'; message: string; cleaned: boolean };
 
-/** `saved` is the output's file name; Rust keeps its path for Show in folder. */
+/** How a job ended, as Rust said. */
+export type Ending = Extract<ConvertEvent, { kind: 'finished' | 'cancelled' | 'failed' | 'skipped' }>;
+
+/** `saved` is the output's file name; Rust keeps its path for Show in folder. An ended job
+ * keeps how it ended, so its text is written in the language chosen when it is shown. */
 export type JobState =
   | { stage: 'idle' }
   | { stage: 'starting' | 'converting' | 'validating'; name: string; fraction: number | null }
-  | { stage: 'ended'; name: string; message: string; saved: string | null; ok: boolean };
+  | { stage: 'ended'; name: string; ending: Ending; saved: string | null; ok: boolean };
 
-/** Why the chosen file and preset cannot be converted, or `null` when they can. */
-export function blocker(detail: FileDetail | undefined, preset: Preset, track: number | null, t: Translate) {
-  if (!detail) return t('job.notRead');
+/** Why the chosen file and preset cannot be converted, or `null` when they can: Rust's own
+ * words for a file it could not read, or a message. */
+export function blocker(detail: FileDetail | undefined, preset: Preset, track: number | null): string | Message | null {
+  if (!detail) return { key: 'job.notRead' };
   if ('error' in detail) return detail.error;
   if ('image' in detail) {
-    return isImagePreset(preset) ? null : t('job.isImage');
+    return isImagePreset(preset) ? null : { key: 'job.isImage' };
   }
-  if ('pdf' in detail) return t('job.isPdf');
-  if (isImagePreset(preset)) return t('job.notImage');
+  if ('pdf' in detail) return { key: 'job.isPdf' };
+  if (isImagePreset(preset)) return { key: 'job.notImage' };
   const tracks = detail.summary.audio;
-  if (tracks.length === 0) return t('job.noAudio');
+  if (tracks.length === 0) return { key: 'job.noAudio' };
   const chosen = tracks.find((item) => item.index === track) ?? tracks[0];
   if (preset === 'm4aCopy' && chosen.codec !== 'aac') {
-    const codec = chosen.codec ? chosen.codec.toUpperCase() : t('job.unknownCodec');
-    return t('job.notAac', { codec });
+    const codec = chosen.codec ? chosen.codec.toUpperCase() : { key: 'job.unknownCodec' as const };
+    return { key: 'job.notAac', params: { codec } };
   }
   return null;
 }
 
-/** `message`, saying when a temporary file was left behind. */
-function cleanedUp(message: string, cleaned: boolean, t: Translate): string {
-  return cleaned ? message : t('job.notRemoved', { message });
+/** What an ended job says, such as "Saved song.mp3 next to the original." */
+export function endingText(ending: Ending, t: Translate): string {
+  const cleanedUp = (message: string, cleaned: boolean) => (cleaned ? message : t('job.notRemoved', { message }));
+  switch (ending.kind) {
+    case 'finished':
+      return [t('job.saved', { name: ending.name }), ending.larger ? t('job.larger') : null, ending.note ?? null]
+        .filter(Boolean)
+        .join(' ');
+    case 'cancelled':
+      return ending.cleaned ? t('job.cancelled') : t('job.cancelledNotRemoved');
+    case 'failed':
+    case 'skipped':
+      // A skipped file was left as it is on purpose, such as a PDF that would not get smaller.
+      return cleanedUp(ending.message, ending.cleaned);
+  }
 }
 
-/** The job state after `event`, its messages in the language of `t`. */
-export function advance(state: JobState, event: ConvertEvent, t: Translate): JobState {
+/** The job state after `event`. */
+export function advance(state: JobState, event: ConvertEvent): JobState {
   if (state.stage === 'idle' || state.stage === 'ended') return state;
   const { name } = state;
   switch (event.kind) {
@@ -199,44 +216,12 @@ export function advance(state: JobState, event: ConvertEvent, t: Translate): Job
       // The Split page shows where a fast cut starts; elsewhere the ending says enough.
       return state;
     case 'finished':
-      return {
-        stage: 'ended',
-        name,
-        ok: true,
-        saved: event.name,
-        message: [
-          t('job.saved', { name: event.name }),
-          event.larger ? t('job.larger') : null,
-          event.note ?? null,
-        ]
-          .filter(Boolean)
-          .join(' '),
-      };
+      return { stage: 'ended', name, ok: true, saved: event.name, ending: event };
     case 'cancelled':
-      return {
-        stage: 'ended',
-        name,
-        ok: false,
-        saved: null,
-        message: event.cleaned ? t('job.cancelled') : t('job.cancelledNotRemoved'),
-      };
     case 'failed':
-      return {
-        stage: 'ended',
-        name,
-        ok: false,
-        saved: null,
-        message: cleanedUp(event.message, event.cleaned, t),
-      };
+      return { stage: 'ended', name, ok: false, saved: null, ending: event };
     case 'skipped':
-      // The file was left as it is on purpose, such as a PDF that would not get smaller.
-      return {
-        stage: 'ended',
-        name,
-        ok: true,
-        saved: null,
-        message: cleanedUp(event.message, event.cleaned, t),
-      };
+      return { stage: 'ended', name, ok: true, saved: null, ending: event };
   }
 }
 

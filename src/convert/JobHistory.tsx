@@ -1,7 +1,7 @@
 import { Channel, invoke } from '@tauri-apps/api/core';
 import { useCallback, useEffect, useId, useRef, useState } from 'react';
 import { describeJob, hasFinished, type HistoryJob, type HistoryView } from './history';
-import { advance, type ConvertEvent, type JobState, runningText } from './job';
+import { advance, type ConvertEvent, endingText, type JobState, runningText } from './job';
 import { useI18n } from '../i18n/i18n';
 import { StatusLine } from '../StatusLine';
 
@@ -57,7 +57,7 @@ export function JobHistory({
     setRetry({ stage: 'starting', name: item.name, fraction: null });
     const channel = new Channel<ConvertEvent>((event) => {
       if (current !== runs.current) return;
-      setRetry((state) => advance(state, event, t));
+      setRetry((state) => advance(state, event));
       if (event.kind === 'finished' || event.kind === 'cancelled' || event.kind === 'failed') {
         setJob(null);
         void load();
@@ -74,7 +74,7 @@ export function JobHistory({
         name: item.name,
         ok: false,
         saved: null,
-        message: errorText(failure, t('history.startFailed')),
+        ending: { kind: 'failed', message: errorText(failure, t('history.startFailed')), cleaned: true },
       });
       void load();
     }
@@ -148,7 +148,7 @@ export function JobHistory({
         className="job-status"
         ok={retry.stage === 'ended' ? retry.ok : undefined}
         text={
-          running ? (cancelling ? t('history.cancelling') : runningText(retry, t)) : retry.stage === 'ended' ? retry.message : ''
+          running ? (cancelling ? t('history.cancelling') : runningText(retry, t)) : retry.stage === 'ended' ? endingText(retry.ending, t) : ''
         }
         urgent={!running || cancelling}
       />

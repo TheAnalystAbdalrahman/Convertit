@@ -5,7 +5,7 @@ import { applyEvent, type BatchEvent, type BatchItem, isActive, type Row } from 
 import { VirtualList } from '../convert/VirtualList';
 import { StatusLine } from '../StatusLine';
 import { compressBlocker, compressRowStatus, compressStatus, type Sizes } from './model';
-import { useI18n } from '../i18n/i18n';
+import { say, useI18n } from '../i18n/i18n';
 
 const ROW_HEIGHT = 64;
 const LIST_HEIGHT = ROW_HEIGHT * 6;
@@ -125,7 +125,7 @@ export function CompressPanel({
       if (at === undefined) return;
       update(current, (state) => ({
         ...state,
-        rows: state.rows.map((row, i) => (i === at ? applyEvent(row, event, t) : row)),
+        rows: state.rows.map((row, i) => (i === at ? applyEvent(row, event) : row)),
         sizes:
           event.kind === 'finished' && event.sizes ? new Map(state.sizes).set(at, event.sizes) : state.sizes,
       }));
@@ -263,7 +263,7 @@ export function CompressPanel({
             Compress
           </button>
         )}
-        {!running && !batch && single?.state.stage === 'skipped' && <p className="hint">{single.state.reason}</p>}
+        {!running && !batch && single?.state.stage === 'skipped' && <p className="hint">{say(single.state.reason, t)}</p>}
         {!running && !batch && names.length > 1 && (
           <p className="hint">
             {ready === 0

@@ -19,7 +19,7 @@ import {
 } from './model';
 import { checkRanges, everyPage, overlaps, partName, rangeLabel, readRanges } from './ranges';
 import { StatusLine } from '../StatusLine';
-import { useI18n } from '../i18n/i18n';
+import { say, useI18n } from '../i18n/i18n';
 
 function errorText(error: unknown, fallback: string) {
   return typeof error === 'string' ? error : fallback;
@@ -215,7 +215,7 @@ export function SplitPanel({
         const now =
           event.kind === 'cutAt'
             ? { ...was, cutAt: { startMs: event.startMs, endMs: event.endMs } }
-            : { ...was, row: applyEvent(was.row, event, t) };
+            : { ...was, row: applyEvent(was.row, event) };
         const ended = was.row.outcome === null && now.row.outcome !== null ? [...state.ended, item] : state.ended;
         return { ...state, rows: state.rows.map((row, at) => (at === item ? now : row)), ended };
       });
@@ -514,7 +514,7 @@ export function SplitPanel({
             Split
           </button>
         )}
-        {!running && reason && <p className="hint">{reason}</p>}
+        {!running && reason && <p className="hint">{say(reason, t)}</p>}
       </div>
 
       {batch && (
@@ -522,7 +522,7 @@ export function SplitPanel({
           {batch.rows.map((partRow, at) => {
             const { row } = partRow;
             const range = partRow.label;
-            const text = stopping.has(at) && isActive(row) ? 'Cancelling…' : partStatus(partRow);
+            const text = stopping.has(at) && isActive(row) ? 'Cancelling…' : partStatus(partRow, t);
             return (
               <li key={at} className="queue-row" data-outcome={row.outcome ?? undefined}>
                 <span className="file-name">{range}</span>
@@ -557,7 +557,7 @@ export function SplitPanel({
       {/* Each part's ending is read out once, with where a fast cut really runs. */}
       <div role="log" className="visually-hidden">
         {batch?.ended.map((item) => (
-          <p key={item}>{`Part ${item + 1}, ${batch.rows[item].label}: ${partStatus(batch.rows[item])}`}</p>
+          <p key={item}>{`Part ${item + 1}, ${batch.rows[item].label}: ${partStatus(batch.rows[item], t)}`}</p>
         ))}
       </div>
       <p role="alert" className="warning" hidden={!notice}>

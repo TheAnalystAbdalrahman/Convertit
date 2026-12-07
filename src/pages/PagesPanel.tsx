@@ -15,7 +15,7 @@ import {
   type PagesState,
   type Turn,
 } from './model';
-import { useI18n } from '../i18n/i18n';
+import { say, useI18n } from '../i18n/i18n';
 
 function errorText(error: unknown, fallback: string) {
   return typeof error === 'string' ? error : fallback;
@@ -279,7 +279,7 @@ export function PagesPanel({
             {chosen.button}
           </button>
         )}
-        {!running && reason && <p className="hint">{reason}</p>}
+        {!running && reason && <p className="hint">{say(reason, t)}</p>}
       </div>
 
       {running && (

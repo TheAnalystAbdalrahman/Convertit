@@ -31,25 +31,25 @@ const waiting = (name: string, item: number | null = 0): Row => ({
 });
 
 test('each file says what happened to it, with the saving', () => {
-  let row = applyEvent(waiting('report.pdf'), { kind: 'optimizing' }, t);
+  let row = applyEvent(waiting('report.pdf'), { kind: 'optimizing' });
   assert.equal(compressRowStatus(row, undefined, t), 'Compressing…');
-  row = applyEvent(row, { kind: 'validating' }, t);
+  row = applyEvent(row, { kind: 'validating' });
   assert.equal(compressRowStatus(row, undefined, t), 'Checking the result…');
   const sizes = { before: 2_000_000, after: 1_500_000 };
-  const smaller = applyEvent(row, { kind: 'finished', name: 'report optimized.pdf', sizes }, t);
+  const smaller = applyEvent(row, { kind: 'finished', name: 'report optimized.pdf', sizes });
   assert.equal(smaller.outcome, 'converted');
   assert.equal(compressRowStatus(smaller, sizes, t), 'Saved report optimized.pdf: 1.9 MB to 1.4 MB, 25% smaller.');
   const message = 'This PDF is digitally signed. Optimizing it would invalidate the signature, so it was left as it is.';
-  const kept = applyEvent(row, { kind: 'skipped', message, cleaned: true }, t);
+  const kept = applyEvent(row, { kind: 'skipped', message, cleaned: true });
   assert.equal(kept.outcome, 'kept');
   assert.equal(compressRowStatus(kept, undefined, t), message);
 });
 
 test('the batch reads as one line, counting files left as they were', () => {
   const sizes = new Map([[0, { before: 3_000_000, after: 1_000_000 }]]);
-  const smaller = applyEvent(waiting('a.pdf'), { kind: 'finished', name: 'a optimized.pdf' }, t);
-  const kept = applyEvent(waiting('b.pdf', 1), { kind: 'skipped', message: 'No saving.', cleaned: true }, t);
-  const failed = applyEvent(waiting('c.pdf', 2), { kind: 'failed', message: 'Damaged.', cleaned: true }, t);
+  const smaller = applyEvent(waiting('a.pdf'), { kind: 'finished', name: 'a optimized.pdf' });
+  const kept = applyEvent(waiting('b.pdf', 1), { kind: 'skipped', message: 'No saving.', cleaned: true });
+  const failed = applyEvent(waiting('c.pdf', 2), { kind: 'failed', message: 'Damaged.', cleaned: true });
   const rows = [smaller, kept, failed, waiting('d.png', null)];
   assert.equal(compressStatus(rows, false, sizes, t), 'Compressing 3 files: 3 done.');
   assert.equal(

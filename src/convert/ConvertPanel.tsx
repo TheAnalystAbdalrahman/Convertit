@@ -16,7 +16,7 @@ import type { ImageFormat } from './inspection';
 import { applyEvent, type BatchEvent, batchStatus, isActive, planBatch, type Row, rowStatus } from './queue';
 import { VirtualList } from './VirtualList';
 import { StatusLine } from '../StatusLine';
-import { useI18n } from '../i18n/i18n';
+import { say, useI18n } from '../i18n/i18n';
 
 const ROW_HEIGHT = 64;
 const LIST_HEIGHT = ROW_HEIGHT * 6;
@@ -129,7 +129,7 @@ export function ConvertPanel({
   const index = fileIndex < names.length ? fileIndex : 0;
   const fileTracks = tracksOf(index);
   const chosenTrack = trackOf(index);
-  const plan = planBatch(names, detailOf, preset, trackOf, t);
+  const plan = planBatch(names, detailOf, preset, trackOf);
   const ready = plan.items.length;
   const running = batch !== null && !batch.done;
   const limit = limits ? Math.min(atOnce ?? limits.default, limits.max) : 1;
@@ -157,7 +157,7 @@ export function ConvertPanel({
       if (at === undefined) return;
       update(current, (state) => ({
         ...state,
-        rows: state.rows.map((row, i) => (i === at ? applyEvent(row, message.event, t) : row)),
+        rows: state.rows.map((row, i) => (i === at ? applyEvent(row, message.event) : row)),
       }));
     });
     const mine = { run: current, cancel: false };
@@ -218,7 +218,7 @@ export function ConvertPanel({
   if (names.length === 0) return null;
 
   const single = batch?.rows.length === 1 ? batch.rows[0] : null;
-  const reason = names.length === 1 ? blocker(detailOf(0), preset, trackOf(0), t) : null;
+  const reason = names.length === 1 ? blocker(detailOf(0), preset, trackOf(0)) : null;
   const skipped = names.length - ready;
 
   // Before a batch runs, several files that are not all convertible show what will be
@@ -384,7 +384,7 @@ export function ConvertPanel({
             Convert
           </button>
         )}
-        {!running && reason && <p className="hint">{reason}</p>}
+        {!running && reason && <p className="hint">{say(reason, t)}</p>}
         {!running && names.length > 1 && (
           <p className="hint">
             {ready === 0

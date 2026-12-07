@@ -1,6 +1,6 @@
 /** Batch queue model (#19): one row per chosen file, and how a batch reads on the page. */
-import type { Translate } from '../i18n/i18n';
-import { blocker, type ConvertEvent, type JobState, type Preset, advance, runningText } from './job';
+import { type Message, say, type Translate } from '../i18n/i18n';
+import { blocker, type ConvertEvent, endingText, type JobState, type Preset, advance, runningText } from './job';
 import type { FileDetail } from './inspection';
 
 /** Sent by Rust during a batch: each item's events, then one summary. */
@@ -11,7 +11,8 @@ export type BatchEvent =
 /** How an item ended. `kept`: Rust left the file as it is on purpose, and made nothing. */
 export type Outcome = 'converted' | 'failed' | 'cancelled' | 'kept';
 
-export type RowState = { stage: 'waiting' } | { stage: 'skipped'; reason: string } | JobState;
+/** A skipped row keeps why: Rust's or a tool's own words, or a message. */
+export type RowState = { stage: 'waiting' } | { stage: 'skipped'; reason: string | Message } | JobState;
 
 export interface Row {
   name: string;
@@ -36,13 +37,12 @@ export function planBatch(
   detailOf: (index: number) => FileDetail | undefined,
   preset: Preset,
   trackOf: (index: number) => number | null,
-  t: Translate,
 ): { rows: Row[]; items: BatchItem[] } {
   const rows: Row[] = [];
   const items: BatchItem[] = [];
   names.forEach((name, index) => {
     const track = trackOf(index);
-    const reason = blocker(detailOf(index), preset, track, t);
+    const reason = blocker(detailOf(index), preset, track);
     if (reason) {
       rows.push({ name, item: null, state: { stage: 'skipped', reason }, outcome: null });
     } else {
@@ -60,12 +60,12 @@ const OUTCOMES: Partial<Record<ConvertEvent['kind'], Outcome>> = {
   skipped: 'kept',
 };
 
-/** The row after one of its item's events, its messages in the language of `t`. */
-export function applyEvent(row: Row, event: ConvertEvent, t: Translate): Row {
+/** The row after one of its item's events. */
+export function applyEvent(row: Row, event: ConvertEvent): Row {
   if (row.state.stage === 'skipped' || row.outcome) return row;
   const from: JobState =
     row.state.stage === 'waiting' ? { stage: 'starting', name: row.name, fraction: null } : row.state;
-  return { ...row, state: advance(from, event, t), outcome: OUTCOMES[event.kind] ?? null };
+  return { ...row, state: advance(from, event), outcome: OUTCOMES[event.kind] ?? null };
 }
 
 export function isActive(row: Row): boolean {
@@ -79,7 +79,7 @@ export function rowStatus(row: Row, t: Translate): string {
     case 'waiting':
       return t('queue.waiting');
     case 'skipped':
-      return t('queue.skipped', { reason: state.reason });
+      return t('queue.skipped', { reason: say(state.reason, t) });
     case 'starting':
       return t('queue.reading');
     case 'converting':
@@ -89,7 +89,7 @@ export function rowStatus(row: Row, t: Translate): string {
     case 'validating':
       return t('queue.checking');
     case 'ended':
-      return state.message;
+      return endingText(state.ending, t);
     default:
       return '';
   }
@@ -120,7 +120,7 @@ export function batchStatus(rows: Row[], done: boolean, t: Translate): string {
   // One file reads as before: its own progress and ending.
   if (rows.length === 1 && rows[0].state.stage !== 'skipped') {
     const [{ name, state }] = rows;
-    if (state.stage === 'ended') return state.message;
+    if (state.stage === 'ended') return endingText(state.ending, t);
     if (state.stage === 'waiting' || state.stage === 'idle') {
       return runningText({ stage: 'starting', name, fraction: null }, t);
     }

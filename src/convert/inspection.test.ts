@@ -9,6 +9,7 @@ import {
   formatDuration,
   inspectionSummary,
 } from './inspection';
+import { createI18n, say } from '../i18n/i18n';
 import { t } from '../testing/english';
 
 test('durations read as m:ss or h:mm:ss', () => {
@@ -58,25 +59,31 @@ test('summaries list every audio track in order', () => {
 test('images read as their type and shown size, and updates become details', () => {
   const image = { format: 'webp', width: 1200, height: 800 } as const;
   assert.strictEqual(describeImage(image, t), 'WebP · 1200 × 800');
-  assert.deepEqual(detailOf({ summary: null, image, error: null }, t), { image });
-  assert.deepEqual(detailOf({ summary: null, image: null, error: 'Damaged.' }, t), { error: 'Damaged.' });
-  assert.deepEqual(detailOf({ summary: null, error: null }, t), { error: 'This file could not be read.' });
+  assert.deepEqual(detailOf({ summary: null, image, error: null }), { image });
+  assert.deepEqual(detailOf({ summary: null, image: null, error: 'Damaged.' }), { error: 'Damaged.' });
+  const silent = detailOf({ summary: null, error: null });
+  assert.deepEqual(silent, { error: { key: 'inspect.unreadable' } });
+  assert.strictEqual(describeDetail(silent, t), 'This file could not be read.');
   assert.strictEqual(describeDetail({ image }, t), 'WebP · 1200 × 800');
   assert.strictEqual(describeDetail({ error: 'Damaged.' }, t), 'Damaged.');
 });
 
 test('PDFs read as their page count, noting a repair', () => {
   const pdf = { pages: 20_000, repaired: false };
-  assert.deepEqual(detailOf({ summary: null, image: null, pdf, error: null }, t), { pdf });
+  assert.deepEqual(detailOf({ summary: null, image: null, pdf, error: null }), { pdf });
   assert.strictEqual(describeDetail({ pdf }, t), 'PDF · 20,000 pages');
   assert.strictEqual(describePdf({ pages: 1, repaired: false }, t), 'PDF · 1 page');
   assert.strictEqual(describePdf({ pages: 2, repaired: true }, t), 'PDF · 2 pages · damaged, but readable');
 });
 
 test('the summary after reading says how many files failed, and never calls none ready', () => {
-  assert.strictEqual(inspectionSummary(3, 0, t), 'Read 3 files.');
-  assert.strictEqual(inspectionSummary(1, 0, t), 'Read 1 file.');
-  assert.strictEqual(inspectionSummary(3, 1, t), 'Read 3 files. 1 could not be read; the others are ready.');
-  assert.strictEqual(inspectionSummary(1000, 1000, t), 'None of the 1,000 files could be read.');
-  assert.strictEqual(inspectionSummary(1, 1, t), 'The file could not be read.');
+  const summary = (count: number, failed: number) => say(inspectionSummary(count, failed), t);
+  assert.strictEqual(summary(3, 0), 'Read 3 files.');
+  assert.strictEqual(summary(1, 0), 'Read 1 file.');
+  assert.strictEqual(summary(3, 1), 'Read 3 files. 1 could not be read; the others are ready.');
+  assert.strictEqual(summary(1000, 1000), 'None of the 1,000 files could be read.');
+  assert.strictEqual(summary(1, 1), 'The file could not be read.');
+  // The summary is kept as a message, so it reads in the language shown now.
+  const { t: arabic } = createI18n('ar', { inspect: { oneUnreadable: 'تعذّرت قراءة الملف.' } });
+  assert.strictEqual(say(inspectionSummary(1, 1), arabic), 'تعذّرت قراءة الملف.');
 });

@@ -1,5 +1,5 @@
 /** Formatting for the inspection results shown under chosen files. */
-import type { Translate } from '../i18n/i18n';
+import { type Message, say, type Translate } from '../i18n/i18n';
 
 export interface AudioTrack {
   index: number;
@@ -48,24 +48,22 @@ export type FileDetail =
   | { summary: MediaSummary }
   | { image: ImageSummary }
   | { pdf: PdfSummary }
-  | { error: string };
+  /** Rust's own reason, or a message when it gave none. */
+  | { error: string | Message };
 
 export const IMAGE_FORMAT_NAMES: Record<ImageFormat, string> = { jpeg: 'JPEG', png: 'PNG', webp: 'WebP' };
 
 /** What one inspection update says about its file. */
-export function detailOf(
-  update: {
-    summary: MediaSummary | null;
-    image?: ImageSummary | null;
-    pdf?: PdfSummary | null;
-    error: string | null;
-  },
-  t: Translate,
-): FileDetail {
+export function detailOf(update: {
+  summary: MediaSummary | null;
+  image?: ImageSummary | null;
+  pdf?: PdfSummary | null;
+  error: string | null;
+}): FileDetail {
   if (update.summary) return { summary: update.summary };
   if (update.image) return { image: update.image };
   if (update.pdf) return { pdf: update.pdf };
-  return { error: update.error ?? t('inspect.unreadable') };
+  return { error: update.error ?? { key: 'inspect.unreadable' } };
 }
 
 /** `m:ss` or `h:mm:ss`. Unknown or invalid lengths read "unknown length". */
@@ -121,15 +119,15 @@ export function describePdf(pdf: PdfSummary, t: Translate): string {
 }
 
 /** The line shown once every chosen file has been read; each failed file says why. */
-export function inspectionSummary(count: number, failed: number, t: Translate): string {
-  if (failed === 0) return t('inspect.read', { count });
-  if (failed >= count) return count === 1 ? t('inspect.oneUnreadable') : t('inspect.noneRead', { count });
-  return t('inspect.someUnreadable', { count, failed });
+export function inspectionSummary(count: number, failed: number): Message {
+  if (failed === 0) return { key: 'inspect.read', params: { count } };
+  if (failed >= count) return count === 1 ? { key: 'inspect.oneUnreadable' } : { key: 'inspect.noneRead', params: { count } };
+  return { key: 'inspect.someUnreadable', params: { count, failed } };
 }
 
 /** The line shown under a chosen file. */
 export function describeDetail(detail: FileDetail, t: Translate): string {
-  if ('error' in detail) return detail.error;
+  if ('error' in detail) return say(detail.error, t);
   if ('image' in detail) return describeImage(detail.image, t);
   if ('pdf' in detail) return describePdf(detail.pdf, t);
   return describe(detail.summary, t);
