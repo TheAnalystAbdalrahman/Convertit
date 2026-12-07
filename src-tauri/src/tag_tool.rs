@@ -10,6 +10,8 @@
 //! A copy's temporary file is recorded in the job history before it stops deleting itself,
 //! so one a crash leaves is removed at the next launch. The source is held open, with no
 //! writer allowed, while it is copied. Closing the window stops a save and waits for it.
+//!
+//! Covers are shown on the page as small PNG previews made here, as `data:` URLs.
 
 use std::collections::HashSet;
 use std::fs::{File, Metadata, OpenOptions};
@@ -28,7 +30,7 @@ use crate::convert_job::{self, JobEnd};
 use crate::job_history::JobHistory;
 use crate::job_store::Partial;
 use crate::output_file::{PublishError, ReservedOutput, drive_full};
-use crate::{free_space, inputs, media_split};
+use crate::{free_space, image_convert, inputs, media_split};
 
 const MAIN_WINDOW: &str = "main";
 const RUNNING: &str = "Tagged copies are being saved. Stop them or wait until they finish.";
@@ -40,6 +42,8 @@ const LABEL: &str = "tagged";
 /// How much of a file is copied between asks whether to stop.
 const CHUNK: usize = 1 << 20;
 const IN_USE: &str = "Another program is writing to this file. Try again once it has finished.";
+/// The longest side of a cover's preview, in pixels.
+const PREVIEW_SIDE: u32 = 192;
 
 /// Files and a cover chosen for Tags. Separate from the other tools' selections.
 #[derive(Default)]
@@ -320,6 +324,8 @@ pub enum CoverPick {
         width: u32,
         height: u32,
         bytes: usize,
+        /// A small PNG of it, as a `data:` URL.
+        preview: Option<String>,
     },
     Cancelled,
 }
@@ -476,13 +482,95 @@ pub async fn choose_cover_image(
     };
     let name = inputs::display_names(std::slice::from_ref(&path)).remove(0);
     let id = state.choose_cover(path)?;
+    let bytes = image.bytes().len();
+    let (width, height) = (image.width(), image.height());
+    let preview = tauri::async_runtime::spawn_blocking(move || preview(image.bytes()))
+        .await
+        .ok()
+        .flatten();
     Ok(CoverPick::Chosen {
         id,
         name,
-        width: image.width(),
-        height: image.height(),
-        bytes: image.bytes().len(),
+        width,
+        height,
+        bytes,
+        preview,
     })
+}
+
+/// A small PNG of the cover the chosen file at `index` shows, as a `data:` URL, or `None` when
+/// it has none, or none that can be shown. `version` must be the selection's.
+#[tauri::command]
+pub async fn cover_preview(
+    window: tauri::WebviewWindow,
+    version: u64,
+    index: usize,
+) -> Result<Option<String>, String> {
+    if window.label() != MAIN_WINDOW {
+        return Err("Tags are only available in the main window.".into());
+    }
+    let app = window.app_handle().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<TagState>();
+        let path = {
+            let selection = state
+                .selection
+                .lock()
+                .map_err(|_| "The selection could not be read.")?;
+            match selection.0.get(index) {
+                Some(path) if selection.1 == version => path.clone(),
+                _ => return Err("The chosen files changed. Choose them again.".to_string()),
+            }
+        };
+        let cover = audio_tags::read_cover(&path).map_err(|error| error.message().to_owned())?;
+        Ok(cover.and_then(|bytes| preview(&bytes)))
+    })
+    .await
+    .map_err(|_| "The cover could not be shown.".to_string())?
+}
+
+/// `image`, a JPEG, PNG or WebP file, as a PNG at most [`PREVIEW_SIDE`] pixels on its longer
+/// side, shown as it is turned, in a `data:` URL. `None` for an image that cannot be decoded
+/// within the converter's limits.
+fn preview(image: &[u8]) -> Option<String> {
+    preview_png(image).map(|png| format!("data:image/png;base64,{}", base64(&png)))
+}
+
+fn preview_png(image: &[u8]) -> Option<Vec<u8>> {
+    let decoded = image_convert::decode(image).ok()?;
+    let image = decoded.image;
+    // Made smaller to fit, never larger.
+    let small = if image.width() > PREVIEW_SIDE || image.height() > PREVIEW_SIDE {
+        image.thumbnail(PREVIEW_SIDE, PREVIEW_SIDE)
+    } else {
+        image
+    }
+    .into_rgba8();
+    let mut png = Vec::new();
+    small
+        .write_with_encoder(image::codecs::png::PngEncoder::new(&mut png))
+        .ok()?;
+    Some(png)
+}
+
+/// `bytes` in standard Base64, with padding.
+fn base64(bytes: &[u8]) -> String {
+    const DIGITS: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut text = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let group = chunk.iter().enumerate().fold(0u32, |group, (at, &byte)| {
+            group | u32::from(byte) << (16 - 8 * at)
+        });
+        for at in 0..4 {
+            if at <= chunk.len() {
+                let digit = (group >> (18 - 6 * at)) & 0x3F;
+                text.push(char::from(DIGITS[digit as usize]));
+            } else {
+                text.push('=');
+            }
+        }
+    }
+    text
 }
 
 /// Saves a tagged copy of each chosen file at `files`, each with `edit`, beside its source.

@@ -593,3 +593,71 @@ fn stop_is_heard_while_a_large_file_is_copied() {
     );
     assert_eq!(names(&dir), ["long.mp3"]);
 }
+
+#[test]
+fn base64_is_standard_with_padding() {
+    for (bytes, text) in [
+        (&b""[..], ""),
+        (b"f", "Zg=="),
+        (b"fo", "Zm8="),
+        (b"foo", "Zm9v"),
+        (b"foob", "Zm9vYg=="),
+        (b"fooba", "Zm9vYmE="),
+        (b"foobar", "Zm9vYmFy"),
+        (&[0xFB, 0xFF, 0xBF], "+/+/"),
+    ] {
+        assert_eq!(base64(bytes), text);
+    }
+}
+
+#[test]
+fn a_preview_is_a_small_png_of_the_image_as_it_is_shown() {
+    let mut wide = Vec::new();
+    image::RgbImage::from_pixel(400, 200, image::Rgb([200, 30, 30]))
+        .write_to(&mut io::Cursor::new(&mut wide), image::ImageFormat::Png)
+        .unwrap();
+    let png = preview_png(&wide).unwrap();
+    let small = image::load_from_memory_with_format(&png, image::ImageFormat::Png).unwrap();
+    assert_eq!((small.width(), small.height()), (192, 96));
+    assert_eq!(small.to_rgba8().get_pixel(10, 10).0, [200, 30, 30, 255]);
+    // A small image stays its own size.
+    let mut tiny = Vec::new();
+    image::RgbImage::new(20, 10)
+        .write_to(&mut io::Cursor::new(&mut tiny), image::ImageFormat::Jpeg)
+        .unwrap();
+    let small = image::load_from_memory(&preview_png(&tiny).unwrap()).unwrap();
+    assert_eq!((small.width(), small.height()), (20, 10));
+    assert!(
+        preview(&tiny)
+            .unwrap()
+            .starts_with("data:image/png;base64,iVBORw0KGgo")
+    );
+    assert_eq!(preview(b"GIF89a not shown"), None);
+}
+
+#[test]
+fn the_cover_a_file_shows_is_read_as_the_file_holds_it() {
+    let dir = TempDir::new("tag-read-cover");
+    let png = dir.0.join("front.png");
+    image::RgbImage::new(20, 10).save(&png).unwrap();
+    let untagged = copy(&dir, "untagged.mp3", "untagged.mp3");
+    assert_eq!(audio_tags::read_cover(&untagged), Ok(None));
+    for fixture in ["v24.mp3", "aac.m4a", "tone.flac", "vorbis.ogg"] {
+        let source = copy(&dir, fixture, fixture);
+        let edit = TagEdit {
+            cover: Change::Set(write::load_cover(&png).unwrap()),
+            ..TagEdit::default()
+        };
+        let JobEnd::Finished { output, .. } = tagged(&source, &edit, NEVER) else {
+            panic!("{fixture}: no copy");
+        };
+        assert_eq!(
+            audio_tags::read_cover(&output),
+            Ok(Some(fs::read(&png).unwrap())),
+            "{fixture}"
+        );
+    }
+    let text = dir.0.join("notes.txt");
+    fs::write(&text, b"notes").unwrap();
+    assert_eq!(audio_tags::read_cover(&text), Err(TagError::Unsupported));
+}

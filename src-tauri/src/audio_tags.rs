@@ -128,8 +128,27 @@ pub fn read_tags(path: &Path) -> Result<Tags, TagError> {
     read_from(&mut file, named)
 }
 
+/// The image the reader shows as the cover of the music file at `path`, as the file holds
+/// it, or `None` when it has none.
+pub fn read_cover(path: &Path) -> Result<Option<Vec<u8>>, TagError> {
+    let named = AudioFormat::from_path(path).ok_or(TagError::Unsupported)?;
+    let mut file = File::open(path).map_err(|_| TagError::Unreadable)?;
+    let (_, tagged) = read_tagged(&mut file, named)?;
+    let (front, _) = shown_pictures(&in_order(&tagged));
+    Ok(front.map(|picture| picture.data().to_vec()))
+}
+
 /// Reads the tags of `file`, whose name says it holds `named`.
 fn read_from(file: &mut File, named: AudioFormat) -> Result<Tags, TagError> {
+    let (format, tagged) = read_tagged(file, named)?;
+    Ok(from_tags(format, &in_order(&tagged)))
+}
+
+/// Reads `file`, whose name says it holds `named`, as the format it holds.
+fn read_tagged(
+    file: &mut File,
+    named: AudioFormat,
+) -> Result<(AudioFormat, lofty::file::TaggedFile), TagError> {
     let (format, options) = check_format(file, named)?;
     let file = Probe::new(BufReader::new(file))
         .options(options)
@@ -143,12 +162,31 @@ fn read_from(file: &mut File, named: AudioFormat) -> Result<Tags, TagError> {
                 TagError::Unreadable
             }
         })?;
-    // The format's main tag first, such as ID3v2 in an MP3; an older one, such as ID3v1,
-    // fills in what it does not say.
+    Ok((format, file))
+}
+
+/// The tags of `file`: the format's main tag first, such as ID3v2 in an MP3, so that an older
+/// one, such as ID3v1, fills in only what it does not say.
+fn in_order(file: &lofty::file::TaggedFile) -> Vec<&Tag> {
     let primary = file.primary_tag_type();
     let mut tags: Vec<&Tag> = file.tags().iter().collect();
     tags.sort_by_key(|tag| tag.tag_type() != primary);
-    Ok(from_tags(format, &tags))
+    tags
+}
+
+/// The picture shown as the cover, and the images it is among: those of the first tag that
+/// has any. The cover is the front cover, or the first image when none is marked as the front.
+fn shown_pictures<'a>(tags: &[&'a Tag]) -> (Option<&'a Picture>, &'a [Picture]) {
+    let pictures = tags
+        .iter()
+        .map(|tag| tag.pictures())
+        .find(|pictures| !pictures.is_empty())
+        .unwrap_or_default();
+    let front = pictures
+        .iter()
+        .find(|picture| picture.pic_type() == PictureType::CoverFront)
+        .or_else(|| pictures.first());
+    (front, pictures)
 }
 
 /// Checks that `file` holds what its name says, `named`, judged from its content alone, and
@@ -280,16 +318,7 @@ fn from_tags(format: AudioFormat, tags: &[&Tag]) -> Tags {
             .map(str::to_owned)
     };
     let number = |get: &dyn Fn(&Tag) -> Option<u32>| tags.iter().find_map(|tag| get(tag));
-    // The images of the first tag that has any.
-    let pictures = tags
-        .iter()
-        .map(|tag| tag.pictures())
-        .find(|pictures| !pictures.is_empty())
-        .unwrap_or_default();
-    let front = pictures
-        .iter()
-        .find(|picture| picture.pic_type() == PictureType::CoverFront)
-        .or_else(|| pictures.first());
+    let (front, pictures) = shown_pictures(tags);
     Tags {
         format,
         title: first(&|tag| text(tag.title().as_deref())),

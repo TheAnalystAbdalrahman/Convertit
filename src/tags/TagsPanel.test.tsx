@@ -45,6 +45,9 @@ const FILES: TagFile[] = [
   { name: 'fake.mp3', tags: null, error: 'This file is not the type its name says.' },
 ];
 
+const CURRENT = 'data:image/png;base64,Y3VycmVudA==';
+const NEW = 'data:image/png;base64,bmV3';
+
 let container: HTMLDivElement;
 let root: Root;
 /** Ends the pending `save_tagged_copies` call, as Rust does once the run is over. */
@@ -61,7 +64,9 @@ beforeEach(() => {
       case 'choose_tag_files':
         return { kind: 'chosen', files: FILES, skipped: '1 item skipped: 1 folder', version: 5 };
       case 'choose_cover_image':
-        return { kind: 'chosen', id: 2, name: 'front.png', width: 800, height: 800, bytes: 1234 };
+        return { kind: 'chosen', id: 2, name: 'front.png', width: 800, height: 800, bytes: 1234, preview: NEW };
+      case 'cover_preview':
+        return CURRENT;
       case 'save_tagged_copies':
         return new Promise<void>((resolve) => {
           finishRun = resolve;
@@ -327,4 +332,30 @@ test('Stop asks Rust to stop this run, and the summary says it stopped', async (
 test('without the desktop app, nothing can be chosen', () => {
   act(() => root.render(<TagsPanel desktop={false} />));
   assert.isTrue(button('Choose music files')!.disabled);
+});
+
+test('one ticked file shows its cover, and a chosen cover shows in its place', async () => {
+  act(() => root.render(<TagsPanel desktop />));
+  await choose();
+  const images = () => [...container.querySelectorAll('img')].map((image) => [image.alt, image.getAttribute('src')]);
+  // Two files are ticked, so no one cover is shown.
+  assert.deepEqual(images(), []);
+  await act(async () => boxes()[1].click());
+  assert.deepEqual(images(), [['The cover of one.mp3', CURRENT]]);
+  assert.deepEqual(
+    invoke.mock.calls.filter(([command]) => command === 'cover_preview').map(([, args]) => args),
+    [{ version: 5, index: 0 }],
+  );
+  await act(async () => button('Choose a JPEG or PNG')!.click());
+  assert.deepEqual(images(), [['The new cover, front.png', NEW]]);
+  await act(async () => button('Remove the cover')!.click());
+  assert.deepEqual(images(), []);
+  // A file without a cover asks for none.
+  await act(async () => button('Keep the cover as it is')!.click());
+  await act(async () => {
+    boxes()[0].click();
+    boxes()[1].click();
+  });
+  assert.deepEqual(images(), []);
+  assert.lengthOf(invoke.mock.calls.filter(([command]) => command === 'cover_preview'), 1);
 });

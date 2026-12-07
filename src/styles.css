@@ -827,6 +827,14 @@ button {
   gap: 0.25rem 0.75rem;
 }
 
+.tag-covers img {
+  display: block;
+  max-width: 12rem;
+  max-height: 12rem;
+  border: 1px solid var(--ink);
+  border-radius: 0.5rem;
+}
+
 .tag-change [data-error] {
   font-weight: 600;
 }
