@@ -5,6 +5,7 @@ import { applyEvent, type BatchEvent, type BatchItem, isActive, type Row } from 
 import { VirtualList } from '../convert/VirtualList';
 import { StatusLine } from '../StatusLine';
 import { compressBlocker, compressRowStatus, compressStatus, type Sizes } from './model';
+import { useI18n } from '../i18n/i18n';
 
 const ROW_HEIGHT = 64;
 const LIST_HEIGHT = ROW_HEIGHT * 6;
@@ -66,6 +67,7 @@ export function CompressPanel({
   /** Called when a batch has ended, however it ended. */
   onEnded?: () => void;
 }) {
+  const { t } = useI18n();
   const id = useId();
   const [atOnce, setAtOnce] = useState(1);
   const [batch, setBatch] = useState<Run | null>(null);
@@ -123,7 +125,7 @@ export function CompressPanel({
       if (at === undefined) return;
       update(current, (state) => ({
         ...state,
-        rows: state.rows.map((row, i) => (i === at ? applyEvent(row, event) : row)),
+        rows: state.rows.map((row, i) => (i === at ? applyEvent(row, event, t) : row)),
         sizes:
           event.kind === 'finished' && event.sizes ? new Map(state.sizes).set(at, event.sizes) : state.sizes,
       }));
@@ -198,7 +200,7 @@ export function CompressPanel({
         ? 'Cancelling…'
         : !batch && row.state.stage === 'waiting'
           ? 'Will be compressed'
-          : compressRowStatus(row, sizes.get(at));
+          : compressRowStatus(row, sizes.get(at), t);
     return (
       <div className="queue-row" data-outcome={row.outcome ?? undefined}>
         <span className="file-name" title={row.name}>
@@ -276,7 +278,7 @@ export function CompressPanel({
       <StatusLine
         className="job-status"
         ok={batch?.done && single?.outcome ? single.outcome !== 'failed' && single.outcome !== 'cancelled' : undefined}
-        text={batch ? (running && cancelling ? 'Cancelling…' : compressStatus(batch.rows, batch.done, sizes)) : ''}
+        text={batch ? (running && cancelling ? 'Cancelling…' : compressStatus(batch.rows, batch.done, sizes, t)) : ''}
         urgent={!running || cancelling}
       />
       {rows.length > 1 && (

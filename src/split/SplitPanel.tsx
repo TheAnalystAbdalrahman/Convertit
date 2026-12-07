@@ -19,6 +19,7 @@ import {
 } from './model';
 import { checkRanges, everyPage, overlaps, partName, rangeLabel, readRanges } from './ranges';
 import { StatusLine } from '../StatusLine';
+import { useI18n } from '../i18n/i18n';
 
 function errorText(error: unknown, fallback: string) {
   return typeof error === 'string' ? error : fallback;
@@ -65,6 +66,7 @@ export function SplitPanel({
   /** Called when a split has ended, however it ended. */
   onEnded?: () => void;
 }) {
+  const { t } = useI18n();
   const id = useId();
   const [fileIndex, setFileIndex] = useState(0);
   const [fields, setFields] = useState<Field[]>([{ key: 0, start: '0:00', end: '' }]);
@@ -213,7 +215,7 @@ export function SplitPanel({
         const now =
           event.kind === 'cutAt'
             ? { ...was, cutAt: { startMs: event.startMs, endMs: event.endMs } }
-            : { ...was, row: applyEvent(was.row, event) };
+            : { ...was, row: applyEvent(was.row, event, t) };
         const ended = was.row.outcome === null && now.row.outcome !== null ? [...state.ended, item] : state.ended;
         return { ...state, rows: state.rows.map((row, at) => (at === item ? now : row)), ended };
       });
@@ -319,7 +321,7 @@ export function SplitPanel({
           <span className="file-name">{names[index]}</span>
           {detail && (
             <span className="file-detail" data-error={'error' in detail || undefined}>
-              {describeDetail(detail)}
+              {describeDetail(detail, t)}
             </span>
           )}
         </p>
@@ -433,7 +435,7 @@ export function SplitPanel({
             >
               {tracks.map((item, i) => (
                 <option key={item.index} value={item.index}>
-                  {`Track ${i + 1}: ${trackLabel(item)}`}
+                  {`Track ${i + 1}: ${trackLabel(item, t)}`}
                 </option>
               ))}
             </select>

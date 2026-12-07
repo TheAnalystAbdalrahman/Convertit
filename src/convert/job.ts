@@ -1,4 +1,5 @@
 /** Convert job model: what can be converted, and how a running job reads on the page. */
+import type { Translate } from '../i18n/i18n';
 import { IMAGE_FORMAT_NAMES, type FileDetail, type ImageFormat } from './inspection';
 
 export type AudioPreset = 'mp3' | 'original' | 'm4aCopy' | 'mp3Small' | 'm4aSmall' | 'wav' | 'flac';
@@ -70,61 +71,63 @@ export function isImagePreset(preset: Preset): preset is ImagePreset {
   return typeof preset === 'object';
 }
 
-export const PRESETS: { value: AudioPreset; label: string; hint: string }[] = [
-  { value: 'mp3', label: 'MP3', hint: 'Plays everywhere. Re-encoded at high quality.' },
-  {
-    value: 'original',
-    label: 'Keep original',
-    hint: 'Copies the audio as it is into M4A, MP3, FLAC or WAV. Other audio is converted, and you are told.',
-  },
-  { value: 'mp3Small', label: 'MP3, smaller', hint: 'About 115 kbit/s. Fine for speech and casual listening.' },
-  {
-    value: 'm4aSmall',
-    label: 'M4A, 128 kbit/s',
-    hint: 'Re-encoded to AAC at a fixed 128 kbit/s.',
-  },
-  { value: 'wav', label: 'WAV', hint: 'Uncompressed 16-bit audio for editing. Large files.' },
-  { value: 'flac', label: 'FLAC', hint: 'Lossless up to 24-bit audio; deeper audio is kept at 24 bits. Larger than MP3 or M4A.' },
-];
+const AUDIO_PRESETS = ['mp3', 'original', 'mp3Small', 'm4aSmall', 'wav', 'flac'] as const satisfies AudioPreset[];
+const IMAGE_FORMATS = ['jpeg', 'png', 'webp'] as const satisfies ImageFormat[];
+const QUALITIES = ['high', 'balanced', 'small'] as const satisfies ImageQuality[];
 
-export const IMAGE_FORMATS: { value: ImageFormat; label: string; hint: string }[] = [
-  { value: 'jpeg', label: 'JPEG', hint: 'For photos. Transparent areas become white.' },
-  { value: 'png', label: 'PNG', hint: 'Lossless, keeps transparency. Often larger.' },
-  { value: 'webp', label: 'WebP', hint: 'Small files that keep transparency.' },
-];
+/** The audio presets Convert offers, in order. */
+export function presets(t: Translate): { value: AudioPreset; label: string; hint: string }[] {
+  return AUDIO_PRESETS.map((value) => ({
+    value,
+    label: t(`preset.audio.${value}.label`),
+    hint: t(`preset.audio.${value}.hint`),
+  }));
+}
 
-export const QUALITIES: { value: ImageQuality; label: string; hint: string }[] = [
-  { value: 'high', label: 'High quality', hint: 'Hard to tell from the original.' },
-  { value: 'balanced', label: 'Balanced', hint: 'Good quality at a smaller size.' },
-  { value: 'small', label: 'Small size', hint: 'Smallest files; detail may soften.' },
-];
+export function imageFormats(t: Translate): { value: ImageFormat; label: string; hint: string }[] {
+  return IMAGE_FORMATS.map((value) => ({ value, label: IMAGE_FORMAT_NAMES[value], hint: t(`preset.imageHint.${value}`) }));
+}
+
+export function qualities(t: Translate): { value: ImageQuality; label: string; hint: string }[] {
+  return QUALITIES.map((value) => ({
+    value,
+    label: t(`preset.quality.${value}.label`),
+    hint: t(`preset.quality.${value}.hint`),
+  }));
+}
+
+const isAudioPreset = (preset: string): preset is (typeof AUDIO_PRESETS)[number] =>
+  (AUDIO_PRESETS as readonly string[]).includes(preset);
 
 /** Such as "MP3", "WebP, small size", "Merge", "Split 0:02.5 to 0:04.5, fast",
  * "Pages 1-3", "Rotate pages 90°" or "Delete pages". */
-export function presetLabel(preset: JobPreset): string {
-  if (preset === 'merge') return 'Merge';
-  if (preset === 'pdfOptimize') return 'Optimize PDF';
+export function presetLabel(preset: JobPreset, t: Translate): string {
+  if (preset === 'merge') return t('preset.merge');
+  if (preset === 'pdfOptimize') return t('preset.optimizePdf');
   if (isPdfEditPreset(preset)) {
     const { pdfEdit } = preset;
-    if (pdfEdit === 'delete') return 'Delete pages';
-    if (pdfEdit === 'extract') return 'Extract pages';
-    return `Rotate pages ${pdfEdit.rotate}°`;
+    if (pdfEdit === 'delete') return t('preset.deletePages');
+    if (pdfEdit === 'extract') return t('preset.extractPages');
+    return t('preset.rotatePages', { degrees: pdfEdit.rotate });
   }
   if (isPdfPagesPreset(preset)) {
     const { first, last } = preset.pdfPages;
-    if (last === null) return `Pages ${first} to the end`;
-    return first === last ? `Page ${first}` : `Pages ${first}-${last}`;
+    if (last === null) return t('preset.pagesToEnd', { first });
+    return first === last ? t('preset.page', { first }) : t('preset.pages', { first, last });
   }
   if (isCutPreset(preset)) {
     const { part, cut } = preset;
-    const how = cut === 'fast' ? 'fast' : `accurate, ${presetLabel(cut.accurate)}`;
-    return `Split ${clock(part.startMs)} to ${clock(part.endMs)}, ${how}`;
+    const times = { start: clock(part.startMs), end: clock(part.endMs) };
+    return cut === 'fast'
+      ? t('preset.splitFast', times)
+      : t('preset.splitAccurate', { ...times, preset: presetLabel(cut.accurate, t) });
   }
-  // "M4A, original quality" is no longer offered, but older jobs in the history used it.
-  if (preset === 'm4aCopy') return 'M4A, original quality';
-  if (!isImagePreset(preset)) return PRESETS.find((item) => item.value === preset)?.label ?? preset;
-  const quality = QUALITIES.find((item) => item.value === preset.quality)?.label ?? preset.quality;
-  return `${IMAGE_FORMAT_NAMES[preset.format] ?? preset.format}, ${quality.toLowerCase()}`;
+  if (preset === 'm4aCopy') return t('preset.m4aCopy');
+  if (!isImagePreset(preset)) return isAudioPreset(preset) ? t(`preset.audio.${preset}.label`) : preset;
+  const format = IMAGE_FORMAT_NAMES[preset.format] ?? preset.format;
+  return (QUALITIES as readonly string[]).includes(preset.quality)
+    ? t(`preset.quality.${preset.quality}.preset`, { format })
+    : `${format}, ${preset.quality}`;
 }
 
 export interface Progress {
@@ -154,26 +157,31 @@ export type JobState =
   | { stage: 'ended'; name: string; message: string; saved: string | null; ok: boolean };
 
 /** Why the chosen file and preset cannot be converted, or `null` when they can. */
-export function blocker(detail: FileDetail | undefined, preset: Preset, track: number | null) {
-  if (!detail) return 'Wait until this file has been read.';
+export function blocker(detail: FileDetail | undefined, preset: Preset, track: number | null, t: Translate) {
+  if (!detail) return t('job.notRead');
   if ('error' in detail) return detail.error;
   if ('image' in detail) {
-    return isImagePreset(preset) ? null : 'This is an image. Choose JPEG, PNG or WebP.';
+    return isImagePreset(preset) ? null : t('job.isImage');
   }
-  if ('pdf' in detail) return 'This is a PDF. Convert works with audio, video and image files.';
-  if (isImagePreset(preset)) return 'This is not an image. Choose an audio format.';
+  if ('pdf' in detail) return t('job.isPdf');
+  if (isImagePreset(preset)) return t('job.notImage');
   const tracks = detail.summary.audio;
-  if (tracks.length === 0) return 'This file has no audio track to convert.';
+  if (tracks.length === 0) return t('job.noAudio');
   const chosen = tracks.find((item) => item.index === track) ?? tracks[0];
   if (preset === 'm4aCopy' && chosen.codec !== 'aac') {
-    const codec = chosen.codec ? chosen.codec.toUpperCase() : 'an unknown format';
-    return `This track is ${codec}, not AAC, so it cannot be copied. Choose MP3 instead.`;
+    const codec = chosen.codec ? chosen.codec.toUpperCase() : t('job.unknownCodec');
+    return t('job.notAac', { codec });
   }
   return null;
 }
 
-/** The job state after `event`. */
-export function advance(state: JobState, event: ConvertEvent): JobState {
+/** `message`, saying when a temporary file was left behind. */
+function cleanedUp(message: string, cleaned: boolean, t: Translate): string {
+  return cleaned ? message : t('job.notRemoved', { message });
+}
+
+/** The job state after `event`, its messages in the language of `t`. */
+export function advance(state: JobState, event: ConvertEvent, t: Translate): JobState {
   if (state.stage === 'idle' || state.stage === 'ended') return state;
   const { name } = state;
   switch (event.kind) {
@@ -197,8 +205,8 @@ export function advance(state: JobState, event: ConvertEvent): JobState {
         ok: true,
         saved: event.name,
         message: [
-          `Saved ${event.name} next to the original.`,
-          event.larger ? 'It is larger than the original.' : null,
+          t('job.saved', { name: event.name }),
+          event.larger ? t('job.larger') : null,
           event.note ?? null,
         ]
           .filter(Boolean)
@@ -210,9 +218,7 @@ export function advance(state: JobState, event: ConvertEvent): JobState {
         name,
         ok: false,
         saved: null,
-        message: event.cleaned
-          ? 'Conversion cancelled. No output was kept.'
-          : 'Conversion cancelled, but a temporary file could not be removed.',
+        message: event.cleaned ? t('job.cancelled') : t('job.cancelledNotRemoved'),
       };
     case 'failed':
       return {
@@ -220,9 +226,7 @@ export function advance(state: JobState, event: ConvertEvent): JobState {
         name,
         ok: false,
         saved: null,
-        message: event.cleaned
-          ? event.message
-          : `${event.message} A temporary file could not be removed.`,
+        message: cleanedUp(event.message, event.cleaned, t),
       };
     case 'skipped':
       // The file was left as it is on purpose, such as a PDF that would not get smaller.
@@ -231,24 +235,22 @@ export function advance(state: JobState, event: ConvertEvent): JobState {
         name,
         ok: true,
         saved: null,
-        message: event.cleaned
-          ? event.message
-          : `${event.message} A temporary file could not be removed.`,
+        message: cleanedUp(event.message, event.cleaned, t),
       };
   }
 }
 
 /** Status text for a running job, such as "Converting song.mp4: 42%". */
-export function runningText(state: JobState): string {
+export function runningText(state: JobState, t: Translate): string {
   switch (state.stage) {
     case 'starting':
-      return `Reading ${state.name}…`;
+      return t('job.reading', { name: state.name });
     case 'converting':
       return state.fraction === null
-        ? `Converting ${state.name}…`
-        : `Converting ${state.name}: ${Math.round(state.fraction * 100)}%`;
+        ? t('job.converting', { name: state.name })
+        : t('job.convertingPercent', { name: state.name, percent: Math.round(state.fraction * 100) });
     case 'validating':
-      return `Checking the result for ${state.name}…`;
+      return t('job.checking', { name: state.name });
     default:
       return '';
   }

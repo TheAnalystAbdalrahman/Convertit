@@ -18,6 +18,7 @@ import { RenameWorkspace } from './rename/RenameWorkspace';
 import { PagesPanel } from './pages/PagesPanel';
 import { SplitPanel } from './split/SplitPanel';
 import { StatusLine } from './StatusLine';
+import { useI18n } from './i18n/i18n';
 import './styles.css';
 
 interface AppInfo {
@@ -129,6 +130,7 @@ function InputPicker({
   /** Called when a conversion ends. */
   onJobEnded: () => void;
 }) {
+  const { t } = useI18n();
   const [names, setNames] = useState<string[]>([]);
   const [picking, setPicking] = useState(false);
   const [dragging, setDragging] = useState(false);
@@ -165,7 +167,7 @@ function InputPicker({
       switch (update.kind) {
         case 'file': {
           read += 1;
-          const detail: FileDetail = detailOf(update);
+          const detail: FileDetail = detailOf(update, t);
           if ('error' in detail) failed += 1;
           setDetails((previous) => {
             const next = [...previous];
@@ -177,7 +179,7 @@ function InputPicker({
         }
         case 'done':
           setReading(false);
-          setInspectStatus(inspectionSummary(count, failed));
+          setInspectStatus(inspectionSummary(count, failed, t));
           break;
         case 'started':
           setGeneration(update.generation);
@@ -296,7 +298,7 @@ function InputPicker({
                 <span className="file-name">{name}</span>
                 {detail && (
                   <span className="file-detail" data-error={'error' in detail || undefined}>
-                    {describeDetail(detail)}
+                    {describeDetail(detail, t)}
                   </span>
                 )}
               </li>

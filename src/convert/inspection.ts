@@ -1,4 +1,5 @@
 /** Formatting for the inspection results shown under chosen files. */
+import type { Translate } from '../i18n/i18n';
 
 export interface AudioTrack {
   index: number;
@@ -52,21 +53,24 @@ export type FileDetail =
 export const IMAGE_FORMAT_NAMES: Record<ImageFormat, string> = { jpeg: 'JPEG', png: 'PNG', webp: 'WebP' };
 
 /** What one inspection update says about its file. */
-export function detailOf(update: {
-  summary: MediaSummary | null;
-  image?: ImageSummary | null;
-  pdf?: PdfSummary | null;
-  error: string | null;
-}): FileDetail {
+export function detailOf(
+  update: {
+    summary: MediaSummary | null;
+    image?: ImageSummary | null;
+    pdf?: PdfSummary | null;
+    error: string | null;
+  },
+  t: Translate,
+): FileDetail {
   if (update.summary) return { summary: update.summary };
   if (update.image) return { image: update.image };
   if (update.pdf) return { pdf: update.pdf };
-  return { error: update.error ?? 'This file could not be read.' };
+  return { error: update.error ?? t('inspect.unreadable') };
 }
 
 /** `m:ss` or `h:mm:ss`. Unknown or invalid lengths read "unknown length". */
-export function formatDuration(seconds: number | null): string {
-  if (seconds === null || !Number.isFinite(seconds) || seconds < 0) return 'unknown length';
+export function formatDuration(seconds: number | null, t: Translate): string {
+  if (seconds === null || !Number.isFinite(seconds) || seconds < 0) return t('inspect.unknownLength');
   const total = Math.round(seconds);
   const h = Math.floor(total / 3600);
   const m = Math.floor((total % 3600) / 60);
@@ -74,27 +78,27 @@ export function formatDuration(seconds: number | null): string {
   return h ? `${h}:${String(m).padStart(2, '0')}:${s}` : `${m}:${s}`;
 }
 
-export function channelLabel(channels: number | null): string | null {
+export function channelLabel(channels: number | null, t: Translate): string | null {
   switch (channels) {
     case null:
       return null;
     case 1:
-      return 'mono';
+      return t('inspect.mono');
     case 2:
-      return 'stereo';
+      return t('inspect.stereo');
     case 6:
       return '5.1';
     case 8:
       return '7.1';
     default:
-      return `${channels} channels`;
+      return t('inspect.channels', { count: channels });
   }
 }
 
-export function trackLabel(track: AudioTrack): string {
+export function trackLabel(track: AudioTrack, t: Translate): string {
   return [
-    track.codec ? track.codec.toUpperCase() : 'Unknown format',
-    channelLabel(track.channels),
+    track.codec ? track.codec.toUpperCase() : t('inspect.unknownFormat'),
+    channelLabel(track.channels, t),
     track.language,
   ]
     .filter(Boolean)
@@ -102,48 +106,52 @@ export function trackLabel(track: AudioTrack): string {
 }
 
 /** Such as "JPEG · 4000 × 3000". */
-export function describeImage(image: ImageSummary): string {
-  return `${IMAGE_FORMAT_NAMES[image.format]} · ${image.width} × ${image.height}`;
+export function describeImage(image: ImageSummary, t: Translate): string {
+  // Sizes are written without grouping, as image tools write them.
+  return t('inspect.image', {
+    format: IMAGE_FORMAT_NAMES[image.format],
+    width: String(image.width),
+    height: String(image.height),
+  });
 }
 
 /** Such as "PDF · 12 pages", noting when the file had to be repaired to be read. */
-export function describePdf(pdf: PdfSummary): string {
-  const pages = pdf.pages === 1 ? '1 page' : `${pdf.pages.toLocaleString('en-US')} pages`;
-  return pdf.repaired ? `PDF · ${pages} · damaged, but readable` : `PDF · ${pages}`;
+export function describePdf(pdf: PdfSummary, t: Translate): string {
+  return t(pdf.repaired ? 'inspect.pdfRepaired' : 'inspect.pdf', { count: pdf.pages });
+}
+
+/** The line shown once every chosen file has been read; each failed file says why. */
+export function inspectionSummary(count: number, failed: number, t: Translate): string {
+  if (failed === 0) return t('inspect.read', { count });
+  if (failed >= count) return count === 1 ? t('inspect.oneUnreadable') : t('inspect.noneRead', { count });
+  return t('inspect.someUnreadable', { count, failed });
 }
 
 /** The line shown under a chosen file. */
-/** The line shown once every chosen file has been read; each failed file says why. */
-export function inspectionSummary(count: number, failed: number): string {
-  const files = `${count} file${count === 1 ? '' : 's'}`;
-  if (failed === 0) return `Read ${files}.`;
-  if (failed >= count) return count === 1 ? 'The file could not be read.' : `None of the ${files} could be read.`;
-  return `Read ${files}. ${failed} could not be read; the others are ready.`;
-}
-
-export function describeDetail(detail: FileDetail): string {
+export function describeDetail(detail: FileDetail, t: Translate): string {
   if ('error' in detail) return detail.error;
-  if ('image' in detail) return describeImage(detail.image);
-  if ('pdf' in detail) return describePdf(detail.pdf);
-  return describe(detail.summary);
+  if ('image' in detail) return describeImage(detail.image, t);
+  if ('pdf' in detail) return describePdf(detail.pdf, t);
+  return describe(detail.summary, t);
 }
 
 /** One line per file, such as "MOV · 0:01 · video · 2 audio tracks: 1. AAC mono, 2. AAC stereo". */
-export function describe(summary: MediaSummary): string {
-  const parts = [summary.container.toUpperCase(), formatDuration(summary.durationSeconds)];
-  if (summary.hasVideo) parts.push('video');
+export function describe(summary: MediaSummary, t: Translate): string {
+  const parts = [summary.container.toUpperCase(), formatDuration(summary.durationSeconds, t)];
+  if (summary.hasVideo) parts.push(t('inspect.video'));
   const tracks = summary.audio;
   if (tracks.length === 0) {
-    parts.push('no audio');
+    parts.push(t('inspect.noAudio'));
   } else {
-    const label = tracks.length === 1 ? '1 audio track' : `${tracks.length} audio tracks`;
     // Numbered in stream order, so identical tracks stay distinguishable; Convert uses the
     // same numbers when it asks which track to use. The stream index itself stays in the data.
-    const listed =
+    const list =
       tracks.length === 1
-        ? trackLabel(tracks[0])
-        : tracks.map((track, i) => `${i + 1}. ${trackLabel(track)}`).join(', ');
-    parts.push(`${label}: ${listed}`);
+        ? trackLabel(tracks[0], t)
+        : tracks
+            .map((track, i) => t('inspect.trackNumbered', { number: i + 1, track: trackLabel(track, t) }))
+            .join(t('queue.separator'));
+    parts.push(t('inspect.tracks', { count: tracks.length, list }));
   }
   return parts.join(' · ');
 }

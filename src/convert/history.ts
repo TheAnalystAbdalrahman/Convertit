@@ -30,7 +30,7 @@ export interface HistoryView {
  * files · Merged to song joined.m4a". */
 export function describeJob(job: HistoryJob, t: Translate): string {
   const merge = job.preset === 'merge';
-  const preset = merge ? t('history.mergeWith', { count: job.also }) : presetLabel(job.preset);
+  const preset = merge ? t('history.mergeWith', { count: job.also }) : presetLabel(job.preset, t);
   const saved = isCutPreset(job.preset) || isPdfPagesPreset(job.preset) || isPdfEditPreset(job.preset);
   const done = merge ? t('history.merged') : saved ? t('history.saved') : null;
   const state = done && job.state === 'succeeded' ? done : t(`history.state.${job.state}`);

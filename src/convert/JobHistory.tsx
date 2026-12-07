@@ -57,7 +57,7 @@ export function JobHistory({
     setRetry({ stage: 'starting', name: item.name, fraction: null });
     const channel = new Channel<ConvertEvent>((event) => {
       if (current !== runs.current) return;
-      setRetry((state) => advance(state, event));
+      setRetry((state) => advance(state, event, t));
       if (event.kind === 'finished' || event.kind === 'cancelled' || event.kind === 'failed') {
         setJob(null);
         void load();
@@ -148,7 +148,7 @@ export function JobHistory({
         className="job-status"
         ok={retry.stage === 'ended' ? retry.ok : undefined}
         text={
-          running ? (cancelling ? t('history.cancelling') : runningText(retry)) : retry.stage === 'ended' ? retry.message : ''
+          running ? (cancelling ? t('history.cancelling') : runningText(retry, t)) : retry.stage === 'ended' ? retry.message : ''
         }
         urgent={!running || cancelling}
       />

@@ -15,6 +15,7 @@ import {
   type PagesState,
   type Turn,
 } from './model';
+import { useI18n } from '../i18n/i18n';
 
 function errorText(error: unknown, fallback: string) {
   return typeof error === 'string' ? error : fallback;
@@ -50,6 +51,7 @@ export function PagesPanel({
   /** Called when a change has ended, however it ended. */
   onEnded?: () => void;
 }) {
+  const { t } = useI18n();
   const id = useId();
   const [fileIndex, setFileIndex] = useState(0);
   const [action, setAction] = useState<PageAction>('rotate');
@@ -183,7 +185,7 @@ export function PagesPanel({
           <span className="file-name">{name}</span>
           {detail && (
             <span className="file-detail" data-error={'error' in detail || undefined}>
-              {describeDetail(detail)}
+              {describeDetail(detail, t)}
             </span>
           )}
         </p>

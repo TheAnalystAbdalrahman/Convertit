@@ -5,7 +5,7 @@
 import { parseAst } from 'rolldown/parseAst';
 import { assert, test } from 'vitest';
 
-const MOVED = ['convert/JobHistory.tsx', 'convert/history.ts'];
+const MOVED = ['convert/JobHistory.tsx', 'convert/history.ts', 'convert/job.ts', 'convert/inspection.ts', 'convert/queue.ts'];
 
 /** The interface's source files, by their path under src. */
 const SOURCES = Object.fromEntries(

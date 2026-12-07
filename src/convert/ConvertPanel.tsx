@@ -5,17 +5,18 @@ import { trackLabel } from './inspection';
 import {
   type AudioPreset,
   blocker,
-  IMAGE_FORMATS,
+  imageFormats,
   type ImageQuality,
   isImagePreset,
   type Preset,
-  PRESETS,
-  QUALITIES,
+  presets,
+  qualities,
 } from './job';
 import type { ImageFormat } from './inspection';
 import { applyEvent, type BatchEvent, batchStatus, isActive, planBatch, type Row, rowStatus } from './queue';
 import { VirtualList } from './VirtualList';
 import { StatusLine } from '../StatusLine';
+import { useI18n } from '../i18n/i18n';
 
 const ROW_HEIGHT = 64;
 const LIST_HEIGHT = ROW_HEIGHT * 6;
@@ -67,6 +68,9 @@ export function ConvertPanel({
   /** Called when a batch has ended, however it ended. */
   onEnded?: () => void;
 }) {
+  const { t } = useI18n();
+  const audioPresets = presets(t);
+  const formats = imageFormats(t);
   const id = useId();
   const [fileIndex, setFileIndex] = useState(0);
   // The chosen format: an audio preset, or an image format used with `quality`.
@@ -119,13 +123,13 @@ export function ConvertPanel({
     return audio.some((item) => item.index === picked) ? (picked ?? null) : (audio[0]?.index ?? null);
   };
 
-  const imageFormat = IMAGE_FORMATS.find((item) => item.value === choice)?.value;
+  const imageFormat = formats.find((item) => item.value === choice)?.value;
   const preset: Preset = imageFormat ? { format: imageFormat, quality } : (choice as AudioPreset);
   const forAudio = !isImagePreset(preset);
   const index = fileIndex < names.length ? fileIndex : 0;
   const fileTracks = tracksOf(index);
   const chosenTrack = trackOf(index);
-  const plan = planBatch(names, detailOf, preset, trackOf);
+  const plan = planBatch(names, detailOf, preset, trackOf, t);
   const ready = plan.items.length;
   const running = batch !== null && !batch.done;
   const limit = limits ? Math.min(atOnce ?? limits.default, limits.max) : 1;
@@ -153,7 +157,7 @@ export function ConvertPanel({
       if (at === undefined) return;
       update(current, (state) => ({
         ...state,
-        rows: state.rows.map((row, i) => (i === at ? applyEvent(row, message.event) : row)),
+        rows: state.rows.map((row, i) => (i === at ? applyEvent(row, message.event, t) : row)),
       }));
     });
     const mine = { run: current, cancel: false };
@@ -214,7 +218,7 @@ export function ConvertPanel({
   if (names.length === 0) return null;
 
   const single = batch?.rows.length === 1 ? batch.rows[0] : null;
-  const reason = names.length === 1 ? blocker(detailOf(0), preset, trackOf(0)) : null;
+  const reason = names.length === 1 ? blocker(detailOf(0), preset, trackOf(0), t) : null;
   const skipped = names.length - ready;
 
   // Before a batch runs, several files that are not all convertible show what will be
@@ -230,7 +234,7 @@ export function ConvertPanel({
         ? 'Cancelling…'
         : !batch && row.state.stage === 'waiting'
           ? 'Will be converted'
-          : rowStatus(row);
+          : rowStatus(row, t);
     return (
       <div className="queue-row" data-outcome={row.outcome ?? undefined}>
         <span className="file-name" title={row.name}>
@@ -287,8 +291,8 @@ export function ConvertPanel({
         <fieldset className="preset-groups" disabled={running}>
           <legend>Format</legend>
           {[
-            { group: 'Audio', items: PRESETS },
-            { group: 'Image', items: IMAGE_FORMATS },
+            { group: 'Audio', items: audioPresets },
+            { group: 'Image', items: formats },
           ].map(({ group, items }) => (
             <fieldset key={group} className="presets">
               <legend>{group}</legend>
@@ -324,7 +328,7 @@ export function ConvertPanel({
                 if (batch?.done) setBatch(null);
               }}
             >
-              {QUALITIES.map((item) => (
+              {qualities(t).map((item) => (
                 <option key={item.value} value={item.value}>
                   {`${item.label}: ${imageFormat === 'png' ? pngHint(item.value) : item.hint}`}
                 </option>
@@ -345,7 +349,7 @@ export function ConvertPanel({
             >
               {fileTracks.map((item, i) => (
                 <option key={item.index} value={item.index}>
-                  {`Track ${i + 1}: ${trackLabel(item)}`}
+                  {`Track ${i + 1}: ${trackLabel(item, t)}`}
                 </option>
               ))}
             </select>
@@ -404,7 +408,7 @@ export function ConvertPanel({
       <StatusLine
         className="job-status"
         ok={batch?.done && single?.outcome ? single.outcome === 'converted' : undefined}
-        text={batch ? (running && cancelling ? 'Cancelling…' : batchStatus(batch.rows, batch.done)) : ''}
+        text={batch ? (running && cancelling ? 'Cancelling…' : batchStatus(batch.rows, batch.done, t)) : ''}
         urgent={!running || cancelling}
       />
       {shown && shown.length > 1 && (
