@@ -36,18 +36,28 @@ def compiled_sources(build):
     objects = [o for o in root.rglob("*.o") if o.relative_to(root).parts[0] != "ffbuild"]
     if not objects:
         raise NoticeError(f"no objects under {build}; was it built?")
-    missing = [o.relative_to(root).as_posix() for o in objects if not o.with_suffix(".d").is_file()]
-    if missing:
-        raise NoticeError(f"{len(missing)} objects have no dependency file, such as {', '.join(sorted(missing)[:5])}")
     found = set()
+    missing = []
     for obj in objects:
-        text = obj.with_suffix(".d").read_text(encoding="utf-8", errors="replace").replace("\\\n", " ")
+        dep = obj.with_suffix(".d")
+        # A resource the programs embed, such as fftools/resources/graph.css.o, is its own source.
+        embedded = obj.with_suffix("")
+        if not dep.is_file():
+            if embedded.suffix and embedded.is_file():
+                found.add(embedded.relative_to(root).as_posix())
+            else:
+                missing.append(obj.relative_to(root).as_posix())
+            continue
+        text = dep.read_text(encoding="utf-8", errors="replace").replace("\\\n", " ")
         for token in text.split():
             if token.endswith(":") or token.endswith(".o"):
                 continue
             path = (root / token).resolve()
             if path.is_file() and path.is_relative_to(root):
                 found.add(path.relative_to(root).as_posix())
+    if missing:
+        raise NoticeError(f"{len(missing)} objects have no dependency file, such as {', '.join(sorted(missing)[:5])}")
+    print(f"{len(objects)} objects built from {len(found)} source files and headers")
     return sorted(found)
 
 

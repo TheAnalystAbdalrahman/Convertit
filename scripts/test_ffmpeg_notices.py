@@ -29,9 +29,12 @@ class NoticesTest(unittest.TestCase):
                 "lib/a.o": "lib/a.o: lib/a.c lib/jrevdct.c config.h /usr/include/stdio.h \\\n  lib/j2.c\n",
                 "lib/b.o": "lib/b.o : .//lib/x86inc.asm\n",
                 "ffbuild/tool.o": None,
+                "res/page.css.o": None,
             },
         )
+        (root / "res" / "page.css").write_text("/* Permission is granted to embed. */\n", encoding="utf-8")
         text = ffmpeg_notices.notices(root)
+        self.assertIn("Files: res/page.css\n\nPermission is granted to embed.", text)
         self.assertIn(ffmpeg_notices.IJG_STATEMENT, text)
         self.assertIn(
             "Files: lib/j2.c, lib/jrevdct.c\n\nThis file is part of the Independent JPEG Group's software."
