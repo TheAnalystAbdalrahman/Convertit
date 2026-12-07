@@ -131,13 +131,19 @@ pub fn remove_location(data: &mut [u8]) -> Result<bool, Damaged> {
         .map(|entry| tiff.value(entry).ok_or(Damaged))
         .collect::<Result<Vec<_>, _>>()?;
     cleared.push(gps.span());
-    if overlaps(&cleared, &tiff.kept(&ifd0)) {
+    // IFD0's table is rewritten too, so nothing else may lie in it either.
+    let mut kept = tiff.kept(&ifd0);
+    if overlaps(&[ifd0.span()], &kept) {
+        return Err(Damaged);
+    }
+    kept.push(ifd0.span());
+    if overlaps(&cleared, &kept) {
         return Err(Damaged);
     }
     let big_endian = tiff.big_endian;
 
     let mut cleaned = data.to_vec();
-    for range in cleared {
+    for range in merged(cleared) {
         cleaned[range].fill(0);
     }
     // Later entries and the next directory's offset each move up one place.
@@ -200,6 +206,20 @@ fn overlaps(a: &[Range<usize>], b: &[Range<usize>]) -> bool {
         *reach = (*reach).max(end);
     }
     false
+}
+
+/// `ranges` sorted, with those that overlap or touch joined, so that clearing them writes
+/// each byte once however often hostile entries repeat a value.
+fn merged(mut ranges: Vec<Range<usize>>) -> Vec<Range<usize>> {
+    ranges.sort_unstable_by_key(|range| range.start);
+    let mut joined: Vec<Range<usize>> = Vec::with_capacity(ranges.len());
+    for range in ranges {
+        match joined.last_mut() {
+            Some(last) if range.start <= last.end => last.end = last.end.max(range.end),
+            _ => joined.push(range),
+        }
+    }
+    joined
 }
 
 #[derive(Clone, Copy)]
@@ -340,21 +360,22 @@ impl<'a> Tiff<'a> {
         (end > start && end <= self.data.len()).then_some(start..end)
     }
 
-    /// What removing location must leave as it is: the tables of IFD0, of the first EXIF
-    /// directory and of IFD1, the values in or behind their entries, and the thumbnail.
+    /// What removing location must leave as it is, apart from IFD0's own table: the tables
+    /// of the first EXIF directory and of IFD1, the values stored outside the entries of
+    /// all three, and the thumbnail. Values of four bytes or fewer lie in their tables.
     fn kept(&self, ifd0: &IfdAt) -> Vec<Range<usize>> {
         let exif = self
             .entries(ifd0)
             .find(|entry| entry.tag == EXIF_IFD)
             .and_then(|entry| self.pointed(entry));
         let ifd1 = self.ifd1(ifd0);
-        let mut kept = Vec::new();
+        let mut kept: Vec<_> = [exif, ifd1].iter().flatten().map(IfdAt::span).collect();
         for ifd in [Some(*ifd0), exif, ifd1].into_iter().flatten() {
-            kept.push(ifd.span());
             kept.extend(
                 self.entries(&ifd)
                     .filter(|entry| entry.tag != GPS_IFD)
-                    .filter_map(|entry| self.value(entry)),
+                    .filter_map(|entry| self.value(entry))
+                    .filter(|range| range.len() > 4),
             );
         }
         kept.extend(ifd1.and_then(|ifd1| self.thumbnail(&ifd1)));
@@ -654,6 +675,62 @@ mod tests {
         let before = data.clone();
         assert_eq!(remove_location(&mut data), Err(Damaged));
         assert_eq!(data, before);
+    }
+
+    #[test]
+    fn a_thumbnail_inside_ifd0_is_not_moved_by_removal() {
+        let mut writer = Writer::new(false);
+        let gps = writer.ifd(&[(0x0001, 2, 2, b"N\0".to_vec())], 0);
+        let ifd1 = writer.data.len() as u32;
+        // IFD1 holds two entries and nothing outside them, so IFD0 follows it at once.
+        let ifd0 = ifd1 + 2 + 24 + 4;
+        let thumbnail = ifd0 + 2 + 12 * 2 + 8;
+        let fields = [
+            (THUMBNAIL_OFFSET, 4, 1, writer.u32(thumbnail)),
+            (THUMBNAIL_LENGTH, 4, 1, writer.u32(4)),
+        ];
+        assert_eq!(writer.ifd(&fields, 0), ifd1);
+        let fields = [
+            (GPS_IFD, 4, 1, writer.u32(gps)),
+            (ORIENTATION, 3, 1, writer.u16(6)),
+            (0xC000, 7, 4, vec![0xFF, 0xD8, 0xFF, 0xD9]),
+        ];
+        assert_eq!(writer.ifd(&fields, ifd1), ifd0);
+        let mut data = writer.finish(ifd0);
+        let facts = read(&data).unwrap();
+        assert!(facts.location);
+        assert_eq!(&data[facts.thumbnail.unwrap()], b"\xFF\xD8\xFF\xD9");
+        let before = data.clone();
+        assert_eq!(remove_location(&mut data), Err(Damaged));
+        assert_eq!(data, before);
+    }
+
+    #[test]
+    fn a_value_many_gps_entries_share_is_cleared_once() {
+        // The GPS directory at its largest, every entry pointing to the same 1 MiB value:
+        // clearing it once per entry would write tens of gigabytes.
+        let mut writer = Writer::new(true);
+        let count = usize::from(u16::MAX);
+        let value = 8 + 2 + 12 * count as u32 + 4;
+        let fields = vec![(0x001B, 7, 1 << 20, writer.u32(value)); count];
+        let gps = writer.ifd(&fields, 0);
+        assert_eq!(writer.raw(&vec![b'A'; 1 << 20]), value);
+        let ifd0 = writer.ifd(&[(GPS_IFD, 4, 1, writer.u32(gps))], 0);
+        let mut data = writer.finish(ifd0);
+        assert_eq!(remove_location(&mut data), Ok(true));
+        let value = value as usize;
+        assert!(data[value..value + (1 << 20)].iter().all(|&byte| byte == 0));
+    }
+
+    #[test]
+    #[allow(clippy::single_range_in_vec_init)] // Lists of one range are meant.
+    fn ranges_are_merged_when_they_overlap_or_touch() {
+        assert_eq!(
+            merged(vec![10..20, 0..4, 4..6, 12..30, 40..41, 12..13]),
+            [0..6, 10..30, 40..41]
+        );
+        assert_eq!(merged(vec![5..9; 1000]), [5..9]);
+        assert!(merged(Vec::new()).is_empty());
     }
 
     #[test]
