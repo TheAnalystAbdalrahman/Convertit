@@ -28,19 +28,26 @@ class NoticeError(Exception):
 
 
 def compiled_sources(build):
-    """The files inside `build` that its dependency files name, relative to it, sorted."""
+    """The files inside `build` that its objects' dependency files name, relative to it, sorted.
+
+    Every object needs its dependency file, so none is missed. ffbuild/ holds tools the build
+    runs on its own machine, which are not part of the programs."""
     root = build.resolve()
+    objects = [o for o in root.rglob("*.o") if o.relative_to(root).parts[0] != "ffbuild"]
+    if not objects:
+        raise NoticeError(f"no objects under {build}; was it built?")
+    missing = [o.relative_to(root).as_posix() for o in objects if not o.with_suffix(".d").is_file()]
+    if missing:
+        raise NoticeError(f"{len(missing)} objects have no dependency file, such as {', '.join(sorted(missing)[:5])}")
     found = set()
-    for dep in root.rglob("*.d"):
-        text = dep.read_text(encoding="utf-8", errors="replace").replace("\\\n", " ")
+    for obj in objects:
+        text = obj.with_suffix(".d").read_text(encoding="utf-8", errors="replace").replace("\\\n", " ")
         for token in text.split():
             if token.endswith(":") or token.endswith(".o"):
                 continue
             path = (root / token).resolve()
             if path.is_file() and path.is_relative_to(root):
                 found.add(path.relative_to(root).as_posix())
-    if not found:
-        raise NoticeError(f"no dependency files under {build}; was it built?")
     return sorted(found)
 
 

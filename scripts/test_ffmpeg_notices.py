@@ -11,38 +11,53 @@ ISC = ";*****\n;* x86inc.asm\n;*\n;* Permission to use, copy, modify\n;*****\n\n
 
 
 class NoticesTest(unittest.TestCase):
-    def build(self, files, deps):
+    def build(self, files, objects):
+        """A build tree: source files, and objects with their dependency files (None: no .d)."""
         root = Path(tempfile.mkdtemp())
-        for name, text in files.items():
+        for name, text in {**files, **{obj: "" for obj in objects}}.items():
             (root / name).parent.mkdir(parents=True, exist_ok=True)
             (root / name).write_text(text, encoding="utf-8")
-        (root / "lib" / "all.d").write_text(deps, encoding="utf-8")
+        for obj, deps in objects.items():
+            if deps is not None:
+                (root / obj).with_suffix(".d").write_text(deps, encoding="utf-8")
         return root
 
     def test_copies_other_terms_with_the_ijg_statement(self):
         root = self.build(
             {"lib/a.c": LGPL, "lib/jrevdct.c": IJG, "lib/j2.c": IJG, "lib/x86inc.asm": ISC, "lib/unused.c": IJG},
-            "lib/a.o: lib/a.c lib/jrevdct.c config.h /usr/include/stdio.h \\\n  lib/j2.c\n"
-            "lib/b.o: ./lib/x86inc.asm\n",
+            {
+                "lib/a.o": "lib/a.o: lib/a.c lib/jrevdct.c config.h /usr/include/stdio.h \\\n  lib/j2.c\n",
+                "lib/b.o": "lib/b.o : .//lib/x86inc.asm\n",
+                "ffbuild/tool.o": None,
+            },
         )
         text = ffmpeg_notices.notices(root)
         self.assertIn(ffmpeg_notices.IJG_STATEMENT, text)
-        self.assertIn("Files: lib/j2.c, lib/jrevdct.c\n\nThis file is part of the Independent JPEG Group's software.\n\nPermission is hereby granted.", text)
+        self.assertIn(
+            "Files: lib/j2.c, lib/jrevdct.c\n\nThis file is part of the Independent JPEG Group's software."
+            "\n\nPermission is hereby granted.",
+            text,
+        )
         self.assertIn("Files: lib/x86inc.asm\n\nx86inc.asm\n\nPermission to use, copy, modify\n", text)
         self.assertNotIn("lib/a.c", text)
         self.assertNotIn("unused", text)
 
     def test_no_ijg_statement_without_ijg_code(self):
-        root = self.build({"lib/x86inc.asm": ISC}, "lib/b.o: lib/x86inc.asm\n")
+        root = self.build({"lib/x86inc.asm": ISC}, {"lib/b.o": "lib/b.o: lib/x86inc.asm\n"})
         self.assertNotIn(ffmpeg_notices.IJG_STATEMENT, ffmpeg_notices.notices(root))
 
     def test_refuses_gpl_code(self):
-        root = self.build({"lib/a.c": LGPL, "lib/eq.c": GPL}, "lib/a.o: lib/a.c lib/eq.c\n")
+        root = self.build({"lib/a.c": LGPL, "lib/eq.c": GPL}, {"lib/a.o": "lib/a.o: lib/a.c lib/eq.c\n"})
         with self.assertRaisesRegex(ffmpeg_notices.NoticeError, "lib/eq.c is under the GPL"):
             ffmpeg_notices.notices(root)
 
-    def test_refuses_a_tree_without_dependency_files(self):
-        with self.assertRaisesRegex(ffmpeg_notices.NoticeError, "no dependency files"):
+    def test_refuses_an_object_without_its_dependency_file(self):
+        root = self.build({"lib/a.c": LGPL}, {"lib/a.o": "lib/a.o: lib/a.c\n", "lib/x86/b.o": None})
+        with self.assertRaisesRegex(ffmpeg_notices.NoticeError, "1 objects have no dependency file, such as lib/x86/b.o"):
+            ffmpeg_notices.notices(root)
+
+    def test_refuses_a_tree_without_objects(self):
+        with self.assertRaisesRegex(ffmpeg_notices.NoticeError, "no objects"):
             ffmpeg_notices.notices(Path(tempfile.mkdtemp()))
 
 
