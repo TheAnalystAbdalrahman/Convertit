@@ -570,11 +570,15 @@ mod tests {
         let tmp = TempDir::new("run");
         let one = tmp.file("one.txt", b"abc");
         let missing = tmp.0.join("missing.txt");
+        // Progress is sent at most every PROGRESS_EVERY, so whether a run sends any depends on
+        // timing; every other update is sent exactly once, in order.
         let mut updates = Vec::new();
         hash_all(&[one.clone(), missing], &|| false, &mut |update| {
-            updates.push(format!("{update:?}"))
+            if !matches!(update, ChecksumUpdate::Progress { .. }) {
+                updates.push(format!("{update:?}"))
+            }
         });
-        assert_eq!(updates.len(), 4);
+        assert_eq!(updates.len(), 4, "{updates:?}");
         assert!(updates[0].contains("count: 2, total_bytes: 3"));
         assert!(updates[1].contains("index: 0") && updates[1].contains("ba7816bf"));
         assert!(updates[2].contains("index: 1") && updates[2].contains("could not be read"));
