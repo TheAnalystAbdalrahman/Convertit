@@ -9,21 +9,23 @@ import {
   formatDuration,
   inspectionSummary,
 } from './inspection';
+import { createI18n, say } from '../i18n/i18n';
+import { t } from '../testing/english';
 
 test('durations read as m:ss or h:mm:ss', () => {
-  assert.strictEqual(formatDuration(1), '0:01');
-  assert.strictEqual(formatDuration(61.6), '1:02');
-  assert.strictEqual(formatDuration(3723), '1:02:03');
-  assert.strictEqual(formatDuration(null), 'unknown length');
-  assert.strictEqual(formatDuration(Number.NaN), 'unknown length');
+  assert.strictEqual(formatDuration(1, t), '0:01');
+  assert.strictEqual(formatDuration(61.6, t), '1:02');
+  assert.strictEqual(formatDuration(3723, t), '1:02:03');
+  assert.strictEqual(formatDuration(null, t), 'unknown length');
+  assert.strictEqual(formatDuration(Number.NaN, t), 'unknown length');
 });
 
 test('channel counts get familiar names', () => {
-  assert.strictEqual(channelLabel(1), 'mono');
-  assert.strictEqual(channelLabel(2), 'stereo');
-  assert.strictEqual(channelLabel(6), '5.1');
-  assert.strictEqual(channelLabel(3), '3 channels');
-  assert.strictEqual(channelLabel(null), null);
+  assert.strictEqual(channelLabel(1, t), 'mono');
+  assert.strictEqual(channelLabel(2, t), 'stereo');
+  assert.strictEqual(channelLabel(6, t), '5.1');
+  assert.strictEqual(channelLabel(3, t), '3 channels');
+  assert.strictEqual(channelLabel(null, t), null);
 });
 
 test('summaries list every audio track in order', () => {
@@ -36,7 +38,7 @@ test('summaries list every audio track in order', () => {
         { index: 1, codec: 'aac', channels: 2, language: null },
         { index: 3, codec: 'aac', channels: 2, language: null },
       ],
-    }),
+    }, t),
     'MOV · 0:01 · video · 2 audio tracks: 1. AAC stereo, 2. AAC stereo',
   );
   assert.strictEqual(
@@ -45,37 +47,43 @@ test('summaries list every audio track in order', () => {
       durationSeconds: 1,
       hasVideo: false,
       audio: [{ index: 0, codec: 'aac', channels: 1, language: 'eng' }],
-    }),
+    }, t),
     'MOV · 0:01 · 1 audio track: AAC mono eng',
   );
   assert.strictEqual(
-    describe({ container: 'mov', durationSeconds: null, hasVideo: true, audio: [] }),
+    describe({ container: 'mov', durationSeconds: null, hasVideo: true, audio: [] }, t),
     'MOV · unknown length · video · no audio',
   );
 });
 
 test('images read as their type and shown size, and updates become details', () => {
   const image = { format: 'webp', width: 1200, height: 800 } as const;
-  assert.strictEqual(describeImage(image), 'WebP · 1200 × 800');
+  assert.strictEqual(describeImage(image, t), 'WebP · 1200 × 800');
   assert.deepEqual(detailOf({ summary: null, image, error: null }), { image });
   assert.deepEqual(detailOf({ summary: null, image: null, error: 'Damaged.' }), { error: 'Damaged.' });
-  assert.deepEqual(detailOf({ summary: null, error: null }), { error: 'This file could not be read.' });
-  assert.strictEqual(describeDetail({ image }), 'WebP · 1200 × 800');
-  assert.strictEqual(describeDetail({ error: 'Damaged.' }), 'Damaged.');
+  const silent = detailOf({ summary: null, error: null });
+  assert.deepEqual(silent, { error: { key: 'inspect.unreadable' } });
+  assert.strictEqual(describeDetail(silent, t), 'This file could not be read.');
+  assert.strictEqual(describeDetail({ image }, t), 'WebP · 1200 × 800');
+  assert.strictEqual(describeDetail({ error: 'Damaged.' }, t), 'Damaged.');
 });
 
 test('PDFs read as their page count, noting a repair', () => {
   const pdf = { pages: 20_000, repaired: false };
   assert.deepEqual(detailOf({ summary: null, image: null, pdf, error: null }), { pdf });
-  assert.strictEqual(describeDetail({ pdf }), 'PDF · 20,000 pages');
-  assert.strictEqual(describePdf({ pages: 1, repaired: false }), 'PDF · 1 page');
-  assert.strictEqual(describePdf({ pages: 2, repaired: true }), 'PDF · 2 pages · damaged, but readable');
+  assert.strictEqual(describeDetail({ pdf }, t), 'PDF · 20,000 pages');
+  assert.strictEqual(describePdf({ pages: 1, repaired: false }, t), 'PDF · 1 page');
+  assert.strictEqual(describePdf({ pages: 2, repaired: true }, t), 'PDF · 2 pages · damaged, but readable');
 });
 
 test('the summary after reading says how many files failed, and never calls none ready', () => {
-  assert.strictEqual(inspectionSummary(3, 0), 'Read 3 files.');
-  assert.strictEqual(inspectionSummary(1, 0), 'Read 1 file.');
-  assert.strictEqual(inspectionSummary(3, 1), 'Read 3 files. 1 could not be read; the others are ready.');
-  assert.strictEqual(inspectionSummary(1000, 1000), 'None of the 1000 files could be read.');
-  assert.strictEqual(inspectionSummary(1, 1), 'The file could not be read.');
+  const summary = (count: number, failed: number) => say(inspectionSummary(count, failed), t);
+  assert.strictEqual(summary(3, 0), 'Read 3 files.');
+  assert.strictEqual(summary(1, 0), 'Read 1 file.');
+  assert.strictEqual(summary(3, 1), 'Read 3 files. 1 could not be read; the others are ready.');
+  assert.strictEqual(summary(1000, 1000), 'None of the 1,000 files could be read.');
+  assert.strictEqual(summary(1, 1), 'The file could not be read.');
+  // The summary is kept as a message, so it reads in the language shown now.
+  const { t: arabic } = createI18n('ar', { inspect: { oneUnreadable: 'تعذّرت قراءة الملف.' } });
+  assert.strictEqual(say(inspectionSummary(1, 1), arabic), 'تعذّرت قراءة الملف.');
 });

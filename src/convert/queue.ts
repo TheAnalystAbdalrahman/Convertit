@@ -1,5 +1,6 @@
 /** Batch queue model (#19): one row per chosen file, and how a batch reads on the page. */
-import { blocker, type ConvertEvent, type JobState, type Preset, advance, runningText } from './job';
+import { type Message, say, type Translate } from '../i18n/i18n';
+import { blocker, type ConvertEvent, endingText, type JobState, type Preset, advance, runningText } from './job';
 import type { FileDetail } from './inspection';
 
 /** Sent by Rust during a batch: each item's events, then one summary. */
@@ -10,7 +11,8 @@ export type BatchEvent =
 /** How an item ended. `kept`: Rust left the file as it is on purpose, and made nothing. */
 export type Outcome = 'converted' | 'failed' | 'cancelled' | 'kept';
 
-export type RowState = { stage: 'waiting' } | { stage: 'skipped'; reason: string } | JobState;
+/** A skipped row keeps why: Rust's or a tool's own words, or a message. */
+export type RowState = { stage: 'waiting' } | { stage: 'skipped'; reason: string | Message } | JobState;
 
 export interface Row {
   name: string;
@@ -71,21 +73,23 @@ export function isActive(row: Row): boolean {
 }
 
 /** A row's status, without its file name, such as "Converting: 42%". */
-export function rowStatus(row: Row): string {
+export function rowStatus(row: Row, t: Translate): string {
   const { state } = row;
   switch (state.stage) {
     case 'waiting':
-      return 'Waiting';
+      return t('queue.waiting');
     case 'skipped':
-      return `Skipped: ${state.reason}`;
+      return t('queue.skipped', { reason: say(state.reason, t) });
     case 'starting':
-      return 'Reading…';
+      return t('queue.reading');
     case 'converting':
-      return state.fraction === null ? 'Converting…' : `Converting: ${Math.round(state.fraction * 100)}%`;
+      return state.fraction === null
+        ? t('queue.converting')
+        : t('queue.convertingPercent', { percent: Math.round(state.fraction * 100) });
     case 'validating':
-      return 'Checking the result…';
+      return t('queue.checking');
     case 'ended':
-      return state.message;
+      return endingText(state.ending, t);
     default:
       return '';
   }
@@ -111,29 +115,27 @@ export function tally(rows: Row[]): Tally {
   return counts;
 }
 
-function plural(count: number, one: string, many = `${one}s`) {
-  return `${count} ${count === 1 ? one : many}`;
-}
-
 /** The batch's status line: progress while it runs, then what happened. */
-export function batchStatus(rows: Row[], done: boolean): string {
+export function batchStatus(rows: Row[], done: boolean, t: Translate): string {
   // One file reads as before: its own progress and ending.
   if (rows.length === 1 && rows[0].state.stage !== 'skipped') {
     const [{ name, state }] = rows;
-    if (state.stage === 'ended') return state.message;
-    if (state.stage === 'waiting' || state.stage === 'idle') return runningText({ stage: 'starting', name, fraction: null });
-    return runningText(state);
+    if (state.stage === 'ended') return endingText(state.ending, t);
+    if (state.stage === 'waiting' || state.stage === 'idle') {
+      return runningText({ stage: 'starting', name, fraction: null }, t);
+    }
+    return runningText(state, t);
   }
   const counts = tally(rows);
   const items = rows.length - counts.skipped;
   if (!done) {
     const finished = items - counts.active;
-    return `Converting ${plural(items, 'file')}: ${finished} done.`;
+    return t('queue.running', { count: items, done: finished });
   }
-  const parts = [`${counts.converted} converted`];
-  if (counts.failed) parts.push(`${counts.failed} failed`);
-  if (counts.cancelled) parts.push(`${counts.cancelled} cancelled`);
-  if (counts.kept) parts.push(`${counts.kept} left as ${counts.kept === 1 ? 'it was' : 'they were'}`);
-  if (counts.skipped) parts.push(`${counts.skipped} skipped`);
-  return `Done: ${parts.join(', ')}.`;
+  const parts = [t('queue.converted', { count: counts.converted })];
+  if (counts.failed) parts.push(t('queue.failed', { count: counts.failed }));
+  if (counts.cancelled) parts.push(t('queue.cancelled', { count: counts.cancelled }));
+  if (counts.kept) parts.push(t('queue.kept', { count: counts.kept }));
+  if (counts.skipped) parts.push(t('queue.skippedCount', { count: counts.skipped }));
+  return t('queue.done', { parts: parts.join(t('queue.separator')) });
 }

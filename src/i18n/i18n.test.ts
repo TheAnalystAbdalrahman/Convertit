@@ -3,7 +3,7 @@ import { act, createElement } from 'react';
 import { createRoot } from 'react-dom/client';
 import { assert, test } from 'vitest';
 import { en } from './en';
-import { createI18n, I18nProvider, LOCALES, pickLocale, useI18n, type I18n, type Plural } from './i18n';
+import { createI18n, I18nProvider, LOCALES, pickLocale, say, useI18n, type I18n, type Plural } from './i18n';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -102,4 +102,14 @@ test('components get the provider’s language, and English outside any provider
   assert.strictEqual(seen.length, 2);
   assert.notStrictEqual(seen[0], seen[1]);
   act(() => root.unmount());
+});
+
+test('a kept message is written when it is shown, its own messages included', () => {
+  const message = { key: 'job.notAac', params: { codec: { key: 'job.unknownCodec' } } } as const;
+  const { t } = createI18n('en', en);
+  assert.strictEqual(say(message, t), 'This track is an unknown format, not AAC, so it cannot be copied. Choose MP3 instead.');
+  const { t: arabic } = createI18n('ar', { job: { notAac: 'المسار {codec} وليس AAC.', unknownCodec: 'بصيغة مجهولة' } });
+  assert.strictEqual(say(message, arabic), 'المسار بصيغة مجهولة وليس AAC.');
+  // Text that came as text, such as Rust's own words, stays as it is.
+  assert.strictEqual(say('Disk full.', arabic), 'Disk full.');
 });

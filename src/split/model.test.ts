@@ -1,6 +1,8 @@
 import { assert, test } from 'vitest';
 import type { FileDetail } from '../convert/inspection';
+import type { Ending } from '../convert/job';
 import type { Row } from '../convert/queue';
+import { t } from '../testing/english';
 import { checkDrafts, lengthMs, parseTime, partStatus, type PartRow, splitBlocker, splitStatus } from './model';
 
 const song = (durationSeconds: number | null, tracks = 1): FileDetail => ({
@@ -77,37 +79,50 @@ const part = { startMs: 2_500, endMs: 4_500 };
 
 test('each part says how its cut is going, and where a fast cut really runs', () => {
   const status = (state: Row['state'], outcome: Row['outcome'] = null, cutAt: PartRow['cutAt'] = null) =>
-    partStatus({ part, label: '0:02.5 to 0:04.5', row: row(state, outcome), cutAt });
+    partStatus({ part, label: '0:02.5 to 0:04.5', row: row(state, outcome), cutAt }, t);
   assert.equal(status({ stage: 'waiting' }), 'Waiting');
   assert.equal(status({ stage: 'starting', name: 'talk.mp4', fraction: null }), 'Reading…');
   assert.equal(status({ stage: 'converting', name: 'talk.mp4', fraction: null }), 'Cutting…');
   assert.equal(status({ stage: 'converting', name: 'talk.mp4', fraction: 0.424 }), 'Cutting: 42%');
   assert.equal(status({ stage: 'validating', name: 'talk.mp4', fraction: 1 }), 'Checking the part…');
 
-  const saved = { stage: 'ended', name: 'talk.mp4', ok: true, saved: 'talk 0m02.5s-0m04.5s.mp4', message: '' } as const;
+  const saved = {
+    stage: 'ended',
+    name: 'talk.mp4',
+    ok: true,
+    saved: 'talk 0m02.5s-0m04.5s.mp4',
+    ending: { kind: 'finished', name: 'talk 0m02.5s-0m04.5s.mp4' },
+  } as const;
   assert.equal(status(saved, 'converted'), 'Saved talk 0m02.5s-0m04.5s.mp4.');
   assert.equal(status(saved, 'converted', part), 'Saved talk 0m02.5s-0m04.5s.mp4.');
   assert.equal(
     status(saved, 'converted', { startMs: 2_000, endMs: 4_550 }),
     'Saved talk 0m02.5s-0m04.5s.mp4. It runs from 0:02 to 0:04.55.',
   );
-  const ended = (message: string) => ({ stage: 'ended', name: 'talk.mp4', ok: false, saved: null, message }) as const;
+  const ended = (ending: Ending) => ({ stage: 'ended', name: 'talk.mp4', ok: false, saved: null, ending }) as const;
+  assert.equal(status(ended({ kind: 'cancelled', cleaned: true }), 'cancelled'), 'Cancelled. No output was kept.');
   assert.equal(
-    status(ended('Conversion cancelled. No output was kept.'), 'cancelled'),
-    'Cancelled. No output was kept.',
+    status(ended({ kind: 'cancelled', cleaned: false }), 'cancelled'),
+    'Cancelled, but a temporary file could not be removed.',
   );
   assert.equal(
-    status(ended('The part did not come out as expected.'), 'failed'),
+    status(ended({ kind: 'failed', message: 'The part did not come out as expected.', cleaned: true }), 'failed'),
     'The part did not come out as expected.',
   );
 });
 
 test("a PDF's pages say how their copy is going", () => {
   const pages = (state: Row['state'], outcome: Row['outcome'] = null) =>
-    partStatus({ part: null, label: 'Pages 2-3', row: row(state, outcome), cutAt: null });
+    partStatus({ part: null, label: 'Pages 2-3', row: row(state, outcome), cutAt: null }, t);
   assert.equal(pages({ stage: 'converting', name: 'a.pdf', fraction: null }), 'Copying the pages…');
   assert.equal(pages({ stage: 'validating', name: 'a.pdf', fraction: 1 }), 'Checking the new PDF…');
-  const saved = { stage: 'ended', name: 'a.pdf', ok: true, saved: 'a pages 2-3.pdf', message: '' } as const;
+  const saved = {
+    stage: 'ended',
+    name: 'a.pdf',
+    ok: true,
+    saved: 'a pages 2-3.pdf',
+    ending: { kind: 'finished', name: 'a pages 2-3.pdf' },
+  } as const;
   assert.equal(pages(saved, 'converted'), 'Saved a pages 2-3.pdf.');
   const rows = [{ part: null, label: 'Page 1', cutAt: null, row: row({ stage: 'waiting' }) }];
   assert.equal(splitStatus(rows, false), 'Copying 1 part: 0 done.');

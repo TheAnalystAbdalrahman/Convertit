@@ -5,6 +5,7 @@ import type { ConvertEvent } from '../convert/job';
 import { initialOrder, leaveOut, mergeAdvance, mergeKind, mergeText, move, type MergeState } from './model';
 import { StatusLine } from '../StatusLine';
 import { readPages } from './pages';
+import { useI18n } from '../i18n/i18n';
 
 function errorText(error: unknown, fallback: string) {
   return typeof error === 'string' ? error : fallback;
@@ -36,6 +37,7 @@ export function MergePanel({
   /** Called when a merge has ended, however it ended. */
   onEnded?: () => void;
 }) {
+  const { t } = useI18n();
   const id = useId();
   const [order, setOrder] = useState(() => initialOrder(names.length));
   // The pages typed for each chosen PDF, by its place in the selection. Blank is every page.
@@ -202,7 +204,7 @@ export function MergePanel({
                 <span className="file-name">{name}</span>
                 {detail && (
                   <span className="file-detail" data-error={'error' in detail || undefined}>
-                    {describeDetail(detail)}
+                    {describeDetail(detail, t)}
                   </span>
                 )}
                 {detail && 'pdf' in detail && (

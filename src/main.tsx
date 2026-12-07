@@ -18,6 +18,7 @@ import { RenameWorkspace } from './rename/RenameWorkspace';
 import { PagesPanel } from './pages/PagesPanel';
 import { SplitPanel } from './split/SplitPanel';
 import { StatusLine } from './StatusLine';
+import { type Message, say, useI18n } from './i18n/i18n';
 import './styles.css';
 
 interface AppInfo {
@@ -129,6 +130,7 @@ function InputPicker({
   /** Called when a conversion ends. */
   onJobEnded: () => void;
 }) {
+  const { t } = useI18n();
   const [names, setNames] = useState<string[]>([]);
   const [picking, setPicking] = useState(false);
   const [dragging, setDragging] = useState(false);
@@ -136,7 +138,9 @@ function InputPicker({
     desktop ? 'No files chosen.' : 'Open the desktop app to choose files.',
   );
   const [details, setDetails] = useState<(FileDetail | undefined)[]>([]);
-  const [inspectStatus, setInspectStatus] = useState('');
+  // Kept as a message, not text, so it follows the language. `inspect` itself uses no
+  // translator, since the drop subscription below keeps the first `inspect` it was given.
+  const [inspectStatus, setInspectStatus] = useState<string | Message>('');
   // While files are being read, their count is read out at most every few seconds.
   const [reading, setReading] = useState(false);
   // Set when no file can be read at all, so Convert says why instead of waiting.
@@ -286,7 +290,7 @@ function InputPicker({
       </div>
       <p role="status">{status}</p>
       {/* Always mounted, so its live region is in place before the first file is read. */}
-      <StatusLine text={names.length > 0 ? inspectStatus : ''} urgent={!reading} />
+      <StatusLine text={names.length > 0 ? say(inspectStatus, t) : ''} urgent={!reading} />
       {names.length > 0 && tool === 'convert' && (
         <ol className="files" tabIndex={0} aria-label={`Chosen files, ${countLabel(names.length)}`}>
           {names.map((name, index) => {
@@ -296,7 +300,7 @@ function InputPicker({
                 <span className="file-name">{name}</span>
                 {detail && (
                   <span className="file-detail" data-error={'error' in detail || undefined}>
-                    {describeDetail(detail)}
+                    {describeDetail(detail, t)}
                   </span>
                 )}
               </li>

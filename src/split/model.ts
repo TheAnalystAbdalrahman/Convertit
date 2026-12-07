@@ -1,7 +1,8 @@
 /** Split page model (#31): the parts typed in, checked as Rust checks them, and how each
  * part's cut reads while it runs. A PDF's page ranges (#26) are read in `ranges.ts` and run
  * as parts with no times. */
-import { clock, type AudioPreset, type CutPart } from '../convert/job';
+import { clock, endingText, type AudioPreset, type CutPart } from '../convert/job';
+import { type Message, say, type Translate } from '../i18n/i18n';
 import type { FileDetail } from '../convert/inspection';
 import type { Row } from '../convert/queue';
 
@@ -52,7 +53,7 @@ export function lengthMs(detail: FileDetail | undefined): number | null {
 }
 
 /** Why the file cannot be split as asked, or `null` when it can. */
-export function splitBlocker(detail: FileDetail | undefined, accurate: boolean): string | null {
+export function splitBlocker(detail: FileDetail | undefined, accurate: boolean): string | Message | null {
   if (!detail) return 'Wait until this file has been read.';
   if ('error' in detail) return detail.error;
   if ('image' in detail) return 'This is an image. Choose an audio or video file to split.';
@@ -106,13 +107,13 @@ export function rangeText(part: CutPart): string {
 }
 
 /** A part's status, such as "Cutting: 42%" or "Saved talk 0m02s-0m04.5s.mp4. It runs from 0:02 to 0:04.55." */
-export function partStatus({ part, row, cutAt }: PartRow): string {
+export function partStatus({ part, row, cutAt }: PartRow, t: Translate): string {
   const { state } = row;
   switch (state.stage) {
     case 'waiting':
       return 'Waiting';
     case 'skipped':
-      return `Skipped: ${state.reason}`;
+      return `Skipped: ${say(state.reason, t)}`;
     case 'starting':
       return 'Reading…';
     case 'converting':
@@ -121,8 +122,12 @@ export function partStatus({ part, row, cutAt }: PartRow): string {
     case 'validating':
       return part ? 'Checking the part…' : 'Checking the new PDF…';
     case 'ended': {
-      if (row.outcome === 'cancelled') return state.message.replace('Conversion cancelled', 'Cancelled');
-      if (!state.ok || !state.saved) return state.message;
+      // A part says Cancelled, not Conversion cancelled. Split's own text moves to the catalogue later.
+      const { ending } = state;
+      if (ending.kind === 'cancelled') {
+        return ending.cleaned ? 'Cancelled. No output was kept.' : 'Cancelled, but a temporary file could not be removed.';
+      }
+      if (!state.ok || !state.saved) return endingText(ending, t);
       const moved = part && cutAt && (cutAt.startMs !== part.startMs || cutAt.endMs !== part.endMs);
       return moved ? `Saved ${state.saved}. It runs from ${rangeText(cutAt)}.` : `Saved ${state.saved}.`;
     }

@@ -35,7 +35,7 @@ export function mergeKind(
   details: readonly (FileDetail | undefined)[],
 ): { kind: 'pdf'; pages: number | null } | { kind: 'media' } | { kind: 'mixed' } | null {
   const read = details.filter(
-    (detail): detail is Exclude<FileDetail, { error: string }> => detail !== undefined && !('error' in detail),
+    (detail): detail is Exclude<FileDetail, { error: unknown }> => detail !== undefined && !('error' in detail),
   );
   if (read.length === 0) return null;
   const pdfs = read.filter((detail): detail is { pdf: PdfSummary } => 'pdf' in detail);

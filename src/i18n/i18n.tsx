@@ -38,6 +38,25 @@ export interface Translate {
   (key: PluralKey, params: Params & { count: number }): string;
 }
 
+/**
+ * A message kept as its key and parameters, so it is written in the language chosen when it is
+ * shown rather than when it was made. A parameter may itself be a message.
+ */
+export interface Message {
+  key: TextKey | PluralKey;
+  params?: Record<string, string | number | Message>;
+}
+
+/** `text` as it is, such as a message from Rust, or `message` in the language of `t`. */
+export function say(text: string | Message, t: Translate): string {
+  if (typeof text === 'string') return text;
+  const params: Params = {};
+  for (const [name, value] of Object.entries(text.params ?? {})) {
+    params[name] = typeof value === 'object' ? say(value, t) : value;
+  }
+  return (t as (key: string, params?: Params) => string)(text.key, params);
+}
+
 export interface I18n {
   /** A BCP 47 language tag, such as `en` or `ar`. */
   locale: string;
