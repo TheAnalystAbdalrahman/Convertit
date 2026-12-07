@@ -25,6 +25,12 @@ pub const MARKER: &str = "portable.txt";
 pub const DATA: &str = "data";
 /// WebView2's folder inside [`DATA`].
 pub const WEBVIEW: &str = "webview";
+/// The job history's folder inside the data folder, portable or installed.
+pub const JOBS: &str = "jobs";
+/// The rename journal's folder inside the data folder, portable or installed.
+pub const RENAME_JOURNAL: &str = "rename-journal";
+/// The folders Convertit writes inside a portable copy's data folder.
+const FOLDERS: [&str; 3] = [WEBVIEW, JOBS, RENAME_JOURNAL];
 
 /// How many names [`check_writable`] tries for its check file before it gives up.
 const PROBE_TRIES: u32 = 100;
@@ -45,6 +51,16 @@ pub fn exe_dir() -> Option<PathBuf> {
         .and_then(|exe| exe.parent().map(Path::to_path_buf))
 }
 
+/// Makes sure a portable copy can keep its data in `dir`, the data folder, and in each folder
+/// it writes there, as [`check_writable`] does for one. The first that fails, and why: a
+/// folder made read-only inside a writable data folder, or a file where a folder should be,
+/// would otherwise stop WebView2 or the history only once Tauri is starting.
+pub fn check_data(dir: &Path) -> Result<(), (PathBuf, io::Error)> {
+    std::iter::once(dir.to_path_buf())
+        .chain(FOLDERS.iter().map(|folder| dir.join(folder)))
+        .try_for_each(|path| check_writable(&path).map_err(|error| (path, error)))
+}
+
 /// Makes sure Convertit can keep its data in `dir`: creates it if needed, then writes and
 /// removes a small file there. Read-only media, such as a locked USB stick or a CD, fail.
 pub fn check_writable(dir: &Path) -> io::Result<()> {
@@ -54,6 +70,10 @@ pub fn check_writable(dir: &Path) -> io::Result<()> {
 
 /// [`check_writable`], trying check-file names numbered from `first`.
 fn check_writable_from(dir: &Path, first: u32) -> io::Result<()> {
+    // Links are not followed: a link, or a file, where the folder should be is not one.
+    if fs::symlink_metadata(dir).is_ok_and(|meta| !meta.is_dir()) {
+        return Err(io::ErrorKind::NotADirectory.into());
+    }
     fs::create_dir_all(dir)?;
     for n in first..first.saturating_add(PROBE_TRIES) {
         let probe = dir.join(probe_name(n));
@@ -88,6 +108,9 @@ pub fn unwritable_message(dir: &Path, error: &io::Error) -> String {
         io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded => {
             "The drive is full.".to_string()
         }
+        io::ErrorKind::NotADirectory => {
+            "Something that is not a folder, such as a file, has that name.".to_string()
+        }
         _ => format!("The error was: {error}"),
     };
     format!(
@@ -97,6 +120,21 @@ pub fn unwritable_message(dir: &Path, error: &io::Error) -> String {
          write-protected, and start it from there.",
         dir.display()
     )
+}
+
+/// What Convertit says when it cannot finish starting, such as when WebView2 cannot use its
+/// folder. `data` is a portable copy's data folder.
+pub fn startup_failed_message(data: Option<&Path>, error: &dyn std::fmt::Display) -> String {
+    let portable = match data {
+        Some(dir) => format!(
+            "\n\nConvertit is running as a portable copy and keeps its data in\n{}\n\nIf \
+             that folder, or anything in it, is read-only or in use, copy the Convertit \
+             folder to a drive you can write to and start it from there.",
+            dir.display()
+        ),
+        None => String::new(),
+    };
+    format!("Convertit could not start.\n\nThe error was: {error}{portable}")
 }
 
 /// What Convertit says when the WebView2 Runtime, which draws its window, is missing.
@@ -219,6 +257,47 @@ mod tests {
         assert!(message.contains("Copy the Convertit folder"), "{message}");
         let denied = io::Error::from(io::ErrorKind::PermissionDenied);
         assert!(unwritable_message(&blocked, &denied).contains("read-only"));
+    }
+
+    #[test]
+    fn every_folder_in_the_data_folder_is_checked() {
+        let dir = TempDir::new("portable-folders");
+        let data = dir.0.join(DATA);
+        check_data(&data).unwrap();
+        for folder in FOLDERS {
+            assert_eq!(
+                fs::read_dir(data.join(folder)).unwrap().count(),
+                0,
+                "{folder}"
+            );
+        }
+        // A file where WebView2's folder should be is named, and so is what is wrong with it.
+        fs::remove_dir(data.join(WEBVIEW)).unwrap();
+        fs::write(data.join(WEBVIEW), b"").unwrap();
+        let (path, error) = check_data(&data).unwrap_err();
+        assert_eq!(path, data.join(WEBVIEW));
+        assert_eq!(error.kind(), io::ErrorKind::NotADirectory);
+        let message = unwritable_message(&path, &error);
+        assert!(message.contains(&path.display().to_string()), "{message}");
+        assert!(message.contains("not a folder"), "{message}");
+        // The data folder itself comes first.
+        let other = dir.0.join("other");
+        fs::write(&other, b"").unwrap();
+        assert_eq!(check_data(&other).unwrap_err().0, other);
+    }
+
+    #[test]
+    fn a_failed_start_says_what_went_wrong() {
+        let installed = startup_failed_message(None, &"WebView2 could not start");
+        assert!(
+            installed.contains("WebView2 could not start"),
+            "{installed}"
+        );
+        assert!(!installed.contains("portable"), "{installed}");
+        let data = Path::new(r"E:\Ü 音\Convertit\data");
+        let portable = startup_failed_message(Some(data), &"access denied");
+        assert!(portable.contains(&data.display().to_string()), "{portable}");
+        assert!(portable.contains("copy the Convertit folder"), "{portable}");
     }
 
     #[test]

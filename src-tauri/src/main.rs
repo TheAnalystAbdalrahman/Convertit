@@ -1689,6 +1689,58 @@ fn open_launch_files(
     }
 }
 
+/// Sets up what the window needs and makes it. `portable` is a portable copy's data folder.
+fn set_up(app: &mut tauri::App, portable: Option<&Path>) -> Result<(), Box<dyn std::error::Error>> {
+    let data = match portable {
+        Some(dir) => dir.to_path_buf(),
+        None => app.path().app_local_data_dir()?,
+    };
+    // Settles any rename a crash interrupted before the page can start another.
+    app.manage(rename_session::RenameJournal::open(
+        data.join(portable::RENAME_JOURNAL),
+    ));
+    app.manage(job_history::JobHistory::new(Some(
+        data.join(portable::JOBS),
+    )));
+    // The main window is made here, not from the configuration alone, so a portable
+    // copy can give WebView2 its own folder.
+    let config = app
+        .config()
+        .app
+        .windows
+        .iter()
+        .find(|window| window.label == MAIN_WINDOW)
+        .cloned()
+        .ok_or("The main window is missing from the configuration.")?;
+    let mut window = tauri::WebviewWindowBuilder::from_config(app.handle(), &config)?;
+    if let Some(dir) = portable {
+        window = window.data_directory(dir.join(portable::WEBVIEW));
+    }
+    window.build()?;
+    let args: Vec<std::ffi::OsString> = std::env::args_os().collect();
+    let cwd = std::env::current_dir().unwrap_or_default();
+    app.state::<launch::LaunchFiles>().add(
+        launch::files_from_args(&args, &cwd),
+        std::time::Instant::now(),
+    );
+    // Without this thread, launched files are never offered; nothing else depends on it.
+    let teller = app.handle().clone();
+    let _ = std::thread::Builder::new()
+        .name("convertit-launch-files".into())
+        .spawn(move || {
+            teller
+                .state::<launch::LaunchFiles>()
+                .run_teller(|| tell_files_waiting(&teller))
+        });
+    // Recovering the last session may remove files, so it runs off the event loop.
+    // A conversion started meanwhile waits for it.
+    let handle = app.handle().clone();
+    std::thread::spawn(move || {
+        let _ = handle.state::<job_history::JobHistory>().with(|_| Ok(()));
+    });
+    Ok(())
+}
+
 fn main() -> Result<(), tauri::Error> {
     // A portable copy keeps its data beside it, and stops before Tauri starts if it cannot,
     // so no second start can hand its files to a copy that is about to close.
@@ -1700,9 +1752,9 @@ fn main() -> Result<(), tauri::Error> {
         std::process::exit(1);
     }
     if let Some(dir) = &portable
-        && let Err(error) = portable::check_writable(dir)
+        && let Err((path, error)) = portable::check_data(dir)
     {
-        portable::show_error(&portable::unwritable_message(dir, &error));
+        portable::show_error(&portable::unwritable_message(&path, &error));
         std::process::exit(1);
     }
     tauri::Builder::default()
@@ -1728,51 +1780,15 @@ fn main() -> Result<(), tauri::Error> {
         .manage(LastOutput::default())
         .manage(BatchOutputs::default())
         .setup(move |app| {
-            let data = match &portable {
-                Some(dir) => dir.clone(),
-                None => app.path().app_local_data_dir()?,
-            };
-            // Settles any rename a crash interrupted before the page can start another.
-            app.manage(rename_session::RenameJournal::open(
-                data.join("rename-journal"),
-            ));
-            app.manage(job_history::JobHistory::new(Some(data.join("jobs"))));
-            // The main window is made here, not from the configuration alone, so a portable
-            // copy can give WebView2 its own folder.
-            let config = app
-                .config()
-                .app
-                .windows
-                .iter()
-                .find(|window| window.label == MAIN_WINDOW)
-                .cloned()
-                .ok_or("The main window is missing from the configuration.")?;
-            let mut window = tauri::WebviewWindowBuilder::from_config(app.handle(), &config)?;
-            if let Some(dir) = &portable {
-                window = window.data_directory(dir.join(portable::WEBVIEW));
+            // Tauri would turn an error here into a panic, which a release build, having no
+            // console, ends without a word.
+            if let Err(error) = set_up(app, portable.as_deref()) {
+                portable::show_error(&portable::startup_failed_message(
+                    portable.as_deref(),
+                    &error,
+                ));
+                std::process::exit(1);
             }
-            window.build()?;
-            let args: Vec<std::ffi::OsString> = std::env::args_os().collect();
-            let cwd = std::env::current_dir().unwrap_or_default();
-            app.state::<launch::LaunchFiles>().add(
-                launch::files_from_args(&args, &cwd),
-                std::time::Instant::now(),
-            );
-            // Without this thread, launched files are never offered; nothing else depends on it.
-            let teller = app.handle().clone();
-            let _ = std::thread::Builder::new()
-                .name("convertit-launch-files".into())
-                .spawn(move || {
-                    teller
-                        .state::<launch::LaunchFiles>()
-                        .run_teller(|| tell_files_waiting(&teller))
-                });
-            // Recovering the last session may remove files, so it runs off the event loop.
-            // A conversion started meanwhile waits for it.
-            let handle = app.handle().clone();
-            std::thread::spawn(move || {
-                let _ = handle.state::<job_history::JobHistory>().with(|_| Ok(()));
-            });
             Ok(())
         })
         .on_window_event(on_window_event)
