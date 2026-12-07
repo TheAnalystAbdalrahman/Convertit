@@ -5,7 +5,13 @@ import { createRoot } from 'react-dom/client';
 import { CompressPanel } from './compress/CompressPanel';
 import { ConvertPanel } from './convert/ConvertPanel';
 import { JobHistory } from './convert/JobHistory';
-import { describeDetail, detailOf, type FileDetail, type InspectUpdate } from './convert/inspection';
+import {
+  describeDetail,
+  detailOf,
+  inspectionSummary,
+  type FileDetail,
+  type InspectUpdate,
+} from './convert/inspection';
 import { MergePanel } from './merge/MergePanel';
 import { RenameWorkspace } from './rename/RenameWorkspace';
 import { SplitPanel } from './split/SplitPanel';
@@ -159,11 +165,7 @@ function InputPicker({
         }
         case 'done':
           setReading(false);
-          setInspectStatus(
-            failed
-              ? `Read ${countLabel(count)}. ${failed} could not be read; the others are ready.`
-              : `Read ${countLabel(count)}.`,
-          );
+          setInspectStatus(inspectionSummary(count, failed));
           break;
         case 'started':
           setGeneration(update.generation);

@@ -113,6 +113,14 @@ export function describePdf(pdf: PdfSummary): string {
 }
 
 /** The line shown under a chosen file. */
+/** The line shown once every chosen file has been read; each failed file says why. */
+export function inspectionSummary(count: number, failed: number): string {
+  const files = `${count} file${count === 1 ? '' : 's'}`;
+  if (failed === 0) return `Read ${files}.`;
+  if (failed >= count) return count === 1 ? 'The file could not be read.' : `None of the ${files} could be read.`;
+  return `Read ${files}. ${failed} could not be read; the others are ready.`;
+}
+
 export function describeDetail(detail: FileDetail): string {
   if ('error' in detail) return detail.error;
   if ('image' in detail) return describeImage(detail.image);
