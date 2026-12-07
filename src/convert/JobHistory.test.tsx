@@ -4,7 +4,7 @@ import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, assert, beforeEach, test, vi } from 'vitest';
 import { axeProblems } from '../testing/axe';
 import { en } from '../i18n/en';
-import { createI18n } from '../i18n/i18n';
+import { createI18n, type I18n } from '../i18n/i18n';
 import { describeJob, type HistoryJob, type HistoryView } from './history';
 import type { ConvertEvent } from './job';
 
@@ -17,6 +17,13 @@ vi.mock('@tauri-apps/api/core', () => ({
       sent = handler;
     }
   },
+}));
+
+// The language the component reads; a test may change it, as the Language box does.
+let language: I18n = createI18n('en', en);
+vi.mock('../i18n/i18n', async (original) => ({
+  ...(await original<typeof import('../i18n/i18n')>()),
+  useI18n: () => language,
 }));
 
 const { JobHistory } = await import('./JobHistory');
@@ -33,6 +40,7 @@ beforeEach(() => {
   root = createRoot(container);
   invoke.mockReset();
   sent = null;
+  language = createI18n('en', en);
 });
 
 afterEach(async () => {
@@ -165,6 +173,35 @@ test('a retry Rust refuses shows its message', async () => {
   await render();
   await act(async () => button('Retry')!.click());
   assert.strictEqual(status(), 'The original file has changed since this job was recorded.');
+});
+
+test('a retry that fails to start without a message says so in the language shown', async () => {
+  invoke.mockImplementation(async (command: string) => {
+    if (command === 'list_jobs') return { notice: null, jobs: [job({ state: 'failed', canRetry: true })] };
+    throw new Error('IPC closed');
+  });
+  await render();
+  await act(async () => button('Retry')!.click());
+  assert.strictEqual(status(), 'The conversion could not start.');
+  const loads = invoke.mock.calls.filter(([command]) => command === 'list_jobs').length;
+  // Another language, with its own words for the two fallbacks.
+  language = createI18n('en', {
+    history: { startFailed: 'Start failed (other language).', readFailed: 'Read failed (other language).' },
+  });
+  await render();
+  assert.strictEqual(status(), 'Start failed (other language).');
+  // Changing the language does not read the history again.
+  assert.strictEqual(invoke.mock.calls.filter(([command]) => command === 'list_jobs').length, loads);
+});
+
+test('a history that cannot be read without a message says so in the language shown', async () => {
+  invoke.mockRejectedValue(new Error('IPC closed'));
+  await render();
+  const alert = () => container.querySelector('[role="alert"]')?.textContent;
+  assert.strictEqual(alert(), 'The job history could not be read.');
+  language = createI18n('en', { history: { readFailed: 'Read failed (other language).' } });
+  await render();
+  assert.strictEqual(alert(), 'Read failed (other language).');
 });
 
 test('Clear finished clears and reloads, and a new ending reloads too', async () => {

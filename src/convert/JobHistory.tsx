@@ -2,10 +2,11 @@ import { Channel, invoke } from '@tauri-apps/api/core';
 import { useCallback, useEffect, useId, useRef, useState } from 'react';
 import { describeJob, hasFinished, type HistoryJob, type HistoryView } from './history';
 import { advance, type ConvertEvent, endingText, type JobState, runningText } from './job';
-import { useI18n } from '../i18n/i18n';
+import { type Message, say, useI18n } from '../i18n/i18n';
 import { StatusLine } from '../StatusLine';
 
-function errorText(error: unknown, fallback: string) {
+/** Rust's message as it is, else `fallback`, kept as a message so it is written when shown. */
+function errorText(error: unknown, fallback: Message): string | Message {
   return typeof error === 'string' ? error : fallback;
 }
 
@@ -21,8 +22,10 @@ export function JobHistory({
   const id = useId();
   const { t } = useI18n();
   const [view, setView] = useState<HistoryView | null>(null);
-  const [error, setError] = useState('');
+  const [error, setError] = useState<string | Message>('');
   const [retry, setRetry] = useState<JobState>({ stage: 'idle' });
+  // Why the last retry could not start, kept apart from the job's own ending, which comes from Rust.
+  const [startError, setStartError] = useState<string | Message | null>(null);
   // The native ID of the running retry, once Rust has claimed it. Cancel names it.
   const [job, setJob] = useState<number | null>(null);
   const [cancelling, setCancelling] = useState(false);
@@ -38,9 +41,9 @@ export function JobHistory({
       setView(next);
       setError('');
     } catch (failure) {
-      if (current === loads.current) setError(errorText(failure, t('history.readFailed')));
+      if (current === loads.current) setError(errorText(failure, { key: 'history.readFailed' }));
     }
-  }, [desktop, t]);
+  }, [desktop]);
 
   useEffect(() => {
     void load();
@@ -54,6 +57,7 @@ export function JobHistory({
     setJob(null);
     setCancelling(false);
     setError('');
+    setStartError(null);
     setRetry({ stage: 'starting', name: item.name, fraction: null });
     const channel = new Channel<ConvertEvent>((event) => {
       if (current !== runs.current) return;
@@ -69,13 +73,8 @@ export function JobHistory({
       if (current === runs.current) setJob(claimed);
     } catch (failure) {
       if (current !== runs.current) return;
-      setRetry({
-        stage: 'ended',
-        name: item.name,
-        ok: false,
-        saved: null,
-        ending: { kind: 'failed', message: errorText(failure, t('history.startFailed')), cleaned: true },
-      });
+      setRetry({ stage: 'idle' });
+      setStartError(errorText(failure, { key: 'history.startFailed' }));
       void load();
     }
   }
@@ -87,17 +86,17 @@ export function JobHistory({
       await invoke<boolean>('cancel_conversion', { job });
     } catch (failure) {
       setCancelling(false);
-      setError(errorText(failure, t('history.cancelFailed')));
+      setError(errorText(failure, { key: 'history.cancelFailed' }));
     }
   }
 
   async function clear() {
     setError('');
-    let failed = '';
+    let failed: string | Message = '';
     try {
       await invoke<number>('clear_finished_jobs');
     } catch (failure) {
-      failed = errorText(failure, t('history.clearFailed'));
+      failed = errorText(failure, { key: 'history.clearFailed' });
     }
     // Reloading clears the error, so a failure is shown after it.
     await load();
@@ -146,9 +145,17 @@ export function JobHistory({
       )}
       <StatusLine
         className="job-status"
-        ok={retry.stage === 'ended' ? retry.ok : undefined}
+        ok={startError !== null ? false : retry.stage === 'ended' ? retry.ok : undefined}
         text={
-          running ? (cancelling ? t('history.cancelling') : runningText(retry, t)) : retry.stage === 'ended' ? endingText(retry.ending, t) : ''
+          running
+            ? cancelling
+              ? t('history.cancelling')
+              : runningText(retry, t)
+            : startError !== null
+              ? say(startError, t)
+              : retry.stage === 'ended'
+                ? endingText(retry.ending, t)
+                : ''
         }
         urgent={!running || cancelling}
       />
@@ -164,7 +171,7 @@ export function JobHistory({
         <span className="hint">{t('history.clearHint')}</span>
       </div>
       <p role="alert" className="warning" hidden={!error}>
-        {error}
+        {say(error, t)}
       </p>
     </section>
   );
