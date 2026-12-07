@@ -154,6 +154,10 @@ button {
   --accent: var(--violet);
 }
 
+[data-tool='checksums'] {
+  --accent: var(--blue);
+}
+
 .tool {
   display: flex;
   align-items: center;
@@ -295,7 +299,8 @@ button {
   }
 }
 
-.rename {
+.rename,
+.checksums {
   display: grid;
   gap: 1rem;
   margin-top: 1.25rem;
@@ -750,4 +755,32 @@ button {
   overflow: hidden;
   clip-path: inset(50%);
   white-space: nowrap;
+}
+
+.checksum-list {
+  max-height: 20rem;
+  margin: 0;
+  padding: 0.5rem 0.75rem 0.5rem 2.25rem;
+  overflow-y: auto;
+  border: 1px solid var(--ink);
+  border-radius: 0.75rem;
+  background: var(--sky);
+}
+
+.checksum-list li {
+  display: grid;
+  gap: 0.125rem;
+  padding: 0.375rem 0;
+}
+
+/* Selecting a checksum selects all of it, ready to copy. */
+.checksum {
+  font-family: Consolas, 'Cascadia Mono', monospace;
+  overflow-wrap: anywhere;
+  user-select: all;
+}
+
+.checksum-expected input {
+  width: min(100%, 40rem);
+  font-family: Consolas, 'Cascadia Mono', monospace;
 }

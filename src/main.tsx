@@ -2,6 +2,7 @@ import { Channel, invoke, isTauri } from '@tauri-apps/api/core';
 import { StrictMode, useCallback, useEffect, useRef, useState } from 'react';
 import { flushSync } from 'react-dom';
 import { createRoot } from 'react-dom/client';
+import { ChecksumsPanel } from './checksums/ChecksumsPanel';
 import { CompressPanel } from './compress/CompressPanel';
 import { ConvertPanel } from './convert/ConvertPanel';
 import { JobHistory } from './convert/JobHistory';
@@ -29,6 +30,7 @@ const TOOLS = [
   { name: 'Merge', plan: 'Join PDFs, audio tracks or compatible video clips in your order.' },
   { name: 'Split', plan: 'Cut PDFs by page range, and audio or video by time.' },
   { name: 'Rename', plan: 'Rename many files with patterns, numbering and a preview first.' },
+  { name: 'Checksums', plan: 'Calculate SHA-256 checksums and compare them with an expected value.' },
 ] as const;
 
 type Tool = (typeof TOOLS)[number];
@@ -358,6 +360,7 @@ function App() {
   const isSplit = active.name === 'Split';
   const hasInputs = usesInputs(active);
   const isRename = active.name === 'Rename';
+  const isChecksums = active.name === 'Checksums';
 
   function beginTransition() {
     transitionRef.current = true;
@@ -502,10 +505,13 @@ function App() {
         <div hidden={!isRename}>
           <RenameWorkspace desktop={desktop} visible={isRename} />
         </div>
+        <div hidden={!isChecksums}>
+          <ChecksumsPanel desktop={desktop} />
+        </div>
         <p className="drop-notice" role="status">
           {dropNotice}
         </p>
-        {!isRename && (
+        {!isRename && !isChecksums && (
           <p className="note">
             {isConvert
               ? 'Converted files are saved next to the originals, which are never changed.'
