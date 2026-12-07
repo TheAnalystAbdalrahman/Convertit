@@ -1,41 +1,14 @@
 /**
- * No interface text is written into the components that have moved to the catalogues (#137):
- * it comes from `t`. Each part of the interface joins {@link MOVED} as it moves, until all have.
+ * No interface text is written into the interface's source files (#137): it comes from `t`, and
+ * the words themselves live in the catalogues.
  */
 import { parseAst } from 'rolldown/parseAst';
 import { assert, test } from 'vitest';
 
-const MOVED = [
-  'convert/JobHistory.tsx',
-  'convert/history.ts',
-  'convert/job.ts',
-  'convert/inspection.ts',
-  'convert/queue.ts',
-  'convert/ConvertPanel.tsx',
-  'metadata/model.ts',
-  'metadata/MetadataPanel.tsx',
-  'compress/model.ts',
-  'compress/CompressPanel.tsx',
-  'duplicates/DuplicatesPanel.tsx',
-  'duplicates/model.ts',
-  'merge/model.ts',
-  'merge/MergePanel.tsx',
-  'merge/pages.ts',
-  'pages/model.ts',
-  'pages/PagesPanel.tsx',
-  'split/model.ts',
-  'split/ranges.ts',
-  'split/SplitPanel.tsx',
-  'checksums/model.ts',
-  'checksums/ChecksumsPanel.tsx',
-  'rename/model.ts',
-  'rename/RenameWorkspace.tsx',
-  'tags/model.ts',
-  'tags/TagsPanel.tsx',
-  'main.tsx',
-];
+/** The catalogues, where interface text belongs. */
+const CATALOGUES = new Set(['i18n/en.ts']);
 
-/** Words a moved file may still hold, by file, because they are not interface text. */
+/** Words a file may still hold, by file, because they are not interface text. */
 const KEPT: Record<string, string[]> = {
   // The labels in the new PDF's name, as Rust names it; the name is shown as it is.
   'pages/model.ts': ['pages deleted', 'pages extracted'],
@@ -43,9 +16,11 @@ const KEPT: Record<string, string[]> = {
   'split/ranges.ts': ['${} page ${}.pdf', '${} pages ${}-${}.pdf'],
   // The product's name, and an error for developers when the page has no root element.
   'main.tsx': ['Convertit', 'Missing app root'],
+  // Errors for developers: a key English lacks, or a plural asked for without its count.
+  'i18n/i18n.tsx': ['No message for ${}', '${} needs a count'],
 };
 
-/** The interface's source files, by their path under src. */
+/** The interface's source files, by their path under src. This folder's own are listed as ./name. */
 const SOURCES = Object.fromEntries(
   Object.entries(
     import.meta.glob<string>(['../**/*.{ts,tsx}', '!../**/*.test.{ts,tsx}'], {
@@ -53,7 +28,7 @@ const SOURCES = Object.fromEntries(
       import: 'default',
       eager: true,
     }),
-  ).map(([path, source]) => [path.replace(/^\.\.\//, ''), source]),
+  ).map(([path, source]) => [path.replace(/^\.\.\//, '').replace(/^\.\//, 'i18n/'), source]),
 );
 
 /** Attributes a person reads or hears: any text in them is interface text. */
@@ -246,7 +221,16 @@ test('the finder catches written text and lets keys, classes and catalogue looku
   ]);
 });
 
-test.each(MOVED)('%s writes no interface text of its own', (path) => {
+const CHECKED = Object.keys(SOURCES).filter((path) => !CATALOGUES.has(path));
+
+test('every part of the interface is checked', () => {
+  for (const path of ['main.tsx', 'i18n/i18n.tsx', 'convert/ConvertPanel.tsx', 'rename/RenameWorkspace.tsx']) {
+    assert.include(CHECKED, path);
+  }
+  assert.notInclude(CHECKED, 'i18n/en.ts');
+});
+
+test.each(CHECKED)('%s writes no interface text of its own', (path) => {
   const source = SOURCES[path];
   assert.isString(source, path);
   const kept = KEPT[path] ?? [];
