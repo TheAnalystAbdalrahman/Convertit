@@ -880,6 +880,14 @@ mod tests {
         let text = serde_json::to_string(&rotate).unwrap();
         assert_eq!(text, r#"{"pdfEdit":{"rotate":180}}"#);
         assert_eq!(serde_json::from_str::<JobPreset>(&text).unwrap(), rotate);
+        for (edit, text) in [
+            (PageEdit::Delete, r#"{"pdfEdit":"delete"}"#),
+            (PageEdit::Extract, r#"{"pdfEdit":"extract"}"#),
+        ] {
+            let preset = JobPreset::PdfEdit(PdfEditPreset { pdf_edit: edit });
+            assert_eq!(serde_json::to_string(&preset).unwrap(), text);
+            assert_eq!(serde_json::from_str::<JobPreset>(text).unwrap(), preset);
+        }
         for refused in [
             r#"{"pdfEdit":{"rotate":45}}"#,
             r#"{"pdfEdit":{"rotate":90},"pdfPages":{"first":1,"last":3}}"#,

@@ -32,9 +32,10 @@ export interface PdfPagesPreset {
   pdfPages: { first: number; last: number | null };
 }
 
-/** A change to a PDF's chosen pages: for now, a clockwise turn in degrees. */
+/** A change to a PDF's chosen pages: a clockwise turn in degrees, or deleting or
+ * extracting them. */
 export interface PdfEditPreset {
-  pdfEdit: { rotate: 90 | 180 | 270 };
+  pdfEdit: { rotate: 90 | 180 | 270 } | 'delete' | 'extract';
 }
 
 /** What a recorded job did: a conversion's preset, `'merge'` for files joined into one, a
@@ -97,11 +98,16 @@ export const QUALITIES: { value: ImageQuality; label: string; hint: string }[] =
 ];
 
 /** Such as "MP3", "WebP, small size", "Merge", "Split 0:02.5 to 0:04.5, fast",
- * "Pages 1-3" or "Rotate pages 90°". */
+ * "Pages 1-3", "Rotate pages 90°" or "Delete pages". */
 export function presetLabel(preset: JobPreset): string {
   if (preset === 'merge') return 'Merge';
   if (preset === 'pdfOptimize') return 'Optimize PDF';
-  if (isPdfEditPreset(preset)) return `Rotate pages ${preset.pdfEdit.rotate}°`;
+  if (isPdfEditPreset(preset)) {
+    const { pdfEdit } = preset;
+    if (pdfEdit === 'delete') return 'Delete pages';
+    if (pdfEdit === 'extract') return 'Extract pages';
+    return `Rotate pages ${pdfEdit.rotate}°`;
+  }
   if (isPdfPagesPreset(preset)) {
     const { first, last } = preset.pdfPages;
     if (last === null) return `Pages ${first} to the end`;
