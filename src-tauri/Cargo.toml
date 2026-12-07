@@ -33,6 +33,7 @@ opt-level = 3
 opt-level = 3
 
 [dev-dependencies]
+kamadak-exif = "0.6.2"
 proptest = { version = "1.12.0", default-features = false, features = ["std"] }
 
 [target.'cfg(windows)'.dependencies]

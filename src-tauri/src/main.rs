@@ -17,6 +17,7 @@ mod engine_locator;
 mod engine_process;
 mod free_space;
 mod image_convert;
+mod image_metadata;
 mod job_history;
 mod job_store;
 mod media_convert;
