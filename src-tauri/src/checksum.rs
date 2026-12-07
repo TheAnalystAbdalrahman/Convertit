@@ -19,6 +19,8 @@ use tauri::Manager;
 use tauri::ipc::Channel;
 use tauri_plugin_dialog::DialogExt;
 
+use crate::output_file::{PublishError, ReservedOutput};
+use crate::output_path::OutputPlanner;
 use crate::{checksum_list, inputs};
 
 const MAIN_WINDOW: &str = "main";
@@ -557,8 +559,8 @@ pub async fn export_checksums(
         let target = picked
             .into_path()
             .map_err(|_| NOT_LOCAL_EXPORT.to_string())?;
-        let count = export_to(&target, &paths, &hashes)?;
-        let name = inputs::display_names(std::slice::from_ref(&target)).remove(0);
+        let (count, saved) = export_to(&target, &paths, &hashes)?;
+        let name = inputs::display_names(std::slice::from_ref(&saved)).remove(0);
         Ok(ExportOutcome::Saved { count, name })
     })
     .await
@@ -567,42 +569,10 @@ pub async fn export_checksums(
 
 const NOT_LOCAL_EXPORT: &str = "Save the checksum list in a folder on a local drive.";
 
-/// What tells one file from another however its path is spelled.
-#[derive(Debug, PartialEq, Eq)]
-enum FileKey {
-    /// The volume serial number and file ID.
-    Id(u64, [u8; 16]),
-    /// The full path the system resolves, for a drive that gives no file ID.
-    Path(PathBuf),
-}
-
-/// The [`FileKey`] of the file at `path`. Only its attributes are opened, so an online-only
-/// OneDrive file is not downloaded, and a link at the end of `path` is not followed.
-fn file_key(path: &Path) -> Option<FileKey> {
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt;
-        use windows_sys::Win32::Storage::FileSystem::{
-            FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
-            FILE_SHARE_WRITE,
-        };
-        let id = fs::OpenOptions::new()
-            .access_mode(FILE_READ_ATTRIBUTES)
-            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
-            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-            .open(path)
-            .and_then(|file| crate::output_file::file_identity(&file));
-        if let Ok((volume, file)) = id {
-            return Some(FileKey::Id(volume, file));
-        }
-    }
-    fs::canonicalize(path).ok().map(FileKey::Path)
-}
-
 /// Opens `folder` so that, until the handle closes, nobody can rename or delete it, or put
-/// a link in its place: it is opened for listing and does not share deletion. Windows also
-/// refuses to rename a folder above one that is open. A link at `folder` itself is opened
-/// as the link, and refused.
+/// a link in its place by moving it: it is opened for listing and does not share deletion.
+/// Windows also refuses to rename a folder above one that is open. A link at `folder`
+/// itself is opened as the link, and refused.
 fn hold_folder(folder: &Path) -> Result<File, String> {
     let mut options = fs::OpenOptions::new();
     options.read(true);
@@ -639,23 +609,48 @@ fn hold_folder(folder: &Path) -> Result<File, String> {
     Ok(held)
 }
 
-/// Writes the checksums of `paths` that have one into a checksum file at `target`, and
-/// returns how many it lists. Never writes over a chosen file. The list is written to a
-/// new file next to `target` first and then takes its place, so a failure leaves any
-/// earlier file there as it was.
-fn export_to(target: &Path, paths: &[PathBuf], hashes: &[Option<String>]) -> Result<usize, String> {
+/// Writes `bytes` into the reserved file, through a handle that is checked to be that file
+/// before anything is written.
+fn write_reserved(reserved: &ReservedOutput, bytes: &[u8]) -> std::io::Result<()> {
+    let mut options = fs::OpenOptions::new();
+    options.write(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let mut file = options.open(reserved.temp_path())?;
+    #[cfg(windows)]
+    if crate::output_file::file_identity(&file)? != reserved.identity() {
+        return Err(ErrorKind::Other.into());
+    }
+    std::io::Write::write_all(&mut file, bytes)?;
+    file.sync_all()
+}
+
+/// Saves the checksums of `paths` that have one as a checksum file named like `target`, and
+/// returns how many it lists and where it went. Like every Convertit output, the list never
+/// replaces a file: it is written to a temporary file of its own and then takes the first
+/// free name, `target` or `name (1).ext` and so on, in the same folder.
+fn export_to(
+    target: &Path,
+    paths: &[PathBuf],
+    hashes: &[Option<String>],
+) -> Result<(usize, PathBuf), String> {
     export_held(target, paths, hashes, &mut || {})
 }
 
-/// [`export_to`], calling `checked` once the folder is held and every check has passed.
+/// [`export_to`], calling `written` just before the list takes its name.
 fn export_held(
     target: &Path,
     paths: &[PathBuf],
     hashes: &[Option<String>],
-    checked: &mut dyn FnMut(),
-) -> Result<usize, String> {
+    written: &mut dyn FnMut(),
+) -> Result<(usize, PathBuf), String> {
     let folder = target.parent().ok_or(NOT_LOCAL_EXPORT)?;
-    // Held until the list is in place, so every check below stays true of the folder.
+    let name = target.file_name().ok_or(NOT_LOCAL_EXPORT)?;
+    // Held until the list is in place, so the check below stays true of the folder.
     let _held = hold_folder(folder)?;
     // The folder must be a plain folder on a local drive, reached through no link.
     let classified =
@@ -663,59 +658,40 @@ fn export_held(
     if classified.skipped.folders != 1 {
         return Err(NOT_LOCAL_EXPORT.into());
     }
-    let failed = "The checksum list could not be saved.";
-    let existing = match fs::symlink_metadata(target) {
-        Ok(meta) if !meta.is_file() => {
-            return Err("Choose another name: something other than a file has that name.".into());
-        }
-        // The name a file is chosen by may differ from the target's (`\\?\`, a short 8.3
-        // name, letter case), so an existing target is compared with them as a file.
-        Ok(_) => Some(file_key(target).ok_or(failed)?),
-        Err(_) => None,
-    };
-    let same = |path: &PathBuf| {
-        path.as_os_str()
-            .to_string_lossy()
-            .eq_ignore_ascii_case(&target.as_os_str().to_string_lossy())
-            // A chosen path refused as linked or not local is never opened, here either.
-            || existing.as_ref().is_some_and(|key| {
-                still_local(path).is_ok() && file_key(path).as_ref() == Some(key)
-            })
-    };
-    if paths.iter().any(same) {
-        return Err(
-            "Choose another name: the checksum list can't replace a file being checked.".into(),
-        );
-    }
     let files: Vec<(&Path, &str)> = paths
         .iter()
         .zip(hashes)
         .filter_map(|(path, hash)| Some((path.as_path(), hash.as_deref()?)))
         .collect();
     let text = checksum_list::list_text(folder, files.iter().copied());
-    let file_name = target
-        .file_name()
-        .ok_or(NOT_LOCAL_EXPORT)?
-        .to_string_lossy();
-    checked();
-    let temporary = folder.join(format!(".{file_name}.{}.convertit-tmp", std::process::id()));
-    // create_new: an existing file of that name is never adopted, nor removed below.
-    let mut file = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&temporary)
-        .map_err(|_| failed)?;
-    let written = std::io::Write::write_all(&mut file, text.as_bytes())
-        .and_then(|()| file.sync_all())
-        .and_then(|()| {
-            drop(file);
-            fs::rename(&temporary, target)
-        });
-    if written.is_err() {
-        let _ = fs::remove_file(&temporary);
-        return Err(failed.into());
-    }
-    Ok(files.len())
+    let failed = |error: PublishError| format!("The checksum list could not be saved. {error}");
+    let mut reserved = ReservedOutput::create(folder).map_err(failed)?;
+    reserved.keep().map_err(failed)?;
+    write_reserved(&reserved, text.as_bytes())
+        .map_err(|_| "The checksum list could not be saved.".to_string())?;
+    written();
+    // Planned from the bare name, so the name itself is the first candidate.
+    let wanted = Path::new(name);
+    let extension = wanted
+        .extension()
+        .map(|extension| extension.to_string_lossy())
+        .filter(|extension| {
+            (1..=16).contains(&extension.len())
+                && extension.bytes().all(|b| b.is_ascii_alphanumeric())
+        })
+        .map_or_else(|| "txt".to_string(), |extension| extension.into_owned());
+    let existing: Vec<_> = fs::read_dir(folder)
+        .map(|entries| {
+            entries
+                .filter_map(Result::ok)
+                .map(|entry| entry.file_name())
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut planner = OutputPlanner::new(folder, existing);
+    let candidates = std::iter::from_fn(|| planner.plan(wanted, &extension).ok());
+    let saved = reserved.publish_first_free(candidates).map_err(failed)?;
+    Ok((files.len(), saved))
 }
 
 /// Hashes `paths` in order and reports each step to `send`. Progress counts each file at
@@ -1008,10 +984,8 @@ not a line
         let paths = [abc.clone(), gone, empty.clone()];
         let hashes = [Some(hash(&abc).unwrap()), None, Some(hash(&empty).unwrap())];
         let target = tmp.0.join("SHA256SUMS.txt");
-        // An older list of the same name is replaced.
-        fs::write(&target, b"old").unwrap();
 
-        assert_eq!(export_to(&target, &paths, &hashes), Ok(2));
+        assert_eq!(export_to(&target, &paths, &hashes), Ok((2, target.clone())));
         let (listed, names, expected, unreadable) = list_from(&target).unwrap();
         assert_eq!(listed, [abc, empty]);
         assert_eq!(names, ["abc.txt", "sub/empty.bin"]);
@@ -1020,47 +994,63 @@ not a line
             [hashes[0].clone().unwrap(), hashes[2].clone().unwrap()]
         );
         assert_eq!(unreadable, 0);
-        // Only the list is left behind, no temporary file.
+        // An earlier list keeps its name and contents; the new one takes the next name.
+        assert_eq!(
+            export_to(&target, &paths, &hashes),
+            Ok((2, tmp.0.join("SHA256SUMS (1).txt")))
+        );
+        assert_eq!(
+            fs::read(&target).unwrap(),
+            fs::read(tmp.0.join("SHA256SUMS (1).txt")).unwrap()
+        );
+        // Only the lists are left behind, no temporary file.
         let mut entries: Vec<_> = fs::read_dir(&tmp.0)
             .unwrap()
             .map(|entry| entry.unwrap().file_name())
             .collect();
         entries.sort();
-        assert_eq!(entries, ["SHA256SUMS.txt", "abc.txt", "sub"]);
+        assert_eq!(
+            entries,
+            ["SHA256SUMS (1).txt", "SHA256SUMS.txt", "abc.txt", "sub"]
+        );
     }
 
     #[test]
-    fn a_list_never_replaces_a_chosen_file_a_folder_or_a_file_it_did_not_create() {
+    fn a_list_never_replaces_a_file_or_a_folder() {
         let tmp = TempDir::new("export-refused");
         let abc = tmp.file("abc.txt", b"abc");
         let paths = [abc.clone()];
         let hashes = [Some(hash(&abc).unwrap())];
-        let upper = tmp.0.join("ABC.TXT");
-        assert!(
-            export_to(&upper, &paths, &hashes)
-                .unwrap_err()
-                .contains("file being checked")
+        assert_eq!(
+            export_to(&tmp.0.join("ABC.TXT"), &paths, &hashes),
+            Ok((1, tmp.0.join("ABC (1).txt")))
         );
         assert_eq!(fs::read(&abc).unwrap(), b"abc");
 
         fs::create_dir(tmp.0.join("folder")).unwrap();
-        assert!(export_to(&tmp.0.join("folder"), &paths, &hashes).is_err());
-
-        // A file that happens to have the temporary name is left alone.
-        let target = tmp.0.join("list.txt");
-        let squatter = tmp
-            .0
-            .join(format!(".list.txt.{}.convertit-tmp", std::process::id()));
-        fs::write(&squatter, b"mine").unwrap();
-        assert!(export_to(&target, &paths, &hashes).is_err());
-        assert_eq!(fs::read(&squatter).unwrap(), b"mine");
-        assert!(!target.exists());
+        let (_, saved) = export_to(&tmp.0.join("folder"), &paths, &hashes).unwrap();
+        assert_eq!(saved, tmp.0.join("folder.txt"));
+        assert!(tmp.0.join("folder").is_dir());
 
         assert!(export_to(&tmp.0.join("gone").join("list.txt"), &paths, &hashes).is_err());
     }
 
-    /// Between the checks and the write, neither the folder nor one above it can be moved
-    /// and replaced by a junction to the chosen file's folder.
+    /// A chosen file moved to the list's name at the last moment keeps it, and its contents.
+    #[test]
+    fn a_file_that_takes_the_name_first_is_kept() {
+        let tmp = TempDir::new("export-late");
+        let source = tmp.file("source.txt", b"keep");
+        let target = tmp.0.join("list.txt");
+        let hashes = [Some(hash(&source).unwrap())];
+        let saved = export_held(&target, std::slice::from_ref(&source), &hashes, &mut || {
+            fs::rename(&source, &target).unwrap();
+        });
+        assert_eq!(saved, Ok((1, tmp.0.join("list (1).txt"))));
+        assert_eq!(fs::read(&target).unwrap(), b"keep");
+    }
+
+    /// Before the list takes its name, neither the folder nor one above it can be moved and
+    /// replaced by a junction to the chosen file's folder.
     #[cfg(windows)]
     #[test]
     fn a_held_folder_cannot_be_swapped_for_a_link_while_the_list_is_saved() {
@@ -1090,11 +1080,10 @@ not a line
                     tried = Some(renamed);
                 },
             );
-            let renamed = tried.expect("the checks passed");
+            let renamed = tried.expect("the list was written");
             assert!(renamed.is_err(), "{moved:?} was moved while held");
-            assert_eq!(saved, Ok(1));
+            assert_eq!(saved, Ok((1, output.join("important.txt"))));
             assert_eq!(fs::read(&source).unwrap(), b"keep");
-            assert!(output.join("important.txt").is_file());
             fs::remove_file(output.join("important.txt")).unwrap();
         }
     }
@@ -1112,7 +1101,7 @@ not a line
         (len > 0 && len < 1024 && short != path).then_some(short)
     }
 
-    /// Every other spelling of a chosen file is still that file, and is never replaced.
+    /// Every other spelling of a chosen file still names that file, which is never replaced.
     #[cfg(windows)]
     #[test]
     fn a_list_never_replaces_a_chosen_file_under_another_name() {
@@ -1134,13 +1123,11 @@ not a line
         }
         for (chosen, target) in aliases {
             let hashes = [Some(hash(&chosen).unwrap())];
-            let refused = export_to(&target, std::slice::from_ref(&chosen), &hashes);
-            assert!(
-                refused
-                    .as_ref()
-                    .is_err_and(|error| error.contains("file being checked")),
-                "{chosen:?} saved as {target:?}: {refused:?}"
-            );
+            let saved = export_to(&target, std::slice::from_ref(&chosen), &hashes);
+            let (count, list) = saved.unwrap_or_else(|error| panic!("{target:?}: {error}"));
+            assert_eq!(count, 1);
+            assert_ne!(list.file_name(), target.file_name());
+            assert_eq!(list_from(&list).unwrap().2, hashes.map(Option::unwrap));
             assert_eq!(fs::read(&chosen).unwrap(), b"keep");
         }
     }
