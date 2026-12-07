@@ -37,22 +37,32 @@ export function ChecksumsPanel({ desktop }: { desktop: boolean }) {
   const run = useRef(0);
   const expected = expectedHash(expectedText);
   const invalidExpected = expectedText.trim() !== '' && expected === null;
+  // Files opened from a checksum file are compared with it, not with a pasted checksum.
+  const fromList = rows.some((row) => row.listed);
 
-  async function chooseFiles() {
+  /** Chooses files, or opens a checksum file and takes the files it lists. */
+  async function chooseFiles(command: 'choose_checksum_files' | 'open_checksum_list') {
     if (picking || running) return;
     setPicking(true);
     setPickStatus('Waiting for the file dialog…');
     try {
-      const pick = await invoke<ChecksumPick>('choose_checksum_files');
+      const pick = await invoke<ChecksumPick>(command);
       if (pick.kind === 'cancelled') {
         setPickStatus(version === null ? 'Dialog cancelled. No files chosen.' : 'Dialog cancelled. Previous files kept.');
         return;
       }
-      setRows(pick.names.map((name) => ({ name, sha256: null, error: null })));
+      const listed = pick.kind === 'listed' ? pick.expected : [];
+      setRows(pick.names.map((name, index) => ({ name, sha256: null, error: null, listed: listed[index] ?? null })));
       setVersion(pick.version);
       setOutcome('');
       setCompleted(false);
-      setPickStatus(`${files(pick.names.length)} chosen.${pick.skipped ? ` ${pick.skipped}.` : ''}`);
+      if (pick.kind === 'listed') {
+        const lines = pick.unreadableLines;
+        const skipped = lines ? ` ${lines} line${lines === 1 ? ' was' : 's were'} not understood and skipped.` : '';
+        setPickStatus(`The checksum file lists ${files(pick.names.length)}.${skipped}`);
+      } else {
+        setPickStatus(`${files(pick.names.length)} chosen.${pick.skipped ? ` ${pick.skipped}.` : ''}`);
+      }
     } catch (error) {
       const kept = version === null ? '' : ' Previous files kept.';
       setPickStatus(`${errorText(error, 'Could not choose files.')}${kept}`);
@@ -129,9 +139,17 @@ export function ChecksumsPanel({ desktop }: { desktop: boolean }) {
             type="button"
             className="btn"
             disabled={!desktop || picking || running}
-            onClick={() => void chooseFiles()}
+            onClick={() => void chooseFiles('choose_checksum_files')}
           >
             {picking ? 'Choosing…' : 'Choose files'}
+          </button>
+          <button
+            type="button"
+            className="btn btn-quiet"
+            disabled={!desktop || picking || running}
+            onClick={() => void chooseFiles('open_checksum_list')}
+          >
+            Open checksum file
           </button>
           <p role="status">{pickStatus}</p>
         </div>
@@ -142,13 +160,16 @@ export function ChecksumsPanel({ desktop }: { desktop: boolean }) {
             value={expectedText}
             spellCheck={false}
             autoComplete="off"
+            disabled={fromList}
             aria-invalid={invalidExpected || undefined}
             aria-describedby={expectedId}
             onChange={(event) => setExpectedText(event.target.value)}
           />
         </label>
         <p id={expectedId} className="hint">
-          {invalidExpected
+          {fromList
+            ? 'Each file is compared with the checksum the checksum file lists for it.'
+            : invalidExpected
             ? 'A SHA-256 checksum has 64 characters, using 0 to 9 and a to f.'
             : 'Paste a checksum to compare each file with it. Case and spaces around it are ignored.'}
         </p>

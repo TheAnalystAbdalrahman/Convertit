@@ -29,6 +29,7 @@
             "allow-apply-renames",
             "allow-undo-renames",
             "allow-choose-checksum-files",
+            "allow-open-checksum-list",
             "allow-compute-checksums",
             "allow-cancel-checksums",
             "allow-inspect-inputs",

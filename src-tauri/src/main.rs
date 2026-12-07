@@ -12,6 +12,7 @@ use tauri_plugin_dialog::DialogExt;
 
 mod batch;
 mod checksum;
+mod checksum_list;
 mod convert_job;
 mod engine_locator;
 mod engine_process;
@@ -1585,6 +1586,7 @@ fn main() -> Result<(), tauri::Error> {
             rename_session::apply_renames,
             rename_session::undo_renames,
             checksum::choose_checksum_files,
+            checksum::open_checksum_list,
             checksum::compute_checksums,
             checksum::cancel_checksums,
             inspect_inputs,

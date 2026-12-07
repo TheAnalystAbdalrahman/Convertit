@@ -38,6 +38,14 @@ beforeEach(() => {
     switch (command) {
       case 'choose_checksum_files':
         return { kind: 'chosen', names: ['abc.txt', 'empty.txt', 'cloud.docx'], skipped: '1 item skipped: 1 folder', version: 3 };
+      case 'open_checksum_list':
+        return {
+          kind: 'listed',
+          names: ['ubuntu.iso', 'sub/notes.txt', 'gone.zip'],
+          expected: [ABC, ABC, EMPTY],
+          unreadableLines: 2,
+          version: 4,
+        };
       case 'compute_checksums':
         return new Promise<void>((resolve) => {
           finishRun = resolve;
@@ -129,12 +137,42 @@ test('a pasted checksum is compared with each file, ignoring case and spaces', a
     [...container.querySelectorAll('.checksum-compared')].map((item) => item.textContent),
     ['Matches', 'Does not match'],
   );
-  assert.include(statuses(), 'Calculated 2 files; 1 could not be checked. 1 file matches the expected checksum.');
+  assert.include(statuses(), 'Calculated 2 files; 1 could not be checked. 1 of 2 match the expected checksum.');
 
   type('not a checksum');
   assert.strictEqual(input().getAttribute('aria-invalid'), 'true');
   assert.include(container.textContent, 'A SHA-256 checksum has 64 characters');
   assert.lengthOf(container.querySelectorAll('.checksum-compared'), 0);
+});
+
+test('a checksum file lists the files to check, and each is compared with its own checksum', async () => {
+  act(() => root.render(<ChecksumsPanel desktop />));
+  type(EMPTY);
+  await click('Open checksum file');
+  assert.include(statuses()[0], 'The checksum file lists 3 files. 2 lines were not understood and skipped.');
+  assert.isTrue(input().disabled);
+  assert.include(container.textContent, 'Each file is compared with the checksum the checksum file lists for it.');
+
+  await click('Calculate checksums');
+  assert.strictEqual(invoke.mock.calls.at(-1)![1].version, 4);
+  emit(
+    { kind: 'started', count: 3, totalBytes: 6 },
+    { kind: 'file', index: 0, sha256: ABC, error: null },
+    { kind: 'file', index: 1, sha256: EMPTY, error: null },
+    { kind: 'file', index: 2, sha256: null, error: 'This file was not found.' },
+    { kind: 'done' },
+  );
+  await act(async () => finishRun());
+  assert.deepEqual(
+    [...container.querySelectorAll('.checksum-compared')].map((item) => item.textContent),
+    ['Matches', 'Does not match'],
+  );
+  assert.include(items()[2], 'This file was not found.');
+  assert.include(statuses(), 'Calculated 2 files; 1 could not be checked. 1 of 2 match the checksum file.');
+
+  // Choosing files again goes back to comparing with the pasted checksum.
+  await click('Choose files');
+  assert.isFalse(input().disabled);
 });
 
 test('Stop asks Rust to stop this run, and says how far it got', async () => {
