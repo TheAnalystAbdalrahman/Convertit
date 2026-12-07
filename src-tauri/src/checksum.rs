@@ -567,6 +567,38 @@ pub async fn export_checksums(
 
 const NOT_LOCAL_EXPORT: &str = "Save the checksum list in a folder on a local drive.";
 
+/// What tells one file from another however its path is spelled.
+#[derive(Debug, PartialEq, Eq)]
+enum FileKey {
+    /// The volume serial number and file ID.
+    Id(u64, [u8; 16]),
+    /// The full path the system resolves, for a drive that gives no file ID.
+    Path(PathBuf),
+}
+
+/// The [`FileKey`] of the file at `path`. Only its attributes are opened, so an online-only
+/// OneDrive file is not downloaded, and a link at the end of `path` is not followed.
+fn file_key(path: &Path) -> Option<FileKey> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
+            FILE_SHARE_WRITE,
+        };
+        let id = fs::OpenOptions::new()
+            .access_mode(FILE_READ_ATTRIBUTES)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)
+            .and_then(|file| crate::output_file::file_identity(&file));
+        if let Ok((volume, file)) = id {
+            return Some(FileKey::Id(volume, file));
+        }
+    }
+    fs::canonicalize(path).ok().map(FileKey::Path)
+}
+
 /// Writes the checksums of `paths` that have one into a checksum file at `target`, and
 /// returns how many it lists. Never writes over a chosen file. The list is written to a
 /// new file next to `target` first and then takes its place, so a failure leaves any
@@ -579,20 +611,29 @@ fn export_to(target: &Path, paths: &[PathBuf], hashes: &[Option<String>]) -> Res
     if checked.skipped.folders != 1 {
         return Err(NOT_LOCAL_EXPORT.into());
     }
+    let failed = "The checksum list could not be saved.";
+    let existing = match fs::symlink_metadata(target) {
+        Ok(meta) if !meta.is_file() => {
+            return Err("Choose another name: something other than a file has that name.".into());
+        }
+        // The name a file is chosen by may differ from the target's (`\\?\`, a short 8.3
+        // name, letter case), so an existing target is compared with them as a file.
+        Ok(_) => Some(file_key(target).ok_or(failed)?),
+        Err(_) => None,
+    };
     let same = |path: &PathBuf| {
         path.as_os_str()
             .to_string_lossy()
             .eq_ignore_ascii_case(&target.as_os_str().to_string_lossy())
+            // A chosen path refused as linked or not local is never opened, here either.
+            || existing.as_ref().is_some_and(|key| {
+                still_local(path).is_ok() && file_key(path).as_ref() == Some(key)
+            })
     };
     if paths.iter().any(same) {
         return Err(
             "Choose another name: the checksum list can't replace a file being checked.".into(),
         );
-    }
-    if let Ok(meta) = fs::symlink_metadata(target)
-        && !meta.is_file()
-    {
-        return Err("Choose another name: something other than a file has that name.".into());
     }
     let files: Vec<(&Path, &str)> = paths
         .iter()
@@ -600,7 +641,6 @@ fn export_to(target: &Path, paths: &[PathBuf], hashes: &[Option<String>]) -> Res
         .filter_map(|(path, hash)| Some((path.as_path(), hash.as_deref()?)))
         .collect();
     let text = checksum_list::list_text(folder, files.iter().copied());
-    let failed = "The checksum list could not be saved.";
     let file_name = target
         .file_name()
         .ok_or(NOT_LOCAL_EXPORT)?
@@ -964,6 +1004,52 @@ not a line
         assert!(!target.exists());
 
         assert!(export_to(&tmp.0.join("gone").join("list.txt"), &paths, &hashes).is_err());
+    }
+
+    /// The short 8.3 name of `path`, if the drive keeps those.
+    #[cfg(windows)]
+    fn short_name(path: &Path) -> Option<PathBuf> {
+        use std::os::windows::ffi::{OsStrExt, OsStringExt};
+        use windows_sys::Win32::Storage::FileSystem::GetShortPathNameW;
+        let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+        let mut buffer = vec![0u16; 1024];
+        // SAFETY: `wide` ends in a NUL and `buffer` holds the length passed.
+        let len = unsafe { GetShortPathNameW(wide.as_ptr(), buffer.as_mut_ptr(), 1024) };
+        let short = PathBuf::from(std::ffi::OsString::from_wide(&buffer[..len as usize]));
+        (len > 0 && len < 1024 && short != path).then_some(short)
+    }
+
+    /// Every other spelling of a chosen file is still that file, and is never replaced.
+    #[cfg(windows)]
+    #[test]
+    fn a_list_never_replaces_a_chosen_file_under_another_name() {
+        let tmp = TempDir::new("export-alias");
+        let source = tmp.file("source file.txt", b"keep");
+        let verbatim = PathBuf::from(format!(r"\\?\{}", source.display()));
+        let accented = tmp.file("Ünïcode.txt", b"keep");
+        let linked = tmp.0.join("hard link.txt");
+        fs::hard_link(&source, &linked).unwrap();
+        let mut aliases = vec![
+            (verbatim.clone(), source.clone()),
+            (source.clone(), verbatim),
+            (accented.clone(), tmp.0.join("üNÏCODE.TXT")),
+            (source.clone(), linked),
+        ];
+        match short_name(&source) {
+            Some(short) => aliases.push((source.clone(), short)),
+            None => eprintln!("This drive keeps no 8.3 names; that case was not checked."),
+        }
+        for (chosen, target) in aliases {
+            let hashes = [Some(hash(&chosen).unwrap())];
+            let refused = export_to(&target, std::slice::from_ref(&chosen), &hashes);
+            assert!(
+                refused
+                    .as_ref()
+                    .is_err_and(|error| error.contains("file being checked")),
+                "{chosen:?} saved as {target:?}: {refused:?}"
+            );
+            assert_eq!(fs::read(&chosen).unwrap(), b"keep");
+        }
     }
 
     #[test]
