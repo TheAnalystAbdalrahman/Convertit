@@ -23,8 +23,8 @@
 //! start to end: lofty copies the audio pages after the tags only as far as it can read
 //! them, and numbers them as one stream.
 //!
-//! The cover is a JPEG or PNG file of up to [`COVER_LIMIT`], decoded whole before anything
-//! is written. Setting it replaces the image the reader shows as the cover: every front cover,
+//! The cover is a JPEG or PNG file of up to [`COVER_LIMIT`], decoded whole by the image
+//! converter's decoder before anything is written. Setting it replaces the image the reader shows as the cover: every front cover,
 //! or the first image when none is marked as the front, as in M4A, whose images have no type.
 //! Other images, such as a back cover beside a front one, are kept. Removing the cover
 //! removes every image, because a reader shows any image left as the cover. In an MP3's APE
@@ -52,13 +52,12 @@ use lofty::tag::{Accessor, ItemKey, ItemValue, MergeTag, SplitTag, Tag, TagExt};
 use serde::Deserialize;
 
 use super::{AudioFormat, TagError, caused_by_allocation, check_format, read_from};
+use crate::image_convert::{self, Format, ImageError};
 
 /// The longest text a field may be set to, in characters.
 pub const TEXT_LIMIT: usize = 1000;
 /// The largest cover image, in bytes.
 pub const COVER_LIMIT: u64 = 10 * 1024 * 1024;
-/// The most pixels a cover image may have.
-pub const COVER_PIXELS: u64 = 64_000_000;
 /// The highest track number.
 pub const TRACK_LIMIT: u32 = 9999;
 /// The text fields, in the order of [`TagEdit::texts`].
@@ -367,38 +366,21 @@ fn load_cover(path: &Path) -> Result<Picture, WriteError> {
     if data.len() as u64 > COVER_LIMIT {
         return Err(too_large);
     }
-    let (mime, format) = if data.starts_with(&[0xFF, 0xD8, 0xFF]) {
-        (MimeType::Jpeg, image::ImageFormat::Jpeg)
-    } else if data.starts_with(b"\x89PNG\r\n\x1a\n") {
-        (MimeType::Png, image::ImageFormat::Png)
-    } else {
-        return Err(WriteError::Value("The cover must be a JPEG or PNG image."));
+    let mime = match image_convert::sniff(&data) {
+        Ok(Format::Jpeg) => MimeType::Jpeg,
+        Ok(Format::Png) => MimeType::Png,
+        _ => return Err(WriteError::Value("The cover must be a JPEG or PNG image.")),
     };
-    let reader = || image::ImageReader::with_format(std::io::Cursor::new(&data), format);
-    let (width, height) = reader().into_dimensions().map_err(|_| unreadable())?;
-    if width == 0 || height == 0 {
-        return Err(unreadable());
-    }
-    if u64::from(width) * u64::from(height) > COVER_PIXELS {
-        return Err(WriteError::Value(
-            "The cover image has too many pixels: it must be at most 64 megapixels.",
-        ));
-    }
-    // Decoded whole, so an image whose headers read but whose pixels do not is refused. At
-    // most 16-bit RGBA, eight bytes a pixel.
-    let mut decoder = reader();
-    let mut limits = image::Limits::default();
-    limits.max_alloc = Some(COVER_PIXELS * 8);
-    decoder.limits(limits);
-    decoder.decode().map_err(|_| unreadable())?;
-    // The JPEG decoder fills in the pixels of a file cut short, so a JPEG must also reach its
-    // end marker after its last scan. Within a scan, a 0xFF byte is followed by 0 or a restart
-    // marker, never by either of these.
-    if format == image::ImageFormat::Jpeg {
-        let last = |marker: u8| data.windows(2).rposition(|pair| pair == [0xFF, marker]);
-        if !matches!((last(0xDA), last(0xD9)), (Some(scan), Some(end)) if end > scan) {
-            return Err(unreadable());
+    // Decoded whole by the converter's decoder, which refuses an image whose pixels do not
+    // all decode, such as a JPEG cut short, which the JPEG decoder would fill in.
+    match image_convert::decode(&data) {
+        Ok(_) => {}
+        Err(ImageError::TooLarge { .. }) => {
+            return Err(WriteError::Value(
+                "The cover image has too many pixels: it must be at most 100 megapixels.",
+            ));
         }
+        Err(_) => return Err(unreadable()),
     }
     Ok(Picture::unchecked(data)
         .pic_type(PictureType::CoverFront)

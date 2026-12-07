@@ -1164,6 +1164,8 @@ fn a_cover_that_is_not_a_jpeg_or_png_of_10_mb_or_less_is_refused() {
     let bytes = fs::read(&path).unwrap();
     let gif = dir.0.join("cover.gif");
     fs::write(&gif, b"GIF89a     ;").unwrap();
+    let webp = dir.0.join("cover.webp");
+    image::RgbImage::new(4, 4).save(&webp).unwrap();
     let cut = dir.0.join("cut.png");
     fs::write(
         &cut,
@@ -1181,6 +1183,7 @@ fn a_cover_that_is_not_a_jpeg_or_png_of_10_mb_or_less_is_refused() {
         ),
         (dir.0.clone(), "The cover image could not be read."),
         (gif, "The cover must be a JPEG or PNG image."),
+        (webp, "The cover must be a JPEG or PNG image."),
         (cut, "The cover image could not be read."),
         (huge, "The cover image is over 10 MB."),
     ] {
@@ -1402,17 +1405,19 @@ fn a_cover_whose_pixels_do_not_decode_is_refused() {
 }
 
 #[test]
-fn a_cover_of_more_than_64_megapixels_is_refused() {
+fn a_cover_of_more_than_100_megapixels_is_refused() {
     let dir = TempDir::new("tags-huge-cover");
     let path = copy(&dir, "v24.mp3", "song.mp3");
     let bytes = fs::read(&path).unwrap();
     let image = dir.0.join("huge.png");
-    image::GrayImage::new(8001, 8000).save(&image).unwrap();
+    image::GrayImage::new(10_001, 10_000).save(&image).unwrap();
     assert!(fs::metadata(&image).unwrap().len() < COVER_LIMIT);
     let error = edit(&path, AudioFormat::Mp3, &cover(&image)).unwrap_err();
     assert_eq!(
         error,
-        WriteError::Value("The cover image has too many pixels: it must be at most 64 megapixels.")
+        WriteError::Value(
+            "The cover image has too many pixels: it must be at most 100 megapixels."
+        )
     );
     assert_eq!(fs::read(&path).unwrap(), bytes);
 }
