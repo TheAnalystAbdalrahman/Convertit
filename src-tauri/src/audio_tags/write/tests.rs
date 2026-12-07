@@ -757,7 +757,8 @@ fn ogg_pages(bytes: &[u8]) -> Vec<std::ops::Range<usize>> {
 }
 
 /// lofty copies the audio pages only as far as it can read them, so an Ogg file cut short,
-/// with bytes after its last page, or with a second stream is refused, and left as it was.
+/// with bytes after its last page, with a page lofty cannot read, or with a second stream is
+/// refused, and left as it was.
 #[test]
 fn an_ogg_file_that_is_not_whole_pages_of_one_stream_is_refused() {
     let dir = TempDir::new("tags-ogg-damaged");
@@ -784,9 +785,20 @@ fn an_ogg_file_that_is_not_whole_pages_of_one_stream_is_refused() {
             second[page.start + 14..page.start + 18].copy_from_slice(&[9, 9, 9, 9]);
         }
         chained.extend(&second);
+        // A whole page of the same stream with no segments, before the last audio page.
+        let last = pages.last().unwrap().start;
+        let mut empty_page = b"OggS\0\0".to_vec();
+        empty_page.extend([0; 8]);
+        empty_page.extend(&whole[14..18]);
+        empty_page.extend([0; 9]);
+        assert_eq!(empty_page.len(), 27);
+        let mut empty = whole[..last].to_vec();
+        empty.extend(&empty_page);
+        empty.extend(&whole[last..]);
         for (bytes, expected) in [
             (cut, WriteError::Read(TagError::Unreadable)),
             (trailing, WriteError::Read(TagError::Unreadable)),
+            (empty, WriteError::Read(TagError::Unreadable)),
             (chained, WriteError::OggStreams),
         ] {
             let path = dir.0.join(format!("damaged-{name}"));

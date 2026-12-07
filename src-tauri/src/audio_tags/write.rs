@@ -356,9 +356,9 @@ fn restore_comment(file: &mut File, comment: &str) -> Result<(), WriteError> {
         .map_err(|_| WriteError::NotWritten)
 }
 
-/// Checks that `file` is whole Ogg pages of one stream, back to back to its end. lofty copies
-/// the pages after the tags only as far as it can read them, saying nothing of the rest, and
-/// numbers them all as one stream. Leaves `file` at its start.
+/// Checks that `file` is whole Ogg pages of one stream, each with at least one segment, back
+/// to back to its end. lofty copies the pages after the tags only as far as it can read them,
+/// saying nothing of the rest, and numbers them all as one stream. Leaves `file` at its start.
 fn check_pages(file: &mut File) -> Result<(), WriteError> {
     let damaged = || WriteError::Read(TagError::Unreadable);
     let length = file.metadata().map_err(|_| damaged())?.len();
@@ -371,7 +371,8 @@ fn check_pages(file: &mut File) -> Result<(), WriteError> {
         // and the number of segments, whose sizes follow.
         let mut header = [0u8; 27];
         pages.read_exact(&mut header).map_err(|_| damaged())?;
-        if header[..5] != *b"OggS\0" {
+        // lofty's page reader refuses a page with no segments, and copies nothing after it.
+        if header[..5] != *b"OggS\0" || header[26] == 0 {
             return Err(damaged());
         }
         let serial = u32::from_le_bytes([header[14], header[15], header[16], header[17]]);
