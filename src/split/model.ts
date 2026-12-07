@@ -1,7 +1,7 @@
 /** Split page model (#31): the parts typed in, checked as Rust checks them, and how each
  * part's cut reads while it runs. A PDF's page ranges (#26) are read in `ranges.ts` and run
  * as parts with no times. */
-import { clock, endingText, type AudioPreset, type CutPart } from '../convert/job';
+import { clock, endingText, presetLabel, type AudioPreset, type CutPart } from '../convert/job';
 import { type Message, say, type Translate } from '../i18n/i18n';
 import type { FileDetail } from '../convert/inspection';
 import type { Row } from '../convert/queue';
@@ -11,13 +11,11 @@ export const MAX_PARTS = 20;
 /** The shortest part Rust cuts, in milliseconds. */
 export const MIN_PART_MS = 100;
 
-/** The audio formats an accurate cut can make. M4A original quality copies the audio, so it
- * cannot cut accurately. */
-export const ACCURATE_PRESETS: { value: AudioPreset; label: string }[] = [
-  { value: 'mp3', label: 'MP3' },
-  { value: 'mp3Small', label: 'MP3, smaller' },
-  { value: 'm4aSmall', label: 'M4A, 128 kbit/s' },
-];
+/** The audio formats an accurate cut can make, in the language of `t`. M4A original quality
+ * copies the audio, so it cannot cut accurately. */
+export function accuratePresets(t: Translate): { value: AudioPreset; label: string }[] {
+  return (['mp3', 'mp3Small', 'm4aSmall'] as const).map((value) => ({ value, label: presetLabel(value, t) }));
+}
 
 /** A part as typed: its start and end as text. */
 export interface Draft {
@@ -54,15 +52,13 @@ export function lengthMs(detail: FileDetail | undefined): number | null {
 
 /** Why the file cannot be split as asked, or `null` when it can. */
 export function splitBlocker(detail: FileDetail | undefined, accurate: boolean): string | Message | null {
-  if (!detail) return 'Wait until this file has been read.';
+  if (!detail) return { key: 'split.notRead' };
   if ('error' in detail) return detail.error;
-  if ('image' in detail) return 'This is an image. Choose an audio or video file to split.';
+  if ('image' in detail) return { key: 'split.image' };
   // A PDF is split by its pages, which are checked on their own.
   if ('pdf' in detail) return null;
-  if (lengthMs(detail) === null) return 'Convertit cannot tell how long this file is, so it cannot be split.';
-  if (accurate && detail.summary.audio.length === 0) {
-    return 'This file has no audio track to cut accurately. Choose a fast cut.';
-  }
+  if (lengthMs(detail) === null) return { key: 'split.noLength' };
+  if (accurate && detail.summary.audio.length === 0) return { key: 'split.noAudio' };
   return null;
 }
 
@@ -70,23 +66,28 @@ export function splitBlocker(detail: FileDetail | undefined, accurate: boolean):
  * The parts to cut, or why not: the first problem found, naming its part when there are
  * several. Mirrors Rust's checks, which run again before anything is cut.
  */
-export function checkDrafts(drafts: readonly Draft[], length: number | null): CutPart[] | string {
-  if (drafts.length === 0) return 'Add at least one part to cut.';
-  if (drafts.length > MAX_PARTS) return `Cut at most ${MAX_PARTS} parts at a time.`;
+export function checkDrafts(drafts: readonly Draft[], length: number | null): CutPart[] | Message {
+  if (drafts.length === 0) return { key: 'split.addOne' };
+  if (drafts.length > MAX_PARTS) return { key: 'split.tooMany', params: { count: MAX_PARTS } };
   const parts: CutPart[] = [];
   for (const [at, draft] of drafts.entries()) {
-    const which = drafts.length === 1 ? 'The part' : `Part ${at + 1}`;
+    // One part is "the part"; among several, each is named by its number.
+    const problem = (
+      key: 'needsStart' | 'needsEnd' | 'backwards' | 'tooShort' | 'pastEnd',
+      params: Record<string, string> = {},
+    ): Message =>
+      drafts.length === 1
+        ? { key: `split.${key}`, params }
+        : { key: `split.${key}Numbered`, params: { ...params, number: at + 1 } };
     const startMs = parseTime(draft.start);
     const endMs = parseTime(draft.end);
-    if (startMs === null) return `${which} needs a start such as 1:05 or 1:05.5.`;
-    if (endMs === null) return `${which} needs an end such as 2:10 or 2:10.25.`;
-    if (endMs <= startMs) return `${which} must end after it starts.`;
-    if (endMs - startMs < MIN_PART_MS) return `${which} is shorter than 0.1 seconds.`;
-    if (length !== null && endMs > length) {
-      return `${which} goes past the end of the file, which is ${clock(length)} long.`;
-    }
+    if (startMs === null) return problem('needsStart');
+    if (endMs === null) return problem('needsEnd');
+    if (endMs <= startMs) return problem('backwards');
+    if (endMs - startMs < MIN_PART_MS) return problem('tooShort');
+    if (length !== null && endMs > length) return problem('pastEnd', { length: clock(length) });
     const twin = parts.findIndex((part) => part.startMs === startMs && part.endMs === endMs);
-    if (twin !== -1) return `Part ${at + 1} is the same as part ${twin + 1}.`;
+    if (twin !== -1) return { key: 'split.same', params: { number: at + 1, other: twin + 1 } };
     parts.push({ startMs, endMs });
   }
   return parts;
@@ -96,14 +97,15 @@ export function checkDrafts(drafts: readonly Draft[], length: number | null): Cu
  * batch row, and where a fast cut really starts and ends, once known. */
 export interface PartRow {
   part: CutPart | null;
-  label: string;
+  /** Written in the language shown. */
+  label: Message;
   row: Row;
   cutAt: CutPart | null;
 }
 
 /** Such as "0:02.5 to 0:04.5". */
-export function rangeText(part: CutPart): string {
-  return `${clock(part.startMs)} to ${clock(part.endMs)}`;
+export function rangeText(part: CutPart): Message {
+  return { key: 'split.range', params: { start: clock(part.startMs), end: clock(part.endMs) } };
 }
 
 /** A part's status, such as "Cutting: 42%" or "Saved talk 0m02s-0m04.5s.mp4. It runs from 0:02 to 0:04.55." */
@@ -111,25 +113,27 @@ export function partStatus({ part, row, cutAt }: PartRow, t: Translate): string 
   const { state } = row;
   switch (state.stage) {
     case 'waiting':
-      return 'Waiting';
+      return t('queue.waiting');
     case 'skipped':
-      return `Skipped: ${say(state.reason, t)}`;
+      return t('queue.skipped', { reason: say(state.reason, t) });
     case 'starting':
-      return 'Reading…';
+      return t('queue.reading');
     case 'converting':
-      if (!part) return 'Copying the pages…';
-      return state.fraction === null ? 'Cutting…' : `Cutting: ${Math.round(state.fraction * 100)}%`;
+      if (!part) return t('split.copying');
+      return state.fraction === null
+        ? t('split.cutting')
+        : t('split.cuttingPercent', { percent: Math.round(state.fraction * 100) });
     case 'validating':
-      return part ? 'Checking the part…' : 'Checking the new PDF…';
+      return t(part ? 'split.checkingPart' : 'split.checkingPdf');
     case 'ended': {
-      // A part says Cancelled, not Conversion cancelled. Split's own text moves to the catalogue later.
+      // A part says Cancelled, not Conversion cancelled.
       const { ending } = state;
-      if (ending.kind === 'cancelled') {
-        return ending.cleaned ? 'Cancelled. No output was kept.' : 'Cancelled, but a temporary file could not be removed.';
-      }
+      if (ending.kind === 'cancelled') return t(ending.cleaned ? 'split.cancelled' : 'split.cancelledNotCleaned');
       if (!state.ok || !state.saved) return endingText(ending, t);
       const moved = part && cutAt && (cutAt.startMs !== part.startMs || cutAt.endMs !== part.endMs);
-      return moved ? `Saved ${state.saved}. It runs from ${rangeText(cutAt)}.` : `Saved ${state.saved}.`;
+      return moved
+        ? t('split.savedRuns', { name: state.saved, range: say(rangeText(cutAt), t) })
+        : t('split.saved', { name: state.saved });
     }
     default:
       return '';
@@ -137,19 +141,17 @@ export function partStatus({ part, row, cutAt }: PartRow, t: Translate): string 
 }
 
 /** The status line for the parts being cut: progress, then what happened. */
-export function splitStatus(rows: readonly PartRow[], done: boolean): string {
+export function splitStatus(rows: readonly PartRow[], done: boolean, t: Translate): string {
   const ended = rows.filter(({ row }) => row.outcome !== null);
   const count = (outcome: Row['outcome']) => ended.filter(({ row }) => row.outcome === outcome).length;
-  const parts = rows.length === 1 ? '1 part' : `${rows.length} parts`;
-  const doing = rows[0]?.part === null ? 'Copying' : 'Cutting';
-  if (!done) return `${doing} ${parts}: ${ended.length} done.`;
-  const said = [`${count('converted')} saved`];
-  if (count('failed')) said.push(`${count('failed')} failed`);
-  if (count('cancelled')) said.push(`${count('cancelled')} cancelled`);
-  return `Done: ${said.join(', ')}.`;
+  if (!done) {
+    return t(rows[0]?.part === null ? 'split.copyingParts' : 'split.cuttingParts', {
+      count: rows.length,
+      done: ended.length,
+    });
+  }
+  const said = [t('split.savedCount', { count: count('converted') })];
+  if (count('failed')) said.push(t('queue.failed', { count: count('failed') }));
+  if (count('cancelled')) said.push(t('queue.cancelled', { count: count('cancelled') }));
+  return t('queue.done', { parts: said.join(t('queue.separator')) });
 }
-
-/** A fast cut starts at the keyframe at or before the start, which can be seconds earlier. */
-export const FAST_HINT =
-  'Copies the audio and video without re-encoding, so it is quick and keeps the quality. A part may start earlier than asked, and video may end a few frames later; each part says where it really runs.';
-export const ACCURATE_HINT = 'Starts and ends where asked, and keeps only the audio, re-encoded to the format chosen.';

@@ -19,12 +19,17 @@ const MOVED = [
   'merge/pages.ts',
   'pages/model.ts',
   'pages/PagesPanel.tsx',
+  'split/model.ts',
+  'split/ranges.ts',
+  'split/SplitPanel.tsx',
 ];
 
 /** Words a moved file may still hold, by file, because they are not interface text. */
 const KEPT: Record<string, string[]> = {
   // The labels in the new PDF's name, as Rust names it; the name is shown as it is.
   'pages/model.ts': ['pages deleted', 'pages extracted'],
+  // The name Rust gives each range's PDF, shown as it is.
+  'split/ranges.ts': ['${} page ${}.pdf', '${} pages ${}-${}.pdf'],
 };
 
 /** The interface's source files, by their path under src. */
