@@ -43,6 +43,7 @@ const MAIN_WINDOW: &str = "main";
 const BUSY: &str = "Wait until the file dialog is closed and earlier files have been checked.";
 const SELECTION_FAILED: &str = "The selection could not be updated.";
 const LEFT_CONVERT: &str = "You left Convert before the dropped files were checked.";
+const LEFT_CONVERT_OPENED: &str = "You left Convert before the opened files were checked.";
 
 #[derive(serde::Serialize)]
 struct AppInfo {
@@ -1572,33 +1573,79 @@ fn drop_result(
         },
         Settled::Rejected(message) => DropUpdate::Rejected { message },
         Settled::Stale => DropUpdate::Rejected {
-            message: LEFT_CONVERT.to_string(),
+            message: if opened {
+                LEFT_CONVERT_OPENED
+            } else {
+                LEFT_CONVERT
+            }
+            .to_string(),
         },
     }
 }
 
-/// Files a launch asked to open: kept until the page asks for them. Once no other launch
-/// has come for [`launch::SETTLE`], the page is told, if it is listening; at startup it asks
-/// by itself once it is ready.
-fn files_launched(app: &tauri::AppHandle, paths: Vec<PathBuf>) {
-    let Some(arrival) = app.state::<launch::LaunchFiles>().add(paths) else {
-        return;
-    };
-    let app = app.clone();
-    std::thread::spawn(move || {
-        std::thread::sleep(launch::SETTLE);
-        if app.state::<launch::LaunchFiles>().is_latest(arrival)
-            && let Some(channel) = app.state::<InputSelection>().drop_channel()
-        {
-            let _ = channel.send(DropUpdate::FilesWaiting);
-        }
-    });
+/// Tells the page that launched files are waiting, if it listens and no picker run or
+/// check is under way. Returns whether it was told; [`launch::LaunchFiles::run_teller`]
+/// tries again otherwise.
+fn tell_files_waiting(app: &tauri::AppHandle) -> bool {
+    let selection = app.state::<InputSelection>();
+    if selection.busy.load(Ordering::Acquire) {
+        return false;
+    }
+    selection
+        .drop_channel()
+        .is_some_and(|channel| channel.send(DropUpdate::FilesWaiting).is_ok())
 }
 
-/// Opens the files waiting from launches as the selection, checked like a drop, with
+/// What opening the launched files does now.
+#[derive(Debug)]
+enum Opening {
+    /// They cannot be taken now and keep waiting; the page is told again.
+    Later,
+    /// None have settled yet; the teller tells the page when they do.
+    NotYet,
+    /// They were let go, for the reason the update gives.
+    Refused(DropUpdate),
+    /// They are taken, to be checked under `busy` and `token` like a drop.
+    Check {
+        busy: BusyGuard,
+        token: u64,
+        paths: Vec<PathBuf>,
+    },
+}
+
+/// Decides what opening the launched files does at `now`, as a drop of them would.
+fn open_waiting(
+    selection: &InputSelection,
+    launched: &launch::LaunchFiles,
+    now: std::time::Instant,
+) -> Opening {
+    let count = launched.settled_count(now);
+    if count == 0 {
+        return Opening::NotYet;
+    }
+    match admit_drop(selection, count) {
+        Err(DropUpdate::Ignored) => Opening::Later,
+        Err(DropUpdate::Rejected { message }) if message == BUSY => Opening::Later,
+        Err(update) => {
+            launched.take_settled(now);
+            Opening::Refused(update)
+        }
+        Ok((busy, token)) => {
+            let paths = launched.take_settled(now);
+            if paths.is_empty() {
+                Opening::NotYet
+            } else {
+                Opening::Check { busy, token, paths }
+            }
+        }
+    }
+}
+
+/// Opens the launched files that have settled as the selection, checked like a drop, with
 /// progress and the result sent to the drop channel. Returns whether any were taken. The
-/// page calls it while an input tool shows; before its drop channel is registered, or
-/// outside an input tool, they are left waiting.
+/// page calls it while an input tool shows. When they cannot be taken now (no page
+/// listening, another tool showing, a picker run or check under way), they keep waiting
+/// and the page is told again.
 #[tauri::command]
 fn open_launch_files(
     window: tauri::WebviewWindow,
@@ -1608,29 +1655,31 @@ fn open_launch_files(
     if window.label() != MAIN_WINDOW {
         return Err("Opening files is only available in the main window.".into());
     }
-    let Some(channel) = selection.drop_channel() else {
-        return Ok(false);
-    };
-    if !selection.convert_active() {
-        return Ok(false);
-    }
-    let paths = launched.take();
-    if paths.is_empty() {
-        return Ok(false);
-    }
-    match admit_drop(&selection, paths.len()) {
-        Err(DropUpdate::Ignored) => {
-            launched.add(paths);
+    let opening = match selection.drop_channel() {
+        Some(channel) => (
+            channel,
+            open_waiting(&selection, &launched, std::time::Instant::now()),
+        ),
+        None => {
+            launched.retell();
             return Ok(false);
         }
-        Err(update) => {
-            let _ = channel.send(update);
+    };
+    match opening {
+        (_, Opening::Later) => {
+            launched.retell();
+            Ok(false)
         }
-        Ok((busy, token)) => {
+        (_, Opening::NotYet) => Ok(false),
+        (channel, Opening::Refused(update)) => {
+            let _ = channel.send(update);
+            Ok(true)
+        }
+        (channel, Opening::Check { busy, token, paths }) => {
             check_offered(window.app_handle(), &channel, busy, token, paths, true);
+            Ok(true)
         }
     }
-    Ok(true)
 }
 
 fn main() -> Result<(), tauri::Error> {
@@ -1642,7 +1691,9 @@ fn main() -> Result<(), tauri::Error> {
                 let _ = window.set_focus();
             }
             let args: Vec<std::ffi::OsString> = args.into_iter().map(Into::into).collect();
-            files_launched(app, launch::files_from_args(&args, Path::new(&cwd)));
+            let files = launch::files_from_args(&args, Path::new(&cwd));
+            app.state::<launch::LaunchFiles>()
+                .add(files, std::time::Instant::now());
         }))
         .plugin(tauri_plugin_dialog::init())
         .manage(launch::LaunchFiles::default())
@@ -1666,7 +1717,19 @@ fn main() -> Result<(), tauri::Error> {
             app.manage(job_history::JobHistory::new(dir));
             let args: Vec<std::ffi::OsString> = std::env::args_os().collect();
             let cwd = std::env::current_dir().unwrap_or_default();
-            files_launched(app.handle(), launch::files_from_args(&args, &cwd));
+            app.state::<launch::LaunchFiles>().add(
+                launch::files_from_args(&args, &cwd),
+                std::time::Instant::now(),
+            );
+            // Without this thread, launched files are never offered; nothing else depends on it.
+            let teller = app.handle().clone();
+            let _ = std::thread::Builder::new()
+                .name("convertit-launch-files".into())
+                .spawn(move || {
+                    teller
+                        .state::<launch::LaunchFiles>()
+                        .run_teller(|| tell_files_waiting(&teller))
+                });
             // Recovering the last session may remove files, so it runs off the event loop.
             // A conversion started meanwhile waits for it.
             let handle = app.handle().clone();
@@ -2517,6 +2580,62 @@ mod tests {
     }
 
     #[test]
+    fn launched_files_open_like_a_drop_or_keep_waiting() {
+        // Long after every launch below.
+        let settled = std::time::Instant::now() + launch::SETTLE * 50;
+        let waiting = |count: usize| {
+            let launched = launch::LaunchFiles::default();
+            let paths = (0..count)
+                .map(|n| PathBuf::from(format!("{n}.mp4")))
+                .collect();
+            launched.add(paths, std::time::Instant::now());
+            launched
+        };
+        let selection = in_convert();
+        // Still arriving: nothing is taken yet.
+        let launched = waiting(2);
+        assert!(matches!(
+            open_waiting(&selection, &launched, std::time::Instant::now()),
+            Opening::NotYet
+        ));
+        // A picker run or check is under way: they keep waiting.
+        let busy = selection.try_busy().unwrap();
+        assert!(matches!(
+            open_waiting(&selection, &launched, settled),
+            Opening::Later
+        ));
+        assert_eq!(launched.settled_count(settled), 2);
+        drop(busy);
+        // Taken whole, under the busy flag, like a drop.
+        let Opening::Check { busy, paths, .. } = open_waiting(&selection, &launched, settled)
+        else {
+            panic!("not checked");
+        };
+        assert_eq!(paths, [PathBuf::from("0.mp4"), PathBuf::from("1.mp4")]);
+        assert!(selection.try_busy().is_none());
+        drop(busy);
+        assert!(matches!(
+            open_waiting(&selection, &launched, settled),
+            Opening::NotYet
+        ));
+        // Outside the input tools they keep waiting.
+        let elsewhere = InputSelection::default();
+        let launched = waiting(1);
+        assert!(matches!(
+            open_waiting(&elsewhere, &launched, settled),
+            Opening::Later
+        ));
+        assert_eq!(launched.settled_count(settled), 1);
+        // Too many are let go, with the reason.
+        let launched = waiting(inputs::MAX_OFFERED_ITEMS + 1);
+        assert!(matches!(
+            open_waiting(&selection, &launched, settled),
+            Opening::Refused(DropUpdate::Rejected { .. })
+        ));
+        assert_eq!(launched.settled_count(settled), 0);
+    }
+
+    #[test]
     fn launch_updates_reach_the_page_as_names_and_flags() {
         let json = |update: DropUpdate| serde_json::to_value(update).unwrap();
         assert_eq!(
@@ -2530,6 +2649,13 @@ mod tests {
                 opened: false
             }),
             serde_json::json!({"kind": "checking", "count": 2})
+        );
+        assert_eq!(
+            json(DropUpdate::Checking {
+                count: 2,
+                opened: true
+            }),
+            serde_json::json!({"kind": "checking", "count": 2, "opened": true})
         );
         assert_eq!(
             json(DropUpdate::Accepted {

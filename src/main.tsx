@@ -356,9 +356,9 @@ function App() {
   );
   const [active, setActive] = useState<Tool>(TOOLS[0]);
   const [dropNotice, setDropNotice] = useState('');
-  // Files Convertit was started with may be waiting in Rust, so the page asks once it is
-  // ready; Rust says when a later start brings more.
-  const [filesWaiting, setFilesWaiting] = useState(desktop);
+  // Rust says when files Convertit was started with, or started again with, are waiting,
+  // and says it again until the page has taken them.
+  const [filesWaiting, setFilesWaiting] = useState(false);
   const onFilesWaiting = useCallback(() => setFilesWaiting(true), []);
   // Bumped when a conversion ends, so the job history reloads.
   const [jobsEnded, setJobsEnded] = useState(0);
