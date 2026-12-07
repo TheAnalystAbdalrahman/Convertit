@@ -558,47 +558,11 @@ enum ConvertEvent {
     End(ConvertEnd),
 }
 
-/// Converts the file at `index` of selection `generation` with `preset`. `track` picks the
-/// audio stream when the file has several. One conversion runs at a time.
-///
-/// Returns the job's ID, which Cancel names. Synchronous on purpose: the job is claimed
-/// before this returns, so a Cancel sent right after Start always finds it. The work runs on its own thread and reports over `channel`,
-/// ending with exactly one [`ConvertEnd`].
-#[tauri::command]
-// Tauri passes each command argument separately.
-#[allow(clippy::too_many_arguments)]
-fn start_conversion(
-    window: tauri::WebviewWindow,
-    index: usize,
-    generation: u64,
-    preset: media_convert::Preset,
-    track: Option<u32>,
-    channel: Channel<ConvertEvent>,
-    selection: tauri::State<'_, InputSelection>,
-    jobs: tauri::State<'_, convert_job::ActiveJob>,
-) -> Result<u64, String> {
-    if window.label() != MAIN_WINDOW {
-        return Err("Conversion is only available in the main window.".into());
-    }
-    let source = selection.source(index, generation)?;
-    let slot = jobs.begin(1)?;
-    spawn_job(
-        window,
-        slot,
-        Plan::New {
-            source,
-            also: Vec::new(),
-            pages: Vec::new(),
-            preset: preset.into(),
-            track,
-        },
-        channel,
-    )
-}
-
 /// Merges the files at `order` of selection `generation`, in that order, into one file
-/// next to the first, without re-encoding (#30). Returns the job's ID, which Cancel names,
-/// like [`start_conversion`]. The job checks that the files can be merged before it writes
+/// next to the first, without re-encoding (#30). Returns the job's ID, which Cancel names.
+/// Synchronous on purpose: the job is claimed before this returns, so a Cancel sent right
+/// after Start always finds it. The work runs on its own thread and reports over `channel`,
+/// ending with exactly one [`ConvertEnd`]. The job checks that the files can be merged before it writes
 /// anything, and its ending says why it could not. For PDFs, `pages` may give the pages to
 /// take from each file in `order`, as typed (blank: every page); the job checks them.
 #[tauri::command]
@@ -677,7 +641,7 @@ fn merge_sources(
 
 /// Converts recorded job `record` again, if it failed, was cancelled or was interrupted and
 /// its source is unchanged. Returns the job's ID, which Cancel names, like
-/// [`start_conversion`].
+/// [`start_merge`].
 #[tauri::command]
 fn retry_conversion(
     window: tauri::WebviewWindow,
@@ -946,7 +910,7 @@ fn conversion_limits() -> batch::AtOnce {
 ///
 /// Returns the batch's job ID: Cancel names it to stop the whole batch, and
 /// [`cancel_batch_item`] to stop one item. Synchronous for the same reason as
-/// [`start_conversion`].
+/// [`start_merge`].
 #[tauri::command]
 // Tauri passes each command argument separately.
 #[allow(clippy::too_many_arguments)]
@@ -1405,7 +1369,7 @@ fn reveal_in_explorer(_path: &std::path::Path) -> std::io::Result<()> {
     Err(std::io::ErrorKind::Unsupported.into())
 }
 
-/// Asks conversion `job`, as start_conversion numbered it, to stop; `false` if it is no
+/// Asks job `job`, as the command that started it numbered it, to stop; `false` if it is no
 /// longer running.
 #[tauri::command]
 fn cancel_conversion(
@@ -1809,7 +1773,6 @@ fn main() -> Result<(), tauri::Error> {
             checksum::cancel_checksums,
             checksum::export_checksums,
             inspect_inputs,
-            start_conversion,
             start_merge,
             retry_conversion,
             conversion_limits,

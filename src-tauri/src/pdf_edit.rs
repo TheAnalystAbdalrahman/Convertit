@@ -132,7 +132,7 @@ impl fmt::Display for PageEdit {
 
 /// Makes `edit` to `pages`, as typed (blank: every page, for a rotation), of the PDF at `index` of selection
 /// `generation`, in a new PDF next to it. Returns the job's ID, which Cancel names, like
-/// `start_conversion`. The job checks the pages against the PDF before it writes anything.
+/// `start_merge`. The job checks the pages against the PDF before it writes anything.
 #[tauri::command]
 // Tauri passes each command argument separately.
 #[allow(clippy::too_many_arguments)]
