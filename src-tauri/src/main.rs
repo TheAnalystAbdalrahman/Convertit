@@ -1689,6 +1689,15 @@ fn open_launch_files(
 }
 
 fn main() -> Result<(), tauri::Error> {
+    // A portable copy keeps its data beside it, and stops before Tauri starts if it cannot,
+    // so no second start can hand its files to a copy that is about to close.
+    let portable = portable::exe_dir().as_deref().and_then(portable::data_dir);
+    if let Some(dir) = &portable
+        && let Err(error) = portable::check_writable(dir)
+    {
+        portable::show_error(&portable::unwritable_message(dir, &error));
+        std::process::exit(1);
+    }
     tauri::Builder::default()
         // First, so a second start hands its files over before it sets anything else up.
         .plugin(tauri_plugin_single_instance::init(|app, args, cwd| {
@@ -1711,15 +1720,7 @@ fn main() -> Result<(), tauri::Error> {
         .manage(convert_job::ActiveJob::default())
         .manage(LastOutput::default())
         .manage(BatchOutputs::default())
-        .setup(|app| {
-            // A portable copy keeps its data beside it, and stops at once if it cannot.
-            let portable = portable::exe_dir().as_deref().and_then(portable::data_dir);
-            if let Some(dir) = &portable
-                && let Err(error) = portable::check_writable(dir)
-            {
-                portable::show_error(&portable::unwritable_message(dir, &error));
-                std::process::exit(1);
-            }
+        .setup(move |app| {
             let data = match &portable {
                 Some(dir) => dir.clone(),
                 None => app.path().app_local_data_dir()?,

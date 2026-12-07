@@ -4,10 +4,16 @@
 //! the rename journal and WebView2's own folder) then lives in a [`DATA`] folder beside the
 //! exe instead of the user's profile, so it moves with the folder and nothing is left on the
 //! PC. The portable zip ships the marker; the installer never writes one.
+//!
+//! Two things still touch the PC. A merge's list file goes in the system's temporary folder
+//! and is removed when the merge ends, so only a crash mid-merge leaves one behind. And a
+//! portable copy shares the single-instance lock with an installed one: started while the
+//! installed copy runs, it hands its files to that copy and closes.
 
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
 
 /// The file whose presence beside `convertit.exe` turns portable mode on.
 pub const MARKER: &str = "portable.txt";
@@ -16,10 +22,16 @@ pub const DATA: &str = "data";
 /// WebView2's folder inside [`DATA`].
 pub const WEBVIEW: &str = "webview";
 
+/// How many names [`check_writable`] tries for its check file before it gives up.
+const PROBE_TRIES: u32 = 100;
+
 /// The data folder of a portable copy whose exe is in `exe_dir`, or `None` when the copy is
 /// installed (no marker file).
 pub fn data_dir(exe_dir: &Path) -> Option<PathBuf> {
-    exe_dir.join(MARKER).is_file().then(|| exe_dir.join(DATA))
+    // Links are not followed, as elsewhere in Convertit: only a real file is the marker.
+    fs::symlink_metadata(exe_dir.join(MARKER))
+        .is_ok_and(|meta| meta.file_type().is_file())
+        .then(|| exe_dir.join(DATA))
 }
 
 /// The folder of the running `convertit.exe`.
@@ -32,24 +44,47 @@ pub fn exe_dir() -> Option<PathBuf> {
 /// Makes sure Convertit can keep its data in `dir`: creates it if needed, then writes and
 /// removes a small file there. Read-only media, such as a locked USB stick or a CD, fail.
 pub fn check_writable(dir: &Path) -> io::Result<()> {
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    check_writable_from(dir, NEXT.fetch_add(PROBE_TRIES, Ordering::Relaxed))
+}
+
+/// [`check_writable`], trying check-file names numbered from `first`.
+fn check_writable_from(dir: &Path, first: u32) -> io::Result<()> {
     fs::create_dir_all(dir)?;
-    let probe = dir.join(format!(".convertit-write-check-{}", std::process::id()));
-    let written = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&probe)
-        .and_then(|mut file| file.write_all(b"Convertit checks it can write here.\n"));
-    // Removed whether or not the write worked; one that stays does no harm.
-    let _ = fs::remove_file(&probe);
-    written
+    for n in first..first.saturating_add(PROBE_TRIES) {
+        let probe = dir.join(probe_name(n));
+        // A name already taken, such as one a crash left, is skipped and left alone.
+        let mut file = match OpenOptions::new().write(true).create_new(true).open(&probe) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        };
+        let written = file.write_all(b"Convertit checks it can write here.\n");
+        drop(file);
+        // Only the file made above is removed. One that cannot be removed does no harm.
+        let _ = fs::remove_file(&probe);
+        return written;
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "every name Convertit tried for its check file is taken",
+    ))
+}
+
+fn probe_name(n: u32) -> String {
+    format!(".convertit-write-check-{}-{n}", std::process::id())
 }
 
 /// What Convertit says when a portable copy cannot write its data folder.
 pub fn unwritable_message(dir: &Path, error: &io::Error) -> String {
-    let reason = if error.kind() == io::ErrorKind::PermissionDenied {
-        "It is read-only or you are not allowed to write there.".to_string()
-    } else {
-        format!("Windows said: {error}")
+    let reason = match error.kind() {
+        io::ErrorKind::PermissionDenied | io::ErrorKind::ReadOnlyFilesystem => {
+            "It is read-only or you are not allowed to write there.".to_string()
+        }
+        io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded => {
+            "The drive is full.".to_string()
+        }
+        _ => format!("The error was: {error}"),
     };
     format!(
         "Convertit is running as a portable copy, so it keeps its data in a folder beside \
@@ -64,7 +99,9 @@ pub fn unwritable_message(dir: &Path, error: &io::Error) -> String {
 /// it to be closed.
 #[cfg(windows)]
 pub fn show_error(message: &str) {
-    use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        MB_ICONERROR, MB_OK, MB_SETFOREGROUND, MessageBoxW,
+    };
     let wide = |text: &str| text.encode_utf16().chain([0]).collect::<Vec<u16>>();
     let (text, caption) = (wide(message), wide("Convertit"));
     // SAFETY: both strings are NUL-terminated UTF-16 that outlive the call; no owner window.
@@ -73,7 +110,7 @@ pub fn show_error(message: &str) {
             std::ptr::null_mut(),
             text.as_ptr(),
             caption.as_ptr(),
-            MB_OK | MB_ICONERROR,
+            MB_OK | MB_ICONERROR | MB_SETFOREGROUND,
         );
     }
 }
@@ -100,6 +137,18 @@ mod tests {
         assert_eq!(data_dir(&dir.0), Some(dir.0.join(DATA)));
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn a_linked_marker_does_not_count() {
+        let dir = TempDir::new("portable-link");
+        let target = dir.0.join("elsewhere.txt");
+        fs::write(&target, b"").unwrap();
+        // Making a link may need Developer Mode; without it there is nothing to check.
+        if std::os::windows::fs::symlink_file(&target, dir.0.join(MARKER)).is_ok() {
+            assert_eq!(data_dir(&dir.0), None);
+        }
+    }
+
     #[test]
     fn a_writable_data_folder_is_made_and_left_clean() {
         let dir = TempDir::new("portable-write");
@@ -108,6 +157,29 @@ mod tests {
         assert_eq!(fs::read_dir(&data).unwrap().count(), 0);
         // Again, when it exists.
         check_writable(&data).unwrap();
+    }
+
+    #[test]
+    fn a_left_check_file_neither_blocks_nor_is_removed() {
+        let dir = TempDir::new("portable-left");
+        let data = dir.0.join(DATA);
+        fs::create_dir(&data).unwrap();
+        // Files a crash could have left, under the first names the check tries.
+        for n in 0..3 {
+            fs::write(data.join(probe_name(n)), b"left").unwrap();
+        }
+        check_writable_from(&data, 0).unwrap();
+        for n in 0..3 {
+            assert_eq!(fs::read(data.join(probe_name(n))).unwrap(), b"left");
+        }
+        assert_eq!(fs::read_dir(&data).unwrap().count(), 3);
+        // Every name taken is reported, and still nothing is removed.
+        for n in 3..PROBE_TRIES {
+            fs::write(data.join(probe_name(n)), b"left").unwrap();
+        }
+        let error = check_writable_from(&data, 0).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read_dir(&data).unwrap().count(), PROBE_TRIES as usize);
     }
 
     #[test]
@@ -125,5 +197,24 @@ mod tests {
         assert!(message.contains("Copy the Convertit folder"), "{message}");
         let denied = io::Error::from(io::ErrorKind::PermissionDenied);
         assert!(unwritable_message(&blocked, &denied).contains("read-only"));
+    }
+
+    #[test]
+    fn read_only_and_full_drives_are_explained() {
+        let dir = Path::new("E:/Convertit/data");
+        // Windows' ERROR_WRITE_PROTECT, from a locked USB stick or a CD.
+        #[cfg(windows)]
+        assert_eq!(
+            io::Error::from_raw_os_error(19).kind(),
+            io::ErrorKind::ReadOnlyFilesystem
+        );
+        let read_only = io::Error::from(io::ErrorKind::ReadOnlyFilesystem);
+        assert!(unwritable_message(dir, &read_only).contains("read-only"));
+        for kind in [io::ErrorKind::StorageFull, io::ErrorKind::QuotaExceeded] {
+            let message = unwritable_message(dir, &io::Error::from(kind));
+            assert!(message.contains("The drive is full."), "{message}");
+        }
+        let other = io::Error::other("the drive went away");
+        assert!(unwritable_message(dir, &other).contains("the drive went away"));
     }
 }
