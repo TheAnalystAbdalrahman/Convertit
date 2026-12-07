@@ -4,9 +4,14 @@
 //! Every tag the file has gets the same edit, each where it stands, so what Convertit does
 //! not show, such as lyrics, ReplayGain or chapters, stays as it was, and the audio is not
 //! touched. An older tag beside the main one, such as ID3v1 or APE in an MP3, is edited too:
-//! otherwise a field cleared in the main tag would still show from it. ID3v1 holds only
-//! Latin-1 text, so a value it cannot hold, such as Arabic, clears that field there instead,
-//! and readers take the value from ID3v2.
+//! otherwise a field cleared in the main tag would still show from it. ID3v1 and Lyrics3v2
+//! hold only Latin-1 text, and ID3v1 a track up to 255 and a genre from its own list, so a
+//! value they cannot hold, such as Arabic, clears that field there instead, and readers take
+//! the value from ID3v2. A Lyrics3 (v1) tag holds only lyrics and is left as it is.
+//!
+//! In an MP3, ID3v2 also takes what the older tags say where it is silent, as Convertit shows
+//! it, because many players read only ID3v2 once a file has one. An MP3 with only older tags
+//! gets an ID3v2 tag that starts with what they say.
 //!
 //! The file is read as the reader reads it, in lofty's default mode. A damaged tag that
 //! lofty cannot read is refused. A damaged part lofty skips is missing from the copy,
@@ -20,12 +25,13 @@ use std::path::Path;
 use lofty::config::WriteOptions;
 use lofty::file::AudioFile;
 use lofty::flac::FlacFile;
-use lofty::id3::v2::Id3v2Version;
+use lofty::id3::v1::GENRES;
+use lofty::id3::v2::{Id3v2Tag, Id3v2Version};
 use lofty::mp4::Mp4File;
 use lofty::mpeg::MpegFile;
 use lofty::ogg::{OpusFile, VorbisFile};
 use lofty::tag::items::Timestamp;
-use lofty::tag::{Accessor, ItemKey, MergeTag, SplitTag};
+use lofty::tag::{Accessor, ItemKey, MergeTag, SplitTag, Tag};
 use serde::Deserialize;
 
 use super::{AudioFormat, TagError, caused_by_allocation, check_format};
@@ -34,6 +40,14 @@ use super::{AudioFormat, TagError, caused_by_allocation, check_format};
 pub const TEXT_LIMIT: usize = 1000;
 /// The highest track number.
 pub const TRACK_LIMIT: u32 = 9999;
+/// The text fields, in the order of [`TagEdit::texts`].
+const TEXT_KEYS: [ItemKey; 5] = [
+    ItemKey::TrackTitle,
+    ItemKey::TrackArtist,
+    ItemKey::AlbumTitle,
+    ItemKey::AlbumArtist,
+    ItemKey::Genre,
+];
 
 /// One field's change.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
@@ -129,9 +143,9 @@ impl TagEdit {
         ]
     }
 
-    /// This edit for an ID3v1 tag, which holds only Latin-1 text: a value it cannot hold
-    /// clears the field there.
-    fn for_id3v1(&self) -> Self {
+    /// This edit for a tag that holds only Latin-1 text, as Lyrics3v2 does: a value it cannot
+    /// hold clears the field there.
+    fn for_latin1(&self) -> Self {
         let latin1 = |change: &Change<String>| match change {
             Change::Set(text) if text.chars().any(|c| u32::from(c) > 0xFF) => Change::Clear,
             other => other.clone(),
@@ -143,6 +157,32 @@ impl TagEdit {
             album_artist: latin1(&self.album_artist),
             genre: latin1(&self.genre),
             ..self.clone()
+        }
+    }
+
+    /// This edit for an ID3v1 tag, which holds Latin-1 text, a track number up to 255 and a
+    /// genre from its own list: anything else clears the field there.
+    fn for_id3v1(&self) -> Self {
+        let edit = self.for_latin1();
+        // As ID3v1 lists it, which is how lofty finds it there.
+        let listed = |genre: &str| {
+            GENRES
+                .iter()
+                .find(|known| known.eq_ignore_ascii_case(genre.trim()))
+        };
+        Self {
+            track: match edit.track {
+                Change::Set(track) if track > u32::from(u8::MAX) => Change::Clear,
+                track => track,
+            },
+            genre: match edit.genre {
+                Change::Set(genre) if genre.trim().is_empty() => Change::Clear,
+                Change::Set(genre) => {
+                    listed(&genre).map_or(Change::Clear, |known| Change::Set((*known).to_owned()))
+                }
+                genre => genre,
+            },
+            ..edit
         }
     }
 }
@@ -161,7 +201,19 @@ pub fn edit(copy: &Path, format: AudioFormat, edit: &TagEdit) -> Result<(), Writ
     match found {
         AudioFormat::Mp3 => {
             let mut mp3 = MpegFile::read_from(&mut file, options).map_err(read)?;
-            let id3v2 = mp3.remove_id3v2().unwrap_or_default();
+            // Many players read only ID3v2 once a file has one, so it takes what the older
+            // tags say where it is silent, as the reader fills it in.
+            let id3v2 = filled_in(
+                mp3.remove_id3v2().unwrap_or_default(),
+                &[
+                    mp3.ape().cloned().map(Tag::from),
+                    mp3.lyrics3v2().cloned().map(Tag::from),
+                    mp3.id3v1().cloned().map(Tag::from),
+                ]
+                .into_iter()
+                .flatten()
+                .collect::<Vec<_>>(),
+            );
             // An ID3v2.3 tag stays 2.3, for older players.
             let v23 = id3v2.original_version() == Id3v2Version::V3;
             mp3.set_id3v2(edited(id3v2, edit));
@@ -172,11 +224,9 @@ pub fn edit(copy: &Path, format: AudioFormat, edit: &TagEdit) -> Result<(), Writ
                 mp3.set_ape(edited(tag, edit));
             }
             if let Some(tag) = mp3.remove_lyrics3v2() {
-                mp3.set_lyrics3v2(edited(tag, edit));
+                mp3.set_lyrics3v2(edited(tag, &edit.for_latin1()));
             }
-            if let Some(tag) = mp3.remove_lyrics3() {
-                mp3.set_lyrics3(edited(tag, &edit.for_id3v1()));
-            }
+            // A Lyrics3 (v1) tag holds only lyrics, and stays as it is.
             rewind(&mut file)?;
             written(mp3.save_to(&mut file, WriteOptions::new().use_id3v23(v23)))?;
         }
@@ -233,6 +283,53 @@ fn rewind(file: &mut File) -> Result<(), WriteError> {
     file.rewind().map_err(|_| WriteError::NotWritten)
 }
 
+/// `id3v2` with each field it does not set taken from the first of `older` that sets it, in
+/// the order given, and the pictures of the first that has any if it has none: what the
+/// reader shows for the file.
+fn filled_in(id3v2: Id3v2Tag, older: &[Tag]) -> Id3v2Tag {
+    let (rest, mut generic) = id3v2.split_tag();
+    let set = |text: Option<&str>| text.is_some_and(|text| !text.trim().is_empty());
+    for key in TEXT_KEYS {
+        if set(generic.get_string(key)) {
+            continue;
+        }
+        if let Some(text) = older
+            .iter()
+            .filter_map(|tag| tag.get_string(key))
+            .map(str::trim)
+            .find(|text| !text.is_empty())
+        {
+            generic.insert_text(key, text.to_owned());
+        }
+    }
+    if generic.track().is_none()
+        && let Some(track) = older.iter().find_map(Accessor::track)
+    {
+        generic.set_track(track);
+    }
+    if generic.track_total().is_none()
+        && let Some(total) = older.iter().find_map(Accessor::track_total)
+    {
+        generic.set_track_total(total);
+    }
+    if generic.date().is_none_or(|date| date.year == 0)
+        && let Some(date) = older
+            .iter()
+            .filter_map(Accessor::date)
+            .find(|date| date.year > 0)
+    {
+        generic.set_date(date);
+    }
+    if generic.pictures().is_empty()
+        && let Some(tag) = older.iter().find(|tag| !tag.pictures().is_empty())
+    {
+        for picture in tag.pictures() {
+            generic.push_picture(picture.clone());
+        }
+    }
+    rest.merge_tag(generic)
+}
+
 /// `tag` with `edit` made through lofty's generic view, keeping what that view does not
 /// cover. A field the edit keeps is not touched.
 fn edited<T>(tag: T, edit: &TagEdit) -> T
@@ -241,16 +338,7 @@ where
     T::Remainder: MergeTag<Merged = T>,
 {
     let (rest, mut generic) = tag.split_tag();
-    for (key, change) in [
-        ItemKey::TrackTitle,
-        ItemKey::TrackArtist,
-        ItemKey::AlbumTitle,
-        ItemKey::AlbumArtist,
-        ItemKey::Genre,
-    ]
-    .into_iter()
-    .zip(edit.texts())
-    {
+    for (key, change) in TEXT_KEYS.into_iter().zip(edit.texts()) {
         match change {
             Change::Keep => {}
             Change::Clear => generic.remove_key(key),

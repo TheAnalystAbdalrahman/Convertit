@@ -60,18 +60,31 @@ fn audio(path: &Path, format: AudioFormat) -> Vec<u8> {
                     .fold(0usize, |size, byte| (size << 7) | usize::from(*byte));
                 start = 10 + size + if bytes[5] & 0x10 != 0 { 10 } else { 0 };
             }
-            // The audio ends where the first trailing tag starts.
+            // The audio ends where the first trailing tag starts. Each is taken off the end
+            // in turn, in whatever order they are.
             let mut end = bytes.len();
-            if end >= 128 && &bytes[end - 128..end - 125] == b"TAG" {
-                end -= 128;
-            }
-            // An APE tag before that ends in a 32-byte footer. Its size counts the items
-            // and the footer; a header, when the flags say there is one, is 32 more.
-            if end >= 32 && &bytes[end - 32..end - 24] == b"APETAGEX" {
-                let footer = &bytes[end - 32..end];
-                let size = u32::from_le_bytes(footer[12..16].try_into().unwrap()) as usize;
-                let flags = u32::from_le_bytes(footer[20..24].try_into().unwrap());
-                end -= size + if flags & 0x8000_0000 != 0 { 32 } else { 0 };
+            loop {
+                let tail = &bytes[start..end];
+                if tail.len() >= 128 && tail[tail.len() - 128..].starts_with(b"TAG") {
+                    end -= 128;
+                } else if tail.ends_with(b"LYRICS200") {
+                    // Lyrics3v2: six digits give the size from LYRICSBEGIN to them.
+                    let digits = &tail[tail.len() - 15..tail.len() - 9];
+                    let size: usize = std::str::from_utf8(digits).unwrap().parse().unwrap();
+                    end -= size + 15;
+                } else if tail.ends_with(b"LYRICSEND") {
+                    let begin = tail.windows(11).rposition(|w| w == b"LYRICSBEGIN").unwrap();
+                    end = start + begin;
+                } else if tail.len() >= 32 && tail[tail.len() - 32..].starts_with(b"APETAGEX") {
+                    // The size counts the items and the 32-byte footer; a header, when the
+                    // flags say there is one, is 32 more.
+                    let footer = &tail[tail.len() - 32..];
+                    let size = u32::from_le_bytes(footer[12..16].try_into().unwrap()) as usize;
+                    let flags = u32::from_le_bytes(footer[20..24].try_into().unwrap());
+                    end -= size + if flags & 0x8000_0000 != 0 { 32 } else { 0 };
+                } else {
+                    break;
+                }
             }
             bytes[start..end].to_vec()
         }
@@ -232,8 +245,17 @@ fn an_id3v23_tag_stays_23_and_holds_arabic() {
     assert_eq!(read_tags(&path).unwrap().album.as_deref(), Some("ألبوم"));
 }
 
-/// ID3v1 and APE beside ID3v2 get the same edit, keep what they hold besides, and a value
-/// ID3v1 cannot hold clears the field there.
+fn mp3_tags(path: &Path) -> MpegFile {
+    MpegFile::read_from(
+        &mut File::open(path).unwrap(),
+        ParseOptions::new().read_properties(false),
+    )
+    .unwrap()
+}
+
+/// ID3v1 and APE beside ID3v2 get the same edit and keep what else they hold. ID3v1 holds
+/// only Latin-1, a track up to 255 and a genre from its list, so other values clear the
+/// field there.
 #[test]
 fn older_tags_in_an_mp3_get_the_same_edit() {
     let dir = TempDir::new("tags-older");
@@ -253,32 +275,214 @@ fn older_tags_in_an_mp3_get_the_same_edit() {
     v1.set_title("Old".into());
     v1.set_album("Old album".into());
     v1.set_artist("Old artist".into());
+    v1.set_track(2);
+    v1.set_genre("Rock".into());
     v1.save_to_path(&path, WriteOptions::default()).unwrap();
     let sound = audio(&path, AudioFormat::Mp3);
     let change = TagEdit {
-        title: set("عنوان"),
+        title: set("Café"),
+        artist: set("فرقة"),
         album: Change::Clear,
-        artist: set("Band"),
+        track: Change::Set(300),
+        genre: set("Synthwave"),
         ..TagEdit::default()
     };
     edit(&path, AudioFormat::Mp3, &change).unwrap();
-    let mp3 = MpegFile::read_from(
-        &mut File::open(&path).unwrap(),
-        ParseOptions::new().read_properties(false),
-    )
-    .unwrap();
+    let mp3 = mp3_tags(&path);
     let v1 = mp3.id3v1().expect("ID3v1 is kept");
-    assert_eq!(v1.title(), None, "Arabic cannot be held, so it is cleared");
+    assert_eq!(v1.title().as_deref(), Some("Café"));
+    assert_eq!(v1.artist(), None, "Arabic cannot be held, so it is cleared");
     assert_eq!(v1.album(), None);
-    assert_eq!(v1.artist().as_deref(), Some("Band"));
+    assert_eq!(v1.track(), None, "300 cannot be held");
+    assert_eq!(v1.genre(), None, "not in ID3v1's list");
     let ape = mp3.ape().expect("APE is kept");
-    assert_eq!(ape.title().as_deref(), Some("عنوان"));
+    assert_eq!(ape.title().as_deref(), Some("Café"));
+    assert_eq!(ape.artist().as_deref(), Some("فرقة"));
     assert_eq!(ape.album(), None);
+    assert_eq!(ape.track(), Some(300));
+    assert_eq!(ape.genre().as_deref(), Some("Synthwave"));
     assert!(ape.get("REPLAYGAIN_TRACK_GAIN").is_some());
     let after = read_tags(&path).unwrap();
-    assert_eq!(after.title.as_deref(), Some("عنوان"));
-    assert_eq!(after.album, None, "cleared in every tag");
+    assert_eq!(after.artist.as_deref(), Some("فرقة"));
+    assert_eq!(
+        (after.album, after.track),
+        (None, Some(300)),
+        "cleared in every tag"
+    );
     assert_eq!(audio(&path, AudioFormat::Mp3), sound);
+    // A genre from ID3v1's list is written there too.
+    let jazz = TagEdit {
+        genre: set("jazz"),
+        ..TagEdit::default()
+    };
+    edit(&path, AudioFormat::Mp3, &jazz).unwrap();
+    assert_eq!(
+        mp3_tags(&path).id3v1().unwrap().genre().as_deref(),
+        Some("Jazz")
+    );
+    // Clearing every field empties the fields of every tag; what else APE holds stays.
+    edit(&path, AudioFormat::Mp3, &clear_all()).unwrap();
+    let cleared = read_tags(&path).unwrap();
+    assert_eq!(
+        (
+            cleared.title,
+            cleared.artist,
+            cleared.album,
+            cleared.album_artist
+        ),
+        (None, None, None, None)
+    );
+    assert_eq!(
+        (
+            cleared.track,
+            cleared.track_total,
+            cleared.year,
+            cleared.genre
+        ),
+        (None, None, None, None)
+    );
+    let mp3 = mp3_tags(&path);
+    if let Some(v1) = mp3.id3v1() {
+        assert_eq!((v1.title(), v1.track(), v1.genre()), (None, None, None));
+    }
+    let ape = mp3.ape().expect("APE keeps its ReplayGain");
+    assert_eq!((ape.title(), ape.artist()), (None, None));
+    assert!(ape.get("REPLAYGAIN_TRACK_GAIN").is_some());
+    assert_eq!(audio(&path, AudioFormat::Mp3), sound);
+}
+
+/// Lyrics3v2 sits between the audio and ID3v1. It gets the edit, keeps its lyrics, and the
+/// trailing tags keep their places, none written twice.
+#[test]
+fn a_lyrics3v2_tag_gets_the_edit_and_keeps_its_place() {
+    let dir = TempDir::new("tags-lyrics");
+    let path = copy(&dir, "v24.mp3", "song.mp3");
+    let mut ape = ApeTag::default();
+    ape.set_title("Old".into());
+    ape.save_to_path(&path, WriteOptions::default()).unwrap();
+    // Lyrics3v2 goes in before ID3v1, which lofty needs to find first.
+    let mut v1 = Id3v1Tag::default();
+    v1.set_title("Old".into());
+    v1.save_to_path(&path, WriteOptions::default()).unwrap();
+    let mut lyrics = Tag::new(TagType::Lyrics3v2);
+    lyrics.set_title("Old".into());
+    lyrics.insert_text(ItemKey::Lyrics, "la la la".into());
+    lyrics.save_to_path(&path, WriteOptions::default()).unwrap();
+    let count =
+        |bytes: &[u8], word: &[u8]| bytes.windows(word.len()).filter(|w| *w == word).count();
+    let before = fs::read(&path).unwrap();
+    let sound = audio(&path, AudioFormat::Mp3);
+    let change = TagEdit {
+        title: set("عنوان"),
+        album: set("Album"),
+        ..TagEdit::default()
+    };
+    edit(&path, AudioFormat::Mp3, &change).unwrap();
+    let bytes = fs::read(&path).unwrap();
+    for word in [&b"LYRICSBEGIN"[..], b"APETAGEX", b"TAG"] {
+        assert_eq!(count(&bytes, word), count(&before, word), "{word:?}");
+    }
+    assert_eq!(&bytes[bytes.len() - 128..bytes.len() - 125], b"TAG");
+    assert_eq!(audio(&path, AudioFormat::Mp3), sound);
+    let mp3 = mp3_tags(&path);
+    let lyrics = Tag::from(mp3.lyrics3v2().expect("Lyrics3v2 is kept").clone());
+    assert_eq!(lyrics.get_string(ItemKey::Lyrics), Some("la la la"));
+    assert_eq!(
+        lyrics.title(),
+        None,
+        "Arabic cannot be held, so it is cleared"
+    );
+    assert_eq!(read_tags(&path).unwrap().title.as_deref(), Some("عنوان"));
+}
+
+/// ID3v2 takes what ID3v1 says where it is silent, as the reader shows it, because many
+/// players read only ID3v2 once a file has one: whether the file has a bare ID3v2 tag, as
+/// FFmpeg writes one, or none. What ID3v2 sets itself stays.
+#[test]
+fn id3v2_takes_what_older_tags_say_where_it_is_silent() {
+    let dir = TempDir::new("tags-seed");
+    for bare in [true, false] {
+        let path = copy(&dir, "untagged.mp3", &format!("song-{bare}.mp3"));
+        if !bare {
+            TagType::Id3v2
+                .remove_from_path(&path, WriteOptions::default())
+                .unwrap();
+        }
+        let mut v1 = Id3v1Tag::default();
+        v1.set_title("Old title".into());
+        v1.set_artist("Band".into());
+        v1.set_track(2);
+        v1.set_genre("Rock".into());
+        v1.set_date(Timestamp {
+            year: 1990,
+            ..Timestamp::default()
+        });
+        v1.save_to_path(&path, WriteOptions::default()).unwrap();
+        let sound = audio(&path, AudioFormat::Mp3);
+        let change = TagEdit {
+            title: set("New title"),
+            ..TagEdit::default()
+        };
+        edit(&path, AudioFormat::Mp3, &change).unwrap();
+        let mp3 = mp3_tags(&path);
+        let id3v2 = Tag::from(mp3.id3v2().expect("an ID3v2 tag").clone());
+        assert_eq!(id3v2.title().as_deref(), Some("New title"), "{bare}");
+        assert_eq!(id3v2.artist().as_deref(), Some("Band"), "{bare}");
+        assert_eq!(id3v2.track(), Some(2), "{bare}");
+        assert_eq!(id3v2.genre().as_deref(), Some("Rock"), "{bare}");
+        assert_eq!(id3v2.date().map(|date| date.year), Some(1990), "{bare}");
+        assert_eq!(
+            id3v2.get_string(ItemKey::EncoderSettings).is_some(),
+            bare,
+            "FFmpeg's encoder field stays"
+        );
+        assert_eq!(mp3.id3v1().unwrap().title().as_deref(), Some("New title"));
+        assert_eq!(audio(&path, AudioFormat::Mp3), sound);
+    }
+    // A field ID3v2 sets is not taken from ID3v1.
+    let path = copy(&dir, "v24.mp3", "full.mp3");
+    let before = read_tags(&path).unwrap();
+    let mut v1 = Id3v1Tag::default();
+    v1.set_artist("Band".into());
+    v1.save_to_path(&path, WriteOptions::default()).unwrap();
+    edit(&path, AudioFormat::Mp3, &TagEdit::default()).unwrap();
+    let id3v2 = Tag::from(mp3_tags(&path).id3v2().unwrap().clone());
+    assert_eq!(id3v2.artist().as_deref(), before.artist.as_deref());
+    assert_ne!(before.artist.as_deref(), Some("Band"));
+}
+
+/// Cover images in Vorbis comments, as in Ogg Vorbis and Opus, survive an edit.
+#[test]
+fn ogg_cover_images_survive_an_edit() {
+    let dir = TempDir::new("tags-ogg-cover");
+    let mut png = std::io::Cursor::new(Vec::new());
+    image::RgbImage::new(16, 8)
+        .write_to(&mut png, image::ImageFormat::Png)
+        .unwrap();
+    for (name, format) in [
+        ("vorbis.ogg", AudioFormat::OggVorbis),
+        ("tone.opus", AudioFormat::Opus),
+    ] {
+        let path = copy(&dir, name, name);
+        let mut tagged = lofty::read_from_path(&path).unwrap();
+        let picture = lofty::picture::Picture::unchecked(png.get_ref().clone())
+            .pic_type(lofty::picture::PictureType::CoverFront)
+            .mime_type(lofty::picture::MimeType::Png)
+            .build();
+        tagged.primary_tag_mut().unwrap().push_picture(picture);
+        tagged
+            .primary_tag()
+            .unwrap()
+            .save_to_path(&path, WriteOptions::default())
+            .unwrap();
+        let before = read_tags(&path).unwrap();
+        assert_eq!(before.images, 1, "{name}");
+        let sound = audio(&path, format);
+        edit(&path, format, &clear_all()).unwrap();
+        let after = read_tags(&path).unwrap();
+        assert_eq!((after.images, after.cover), (1, before.cover), "{name}");
+        assert_eq!(audio(&path, format), sound, "{name}");
+    }
 }
 
 #[test]
