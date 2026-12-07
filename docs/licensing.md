@@ -76,7 +76,7 @@ The engines are separate programs that ship beside `convertit.exe`. They are not
 
 ### FFmpeg and FFprobe (#10)
 
-Decided on 2026-12-07: Convertit ships its own minimal LGPL-2.1-or-later build of FFmpeg 9.1 with LAME 3.100, compiled from source with no network code. It is not built with `--enable-gpl`, `--enable-version3` or `--enable-nonfree`. [ffmpeg-packaging.md](architecture/ffmpeg-packaging.md) has the details: section 5 lists what the build includes, and section 8 what must be true before a release includes it. Until then, development uses the FFmpeg-Builds archive described there, which is not redistributed.
+Decided on 2026-12-07: Convertit ships its own minimal LGPL-2.1-or-later build of FFmpeg 9.1 with LAME 3.100, compiled from source with no network code. It is not built with `--enable-gpl`, `--enable-version3` or `--enable-nonfree`. [ffmpeg-packaging.md](architecture/ffmpeg-packaging.md) has the details: section 5 lists what the build includes, and section 8 what must be true before a release includes it. Development and CI use this build, published as the `engine-ffmpeg-9.1-1` prerelease with its source and pinned in `scripts/dev-media-engine-lock.json`.
 
 Each build is published as a prerelease in this repository, with the exact sources, the build script and the configure line. That is the LGPL source offer. The installer will ship the licence texts of FFmpeg, LAME, and the MinGW runtime linked into the executables.
 

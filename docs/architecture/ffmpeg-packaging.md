@@ -1,6 +1,6 @@
 # FFmpeg packaging decision (Windows x64)
 
-- Status: Decided 2026-12-07 (section 4): Convertit builds its own minimal LGPL FFmpeg from source. Sections 1 to 3 describe the development engine it replaces.
+- Status: Decided 2026-12-07 (section 4): Convertit builds its own minimal LGPL FFmpeg from source. Sections 1 to 3 describe the development engine it replaced, until `engine-ffmpeg-9.1-1` was pinned.
 - Tracking: GitHub issue #10
 - Date: 2026-12-04, decided 2026-12-07
 - Scope: how Convertit obtains, pins, bundles and invokes `ffmpeg`/`ffprobe` on Windows x64. This document makes no legal determination.
@@ -91,7 +91,7 @@ This list is the starting point. The PR that switches Convertit to the build run
   - `convertit-ffmpeg-<version>-<n>-win64.zip` (`ffmpeg.exe`, `ffprobe.exe`) and its SHA-256;
   - the exact source tarballs used, the build script, and the configure line and toolchain versions, as the LGPL source offer;
   - the licence texts (section 7).
-- `scripts/dev-media-engine-lock.json` then pins that release asset, as it pins the FFmpeg-Builds archive today, and `scripts/fetch_engines.py media` fetches and verifies it.
+- `scripts/dev-media-engine-lock.json` pins that release asset (`engine-ffmpeg-9.1-1` since #140, in place of the FFmpeg-Builds archive), and `scripts/fetch_engines.py media` fetches and verifies it.
 
 ## 7. Notices the installer ships
 
