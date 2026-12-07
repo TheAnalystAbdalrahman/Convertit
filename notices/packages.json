@@ -33,9 +33,11 @@
     },
     "webview2-com-sys 0.39.1": {
       "files": [
-        "webview2-rs-LICENSE.txt"
+        "webview2-rs-LICENSE.txt",
+        "webview2-sdk-LICENSE.txt",
+        "webview2-sdk-NOTICE.txt"
       ],
-      "source": "LICENSE of https://github.com/wravery/webview2-rs at edc2caf886175ccaebe86078c9cfe1ae2a187328, the crate's repository"
+      "source": "LICENSE of https://github.com/wravery/webview2-rs at edc2caf886175ccaebe86078c9cfe1ae2a187328, the crate's repository. The crate also links Microsoft's WebView2 loader from the WebView2 SDK 1.0.3800.47, the version that commit's update-bindings pins; its loader libraries are byte-identical to those in the NuGet package Microsoft.Web.WebView2 1.0.3800.47 (SHA-256 56c9f26bdd07916a2d1949fb58a5c7e434dfa1173577dca879206050c4e718db), whose LICENSE.txt and NOTICE.txt these are."
     }
   }
 }

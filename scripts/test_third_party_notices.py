@@ -7,7 +7,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from third_party_notices import NoticeError, Package, attach_texts, gather, licence_files, render
+from third_party_notices import NoticeError, Package, attach_texts, gather, licence_files, load_engines, render
 
 MIT = 'MIT License\n\nCopyright (c) Someone\n\nPermission is hereby granted...'
 APACHE = 'Apache License\nVersion 2.0, January 2004'
@@ -100,6 +100,73 @@ class RenderTests(Fixture):
         self.assertTrue(text.endswith('MPL text\n'))
 
 
+class EngineTests(Fixture):
+    def setUp(self):
+        super().setUp()
+        (self.notices / 'tool-LICENSE.txt').write_text(APACHE, encoding='utf-8')
+        (self.notices / 'lib-LICENSE.txt').write_text('lib terms', encoding='utf-8')
+        self.lock = {
+            'version': '2.0.0',
+            'source': {'release': 'https://github.com/o/tool/releases/tag/v2.0.0', 'asset': 'tool.zip'},
+            'archive': {'sha256': 'a' * 64},
+            'files': [{'name': 'tool.exe', 'sha256': 'b' * 64}, {'name': 'tool.dll', 'sha256': 'c' * 64}],
+        }
+        self.config = {'engines': [{
+            'name': 'tool', 'lock': 'tool-lock.json', 'folder': 'tool-engine', 'version': '2.0.0',
+            'archive_sha256': 'a' * 64,
+            'components': [
+                {'name': 'tool 2.0.0', 'licence': 'Apache-2.0', 'binaries': ['tool.exe', 'tool.dll'],
+                 'files': ['tool-LICENSE.txt']},
+                {'name': 'lib 1.1', 'licence': 'Lib', 'binaries': ['tool.dll'], 'files': ['lib-LICENSE.txt'],
+                 'statement': 'Based in part on lib.'},
+            ],
+        }]}
+
+    def load(self):
+        (self.root / 'tool-lock.json').write_text(json.dumps(self.lock), encoding='utf-8')
+        return load_engines(self.config, self.notices, self.root)
+
+    def test_engine_parts_files_and_statements_are_written(self):
+        crate = self.package('a', licence='Apache-2.0', files={'LICENSE': APACHE})
+        attach_texts([crate], {}, self.notices)
+        text = render('0.1.0', [crate], [], self.load())
+        self.assertIn('Engines installed beside convertit.exe (1)\n', text)
+        self.assertIn('tool 2.0.0, in the tool-engine folder\n', text)
+        self.assertIn(f'  From https://github.com/o/tool/releases/tag/v2.0.0, tool.zip, SHA-256 {"a" * 64}\n', text)
+        self.assertIn(f'  tool.dll: SHA-256 {"c" * 64}\n', text)
+        self.assertIn('  tool 2.0.0 (tool.exe, tool.dll): Apache-2.0; texts [1]\n', text)
+        self.assertIn('  lib 1.1 (tool.dll): Lib; texts [2]\n    Based in part on lib.\n', text)
+        self.assertIn('[1] Used by: a 1.0.0, tool 2.0.0\n', text)
+        self.assertEqual(text.count(APACHE), 1)
+
+    def test_a_lock_out_of_step_with_the_entry_stops_the_run(self):
+        self.lock['archive']['sha256'] = 'd' * 64
+        with self.assertRaisesRegex(NoticeError, 'tool: tool-lock.json pins 2.0.0 .* check its notices again'):
+            self.load()
+
+    def test_every_engine_file_needs_a_part_and_every_part_a_text(self):
+        self.lock['files'].append({'name': 'new.dll', 'sha256': 'e' * 64})
+        with self.assertRaisesRegex(NoticeError, 'no part in notices/engines.json covers new.dll'):
+            self.load()
+        self.lock['files'].pop()
+        self.lock['files'].pop()
+        with self.assertRaisesRegex(NoticeError, 'tool-lock.json has no tool.dll'):
+            self.load()
+        self.lock['files'].append({'name': 'tool.dll', 'sha256': 'c' * 64})
+        self.config['engines'][0]['components'][1]['files'] = ['gone.txt']
+        with self.assertRaisesRegex(NoticeError, 'lib 1.1: notices/gone.txt is missing'):
+            self.load()
+        (self.notices / 'blank.txt').write_text(' \n\n', encoding='utf-8')
+        self.config['engines'][0]['components'][1]['files'] = ['blank.txt']
+        with self.assertRaisesRegex(NoticeError, 'lib 1.1: notices/blank.txt is empty'):
+            self.load()
+        with self.assertRaisesRegex(NoticeError, 'b 1.0.0: notices/blank.txt is empty'):
+            attach_texts([self.package('b', files={'LICENSE': MIT})], {'b 1.0.0': {'files': ['blank.txt']}}, self.notices)
+        self.config['engines'][0]['components'][1]['files'] = []
+        with self.assertRaisesRegex(NoticeError, 'lib 1.1 has no licence text'):
+            self.load()
+
+
 class GatherTests(Fixture):
     def test_shipped_crates_and_non_dev_npm_packages_sorted(self):
         def crate(name, version='1.0.0'):
@@ -146,6 +213,15 @@ class RepositoryTests(unittest.TestCase):
                 self.assertTrue(entry.get('source'))
                 for name in entry['files']:
                     self.assertTrue((notices / name).is_file(), name)
+
+    def test_engines_match_their_locks_and_name_their_sources(self):
+        root = Path(__file__).resolve().parent.parent
+        config = json.loads((root / 'notices' / 'engines.json').read_text(encoding='utf-8'))
+        self.assertTrue(load_engines(config, root / 'notices', root))
+        for engine in config['engines']:
+            for part in engine['components']:
+                with self.subTest(part=part['name']):
+                    self.assertTrue(part.get('source'))
 
 
 if __name__ == '__main__':

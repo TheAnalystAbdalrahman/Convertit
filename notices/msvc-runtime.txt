@@ -1,0 +1,5 @@
+Microsoft Visual C++ runtime: msvcp140.dll, vcruntime140.dll and vcruntime140_1.dll, file version 14.52.37029.0
+
+(c) Microsoft Corporation. All rights reserved.
+
+These files are part of Microsoft Visual Studio. They come unchanged with qpdf's Windows build, which needs them, and Microsoft's Visual Studio licence terms allow them to be redistributed with an application. They are not covered by Convertit's MIT licence.

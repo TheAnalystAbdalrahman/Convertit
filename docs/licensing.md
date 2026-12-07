@@ -47,7 +47,7 @@ Four shipped crates hold native files. Two of them build that code into `convert
 | Crate | What reaches the app | Extra notices a release must ship |
 |---|---|---|
 | `libwebp-sys` 0.9.6 | Its `build.rs` compiles the vendored libwebp C library from Google. The crate declares MIT, but libwebp is under its own BSD-3-Clause licence, with an additional patent grant. | `vendor/COPYING` and `vendor/PATENTS` from the crate. |
-| `webview2-com-sys` 0.39.1 | Links `WebView2LoaderStatic.lib`, Microsoft's WebView2 loader from the WebView2 SDK. | The WebView2 SDK's licence. The crate does not include it, so it must be taken from the SDK version the crate bundles. |
+| `webview2-com-sys` 0.39.1 | Links `WebView2LoaderStatic.lib`, Microsoft's WebView2 loader from the WebView2 SDK. | The WebView2 SDK's licence (BSD-3-Clause) and notice. The crate does not include them, so they come from the SDK it bundles, 1.0.3800.47: its loader libraries are byte-identical to that NuGet package's. |
 | `brotli-decompressor` 6.4.2 | Nothing: `scripts/dict_corpus/harness.c` is a test harness that is not compiled. | None. |
 | `walkdir` 2.5.1 | Nothing: `compare/nftw.c` is a comparison program that is not compiled. | None. |
 
@@ -97,10 +97,11 @@ qpdf is the PDF engine, as planned. The development pin is qpdf 12.4.3, the qpdf
 
 None of these is copyleft, so no source offer is needed. The archive holds only qpdf's own licence page, not the notices of the libraries built into it.
 
+The library versions above are the ones `qpdf30.dll` reports: OpenSSL 3.5.10, zlib 1.4 and libjpeg-turbo 3.2.1. qpdf's Windows build takes them from vcpkg. Their notices are taken from each project's source at that release's tag, and `notices/engines.json` records where. libjpeg-turbo's IJG licence asks that a binary distribution state that it "is based in part on the work of the Independent JPEG Group", so the notices file says so. The Microsoft runtime files are version 14.52.37029.0, from Visual Studio 2026.
+
 Before a release can include qpdf:
-- read each library's version and notices from the qpdf build for tag v12.4.3, and collect their texts;
-- confirm the Microsoft runtime terms for the Visual Studio version that built it;
-- bundle the five files into the installer and verify them there.
+- confirm the Microsoft runtime terms for Visual Studio 2026, and whether they ask for more than the notice the installer ships;
+- after any change to the qpdf pin, read the library versions and notices again: the notices script stops until `notices/engines.json` matches the new lock.
 
 ## 5. What a release must ship
 
@@ -112,6 +113,6 @@ A Windows release, and every installer built for it, must include:
 4. The extra notices for native code inside crates, listed under "Native code" above.
 5. For each engine: its licence and notice texts, its exact version and checksum, and its source offer, as its section above requires.
 
-`scripts/third_party_notices.py` writes items 2 to 4 into `src-tauri/generated/THIRD-PARTY-NOTICES.txt`, and the installer ships it as `THIRD-PARTY-NOTICES.txt` next to `LICENSE.txt`. It copies every licence file in each package, at any depth, so the notices of code a crate vendors are kept too: libwebp's `COPYING` and `PATENTS`, and the Unicode data licence in `regex-syntax`. The few packages that hold none take theirs from `notices/packages.json`, keyed by name and version, which records where each text came from. A package with no licence text stops it, and CI runs it on every change. Not in it yet: the WebView2 SDK's licence (item 4, for `webview2-com-sys`) and the engines' notices (item 5).
+`scripts/third_party_notices.py` writes items 2 to 4 into `src-tauri/generated/THIRD-PARTY-NOTICES.txt`, and the installer ships it as `THIRD-PARTY-NOTICES.txt` next to `LICENSE.txt`. It copies every licence file in each package, at any depth, so the notices of code a crate vendors are kept too: libwebp's `COPYING` and `PATENTS`, and the Unicode data licence in `regex-syntax`. The few packages that hold none take theirs from `notices/packages.json`, keyed by name and version, which records where each text came from. A package with no licence text stops it, and CI runs it on every change. For the engines the installer ships (item 5), now qpdf, it writes each engine's version, download and file checksums from its lock file, and the notices of the engine and each library in it, from `notices/engines.json`. It stops if that entry no longer matches the lock, or if a file in the lock is covered by no part of the entry. FFmpeg is not in the installer yet (section 4).
 
 Before tagging a release, run `python scripts/licence_inventory.py --check` on the release commit and confirm that every engine section above names the exact build being shipped. The beta (#28, #29) and 1.0 (#34) release issues depend on this.
