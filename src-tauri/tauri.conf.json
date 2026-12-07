@@ -23,6 +23,7 @@
             "allow-choose-input-files",
             "allow-set-input-workspace",
             "allow-watch-input-drops",
+            "allow-open-launch-files",
             "allow-choose-rename-files",
             "allow-preview-renames",
             "allow-rename-status",

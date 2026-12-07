@@ -5,6 +5,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "choose_input_files",
             "set_input_workspace",
             "watch_input_drops",
+            "open_launch_files",
             "choose_rename_files",
             "preview_renames",
             "rename_status",
