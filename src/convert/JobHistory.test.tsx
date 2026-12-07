@@ -216,4 +216,6 @@ test('image jobs name their format and quality', () => {
   assert.strictEqual(describeJob(pages), 'Pages 2-3 · Saved to report pages 2-3.pdf');
   const rotated = job({ name: 'report.pdf', preset: { pdfEdit: { rotate: 90 } }, output: 'report rotated.pdf' });
   assert.strictEqual(describeJob(rotated), 'Rotate pages 90° · Saved to report rotated.pdf');
+  const deleted = job({ name: 'report.pdf', preset: { pdfEdit: 'delete' }, output: 'report pages deleted.pdf' });
+  assert.strictEqual(describeJob(deleted), 'Delete pages · Saved to report pages deleted.pdf');
 });

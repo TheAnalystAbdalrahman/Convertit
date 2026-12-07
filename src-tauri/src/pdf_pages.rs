@@ -125,6 +125,26 @@ impl PageSelection {
         Self(merged)
     }
 
+    /// Every page of a PDF with `pages` pages that the selection does not pick, as ascending
+    /// ranges: `2,4-3` of 6 pages gives `1,5-6`. Empty when it picks every page.
+    pub fn without(&self, pages: u32) -> Self {
+        // The first page not yet accounted for, wide enough to step past page u32::MAX.
+        let mut next: u64 = 1;
+        let mut left = Vec::new();
+        let page = |number: u64| u32::try_from(number).expect("a page before a picked one");
+        for range in self.distinct().0 {
+            let (first, last) = (u64::from(*range.start()), u64::from(*range.end()));
+            if first > next {
+                left.push(page(next)..=page(first - 1));
+            }
+            next = last + 1;
+        }
+        if next <= u64::from(pages) {
+            left.push(page(next)..=pages);
+        }
+        Self(left)
+    }
+
     /// The selection in qpdf's page-range syntax, such as `1-3,5,9-7`.
     pub fn to_qpdf(&self) -> String {
         self.0
@@ -164,6 +184,32 @@ mod tests {
         assert_eq!(distinct("2-2,2").to_qpdf(), "2");
         assert_eq!(distinct("").to_qpdf(), "1-20");
         assert_eq!(distinct("20-1,1-20").count(), 20);
+    }
+
+    #[test]
+    fn the_pages_left_are_every_page_not_picked() {
+        let without = |text: &str, pages| {
+            let selection = PageSelection::parse(text, pages).unwrap().without(pages);
+            (selection.to_qpdf(), selection.count())
+        };
+        assert_eq!(without("2,4-3", 6), ("1,5-6".into(), 3));
+        assert_eq!(without("1", 3), ("2-3".into(), 2));
+        assert_eq!(without("3", 3), ("1-2".into(), 2));
+        assert_eq!(without("2,2", 3), ("1,3".into(), 2));
+        assert_eq!(without("3-1", 3), (String::new(), 0));
+        assert_eq!(without("", 4), (String::new(), 0));
+        assert_eq!(without("1", 1), (String::new(), 0));
+        // The last page a u32 can number is left out like any other.
+        let max = u32::MAX;
+        assert_eq!(without("1-4294967295", max), (String::new(), 0));
+        assert_eq!(
+            without("4294967295", max),
+            ("1-4294967294".into(), u64::from(max) - 1)
+        );
+        assert_eq!(
+            without("2", max),
+            (format!("1,3-{max}"), u64::from(max) - 1)
+        );
     }
 
     #[test]

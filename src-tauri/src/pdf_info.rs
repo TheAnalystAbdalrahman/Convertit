@@ -448,6 +448,11 @@ pub mod test_pdf {
         assemble(&objects, true, "")
     }
 
+    /// A PDF holding `objects`, numbered from 1; the first must be the catalog.
+    pub fn of_objects(objects: &[String]) -> Vec<u8> {
+        assemble(objects, true, "")
+    }
+
     fn assemble(objects: &[String], xref: bool, trailer: &str) -> Vec<u8> {
         let mut out = b"%PDF-1.7\n".to_vec();
         let mut offsets = Vec::new();
