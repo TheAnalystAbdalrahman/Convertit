@@ -3,10 +3,10 @@
 
 It covers what licence_inventory.py counts as shipped: the Rust crates linked into
 convertit.exe and the npm packages bundled into the frontend. For each, it copies every
-licence file in the package's own folder (LICENSE*, COPYING*, NOTICE*, COPYRIGHT*, PATENTS*,
-UNLICENSE*, and Cargo's license-file). Packages that hold none take theirs from
-notices/packages.json, keyed by name and version, which can also add native code's notices
-from inside a package. A package with no licence text at all, or an entry in
+licence file anywhere in the package's own folder (LICENSE*, COPYING*, NOTICE*, COPYRIGHT*,
+PATENTS* and UNLICENSE*, but not code such as license.rs, and Cargo's license-file), so
+notices for code a crate vendors, such as Unicode tables or a C library, are kept too.
+Packages that hold none take theirs from notices/packages.json, keyed by name and version. A package with no licence text at all, or an entry in
 notices/packages.json for a package that no longer ships, stops the run.
 
 Identical texts are written once, with the packages that use them. Packages under a licence
@@ -24,6 +24,7 @@ from __future__ import annotations
 import argparse
 import importlib.util
 import json
+import os
 import re
 import subprocess
 import sys
@@ -40,6 +41,15 @@ licence_inventory = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(licence_inventory)
 
 LICENCE_FILE = re.compile(r'(licen[cs]e|copying|notice|copyright|patents|unlicense)([-._ ].*)?', re.IGNORECASE)
+# Extensions of code and data, which are not notices even when named like one (license.rs).
+# Licence files carry no extension, a text one, or a licence name (LICENSE.MIT, LICENSE-APACHE-2.0).
+CODE_SUFFIXES = {
+    '.rs', '.js', '.mjs', '.cjs', '.ts', '.mts', '.cts', '.jsx', '.tsx', '.map', '.json', '.toml',
+    '.py', '.c', '.h', '.cc', '.cpp', '.hpp', '.go', '.java', '.html', '.css', '.sh', '.ps1',
+    '.yml', '.yaml', '.lock', '.png', '.svg',
+}
+# Folders inside a package that hold other packages or version control, not its notices.
+SKIPPED_FOLDERS = {'node_modules', '.git'}
 # Licences whose terms ask that the source be available to recipients.
 SOURCE_NEEDED = licence_inventory.WEAK_COPYLEFT
 
@@ -73,15 +83,29 @@ def _read(path: Path) -> str:
     return '\n'.join(line.rstrip() for line in text.replace('\r\n', '\n').replace('\r', '\n').split('\n')).strip('\n')
 
 
-def licence_files(folder: Path, licence_file: str | None = None) -> list[Path]:
-    """The package's own licence files, in name order."""
-    found = {path.name.lower(): path for path in folder.iterdir() if path.is_file() and LICENCE_FILE.fullmatch(path.name)}
+def is_licence_file(name: str) -> bool:
+    return LICENCE_FILE.fullmatch(name) is not None and Path(name).suffix.lower() not in CODE_SUFFIXES
+
+
+def licence_files(folder: Path, licence_file: str | None = None) -> list[tuple[str, Path]]:
+    """(label, path) of each licence file in the package, at any depth: the top level first,
+    then by path. The label is the path within the package."""
+    found: dict[str, Path] = {}
+    for directory, subdirectories, names in os.walk(folder):
+        subdirectories[:] = sorted(name for name in subdirectories if name not in SKIPPED_FOLDERS)
+        for name in names:
+            path = Path(directory) / name
+            if is_licence_file(name) and path.is_file():
+                found[path.relative_to(folder).as_posix()] = path
     if licence_file:
         path = (folder / licence_file).resolve()
         if not path.is_file():
             raise NoticeError(f'{folder.name}: license-file {licence_file} is missing')
-        found.setdefault(path.name.lower(), path)
-    return [found[name] for name in sorted(found)]
+        # Kept by its own path, even beside another file of the same name.
+        if path not in found.values():
+            found[licence_file.replace(chr(92), '/')] = path
+    order = sorted(found, key=lambda label: (label.count('/'), label.lower()))
+    return [(label, found[label]) for label in order]
 
 
 def attach_texts(packages: list[Package], overrides: dict[str, dict], notices: Path) -> None:
@@ -92,18 +116,13 @@ def attach_texts(packages: list[Package], overrides: dict[str, dict], notices: P
         raise NoticeError('notices/packages.json names packages that do not ship: ' + ', '.join(stale))
     for package in packages:
         files = licence_files(package.folder, package.licence_file)
-        package.texts = [(path.name, _read(path)) for path in files]
+        package.texts = [(label, _read(path)) for label, path in files]
         entry = overrides.get(package.key, {})
         for name in entry.get('files', []):
             path = notices / name
             if not path.is_file():
                 raise NoticeError(f'{package.key}: notices/{name} is missing')
             package.texts.append((f'notices/{name}', _read(path)))
-        for name in entry.get('extra', []):
-            path = package.folder / name
-            if not path.is_file():
-                raise NoticeError(f'{package.key}: {name} is missing from the package')
-            package.texts.append((name, _read(path)))
         if not package.texts:
             raise NoticeError(
                 f'{package.key} ({package.licence}) holds no licence file; add its text to notices/packages.json'

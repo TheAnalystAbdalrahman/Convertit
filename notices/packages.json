@@ -11,11 +11,7 @@
       "files": [
         "libwebp-sys-MIT.txt"
       ],
-      "extra": [
-        "vendor/COPYING",
-        "vendor/PATENTS"
-      ],
-      "source": "The crate and its repository hold no licence file. This is SPDX's MIT text (spdx/license-list-data at cc4fe1ac462bd3ad3c81a07234baf7d9541ee871) with the authors from Cargo.toml. vendor/COPYING and vendor/PATENTS are libwebp's own notices, compiled into convertit.exe."
+      "source": "The crate and its repository hold no licence file of their own. This is SPDX's MIT text (spdx/license-list-data at cc4fe1ac462bd3ad3c81a07234baf7d9541ee871) with the authors from Cargo.toml. libwebp's own vendor/COPYING and vendor/PATENTS are found in the crate and included as well."
     },
     "selectors 0.41.0": {
       "files": [

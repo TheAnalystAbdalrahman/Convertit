@@ -31,19 +31,33 @@ class Fixture(unittest.TestCase):
 
 
 class LicenceFileTests(Fixture):
-    def test_finds_licence_files_by_name_only_at_the_top(self):
+    def test_finds_licence_files_at_any_depth_by_name(self):
         package = self.package('a', files={
-            'LICENSE-MIT': MIT, 'LICENSE-APACHE': APACHE, 'COPYING': 'c', 'NOTICE.md': 'n',
-            'license.txt': 'l', 'licenses.rs': 'not a licence', 'README.md': 'r', 'src/LICENSE': 'nested',
+            'LICENSE-MIT': MIT, 'LICENSE.BSD-3-Clause': 'bsd', 'license-apache-2.0': APACHE, 'COPYING': 'c',
+            'NOTICE.md': 'n', 'license.txt': 'l', 'README.md': 'r', 'licenses.rs': 'code', 'src/license.rs': 'code',
+            'src/unicode_tables/LICENSE-UNICODE': 'unicode', 'vendor/PATENTS': 'p',
+            'node_modules/dep/LICENSE': 'another package', '.git/COPYING': 'not shipped',
         })
-        names = [path.name for path in licence_files(package.folder)]
-        self.assertEqual(names, ['COPYING', 'LICENSE-APACHE', 'LICENSE-MIT', 'license.txt', 'NOTICE.md'])
+        labels = [label for label, _ in licence_files(package.folder)]
+        self.assertEqual(labels, [
+            'COPYING', 'license-apache-2.0', 'LICENSE-MIT', 'LICENSE.BSD-3-Clause', 'license.txt', 'NOTICE.md',
+            'vendor/PATENTS', 'src/unicode_tables/LICENSE-UNICODE',
+        ])
 
     def test_includes_cargo_license_file_and_refuses_a_missing_one(self):
-        package = self.package('a', files={'docs/TERMS': 'terms'})
-        self.assertEqual([p.name for p in licence_files(package.folder, 'docs/TERMS')], ['TERMS'])
+        package = self.package('a', files={'LICENSE': 'top', 'docs/TERMS': 'terms'})
+        self.assertEqual([label for label, _ in licence_files(package.folder, 'docs/TERMS')], ['LICENSE', 'docs/TERMS'])
         with self.assertRaisesRegex(NoticeError, 'license-file gone is missing'):
             licence_files(package.folder, 'gone')
+
+    def test_cargo_license_file_is_kept_beside_one_of_the_same_name(self):
+        package = self.package('a', files={'LICENSE': 'top', 'docs/LICENSE': 'declared'})
+        package.licence_file = 'docs/LICENSE'
+        attach_texts([package], {}, self.notices)
+        self.assertEqual(package.texts, [('LICENSE', 'top'), ('docs/LICENSE', 'declared')])
+        outside = self.package('b', files={'LICENSE': 'top'})
+        (self.root / 'TERMS').write_text('declared', encoding='utf-8')
+        self.assertEqual([label for label, _ in licence_files(outside.folder, '../TERMS')], ['LICENSE', '../TERMS'])
 
 
 class AttachTests(Fixture):
@@ -51,10 +65,9 @@ class AttachTests(Fixture):
         (self.notices / 'MIT-a.txt').write_text(MIT, encoding='utf-8')
         own = self.package('own', files={'LICENSE': 'own text\r\n'})
         bare = self.package('bare', files={'vendor/COPYING': 'vendored'})
-        overrides = {'bare 1.0.0': {'files': ['MIT-a.txt'], 'extra': ['vendor/COPYING']}}
-        attach_texts([own, bare], overrides, self.notices)
+        attach_texts([own, bare], {'bare 1.0.0': {'files': ['MIT-a.txt']}}, self.notices)
         self.assertEqual(own.texts, [('LICENSE', 'own text')])
-        self.assertEqual(bare.texts, [('notices/MIT-a.txt', MIT), ('vendor/COPYING', 'vendored')])
+        self.assertEqual(bare.texts, [('vendor/COPYING', 'vendored'), ('notices/MIT-a.txt', MIT)])
 
     def test_a_package_without_any_licence_text_stops_the_run(self):
         with self.assertRaisesRegex(NoticeError, r'bare 1.0.0 \(MIT\) holds no licence file'):
@@ -65,8 +78,6 @@ class AttachTests(Fixture):
             attach_texts([self.package('a', files={'LICENSE': MIT})], {'gone 2.0.0': {'files': []}}, self.notices)
         with self.assertRaisesRegex(NoticeError, 'notices/none.txt is missing'):
             attach_texts([self.package('b')], {'b 1.0.0': {'files': ['none.txt']}}, self.notices)
-        with self.assertRaisesRegex(NoticeError, 'vendor/X is missing from the package'):
-            attach_texts([self.package('c', files={'LICENSE': MIT})], {'c 1.0.0': {'extra': ['vendor/X']}}, self.notices)
 
 
 class RenderTests(Fixture):
