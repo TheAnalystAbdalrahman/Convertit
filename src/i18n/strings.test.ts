@@ -32,6 +32,7 @@ const MOVED = [
   'rename/RenameWorkspace.tsx',
   'tags/model.ts',
   'tags/TagsPanel.tsx',
+  'main.tsx',
 ];
 
 /** Words a moved file may still hold, by file, because they are not interface text. */
@@ -40,6 +41,8 @@ const KEPT: Record<string, string[]> = {
   'pages/model.ts': ['pages deleted', 'pages extracted'],
   // The name Rust gives each range's PDF, shown as it is.
   'split/ranges.ts': ['${} page ${}.pdf', '${} pages ${}-${}.pdf'],
+  // The product's name, and an error for developers when the page has no root element.
+  'main.tsx': ['Convertit', 'Missing app root'],
 };
 
 /** The interface's source files, by their path under src. */
