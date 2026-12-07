@@ -378,6 +378,10 @@ async fn inspect_inputs(
             count: paths.len(),
             generation,
         });
+        // Each engine is looked up at most once per run, so a missing or damaged one is not
+        // verified again for every file. The next selection tries again.
+        let media = std::cell::OnceCell::new();
+        let pdf = std::cell::OnceCell::new();
         for (index, path) in paths.iter().enumerate() {
             if selection.generation() != Some(generation) {
                 let _ = channel.send(InspectUpdate::Superseded);
@@ -386,8 +390,8 @@ async fn inspect_inputs(
             let update = inspect_one(
                 index,
                 path,
-                &|| app.state::<media_inspect::EngineCache>().get(),
-                &|| app.state::<pdf_engine::PdfEngineCache>().get(),
+                &|| once(&media, || app.state::<media_inspect::EngineCache>().get()),
+                &|| once(&pdf, || app.state::<pdf_engine::PdfEngineCache>().get()),
             );
             let _ = channel.send(update);
         }
@@ -397,6 +401,14 @@ async fn inspect_inputs(
     .await
     .map_err(|_| "The files could not be inspected.".to_string())?
     .map_err(str::to_string)
+}
+
+/// The result `cell` holds, or `get`'s result stored in it: a failure is kept too.
+fn once<T: Clone>(
+    cell: &std::cell::OnceCell<Result<T, String>>,
+    get: impl FnOnce() -> Result<T, String>,
+) -> Result<T, String> {
+    cell.get_or_init(get).clone()
 }
 
 /// Inspects one chosen file. Each engine is fetched only for a file that needs it, so
@@ -426,7 +438,6 @@ fn inspect_one(
             Err(error) => failed(error.to_string()),
         }
     } else if inputs::has_pdf_extension(path) {
-        // The engine is found on the first PDF; a failure is retried on the next one.
         match pdf_engine()
             .and_then(|qpdf| pdf_info::page_count(&qpdf, path).map_err(|e| e.to_string()))
         {
@@ -440,7 +451,7 @@ fn inspect_one(
             Err(error) => failed(error),
         }
     } else {
-        // Likewise for FFmpeg: a missing engine fails only the media files.
+        // A missing FFmpeg fails only the media files.
         match media_engine().and_then(|engine| media_inspect::inspect_file(&engine, path)) {
             Ok(info) => InspectUpdate::File {
                 index,
@@ -1607,6 +1618,48 @@ mod tests {
         assert_eq!(error, "FFmpeg is missing.");
         assert_eq!(media_asked.get(), 1);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_pdf_is_read_with_qpdf_while_ffmpeg_is_missing() {
+        use pdf_info::test_pdf::{self, TempDir};
+        let Some(qpdf) = test_pdf::engine() else {
+            return;
+        };
+        let dir = TempDir::new("inspect");
+        let report = dir.0.join("report.pdf");
+        std::fs::write(&report, test_pdf::build(3, true)).unwrap();
+        let update = inspect_one(
+            0,
+            &report,
+            &|| panic!("a PDF does not need FFmpeg"),
+            &|| Ok(qpdf.clone()),
+        );
+        let InspectUpdate::File {
+            pdf: Some(info),
+            error: None,
+            ..
+        } = update
+        else {
+            panic!("the PDF was not read: {update:?}");
+        };
+        assert_eq!(info.pages, 3);
+    }
+
+    #[test]
+    fn an_engine_lookup_runs_once_per_run_even_when_it_fails() {
+        let cell = std::cell::OnceCell::new();
+        let lookups = std::cell::Cell::new(0);
+        let get = || {
+            lookups.set(lookups.get() + 1);
+            Err::<u8, String>("damaged".into())
+        };
+        for _ in 0..3 {
+            assert_eq!(once(&cell, get), Err("damaged".to_string()));
+        }
+        assert_eq!(lookups.get(), 1);
+        let fresh = std::cell::OnceCell::new();
+        assert_eq!(once(&fresh, || Ok(7u8)), Ok(7));
     }
 
     #[test]
