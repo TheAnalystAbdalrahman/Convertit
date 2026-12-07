@@ -2,7 +2,7 @@ import { assert, test } from 'vitest';
 import type { FileDetail } from './inspection';
 import { advance, blocker, clock, endingText, type JobState, presetLabel, runningText } from './job';
 import { batchStatus, type Row, rowStatus } from './queue';
-import { createI18n, say } from '../i18n/i18n';
+import { createI18n, isolate, say } from '../i18n/i18n';
 import { t } from '../testing/english';
 
 /** Why `blocker` holds the file back, in English. */
@@ -216,7 +216,7 @@ test('state keeps no text, so it reads in whichever language shows it', () => {
   const skipped: Row = { name: 'b.mp4', item: null, state: { stage: 'skipped', reason }, outcome: null };
   assert.strictEqual(rowStatus(skipped, t), 'Skipped: Wait until this file has been read.');
   assert.strictEqual(rowStatus(skipped, arabic), 'تُخطّي: انتظر قراءة هذا الملف.');
-  // Rust's own words stay as they are.
+  // Rust's own words stay as they are, kept in their own direction inside the Arabic.
   const damaged: Row = { ...skipped, state: { stage: 'skipped', reason: 'Damaged.' } };
-  assert.strictEqual(rowStatus(damaged, arabic), 'تُخطّي: Damaged.');
+  assert.strictEqual(rowStatus(damaged, arabic), `تُخطّي: ${isolate('Damaged.')}`);
 });
