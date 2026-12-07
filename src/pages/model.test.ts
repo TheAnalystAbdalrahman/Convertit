@@ -70,6 +70,17 @@ test('the new PDF is named as Rust names it', () => {
   assert.equal(outputName('report.pdf', 'rotate'), 'report rotated.pdf');
   assert.equal(outputName('scan.final.PDF', 'delete'), 'scan.final pages deleted.pdf');
   assert.equal(outputName('notes', 'extract'), 'notes pages extracted.pdf');
+  // Dots and spaces that would end the stem go, as Rust drops them.
+  assert.equal(outputName('report..pdf', 'rotate'), 'report rotated.pdf');
+  assert.equal(outputName('draft . .pdf', 'delete'), 'draft pages deleted.pdf');
+  // A long stem is shortened so the name stays within 247 UTF-16 units, the label kept whole.
+  const long = outputName(`${'a'.repeat(300)}.pdf`, 'rotate');
+  assert.equal(long, `${'a'.repeat(247 - ' rotated.pdf'.length)} rotated.pdf`);
+  assert.equal(long.length, 247);
+  // A character outside the BMP counts as two units and is never split.
+  assert.equal(outputName(`${'a'.repeat(234)}\u{1F600}b.pdf`, 'rotate'), `${'a'.repeat(234)} rotated.pdf`);
+  // The stem is cut first, then any dot or space now ending it goes.
+  assert.equal(outputName(`${'a'.repeat(233)}. b.pdf`, 'rotate'), `${'a'.repeat(233)} rotated.pdf`);
 });
 
 test('a change reads as it runs, then says how it ended', () => {

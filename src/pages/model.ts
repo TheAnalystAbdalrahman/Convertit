@@ -77,11 +77,24 @@ export function planPages(action: PageAction, text: string, pages: number): { pa
   return left === 0 ? { error: 'A PDF needs at least one page, so not every page can be deleted.' } : { pages: left };
 }
 
-/** The new PDF's name as Rust gives it, unless a file of that name is already there. */
+/** Longest file-name component NTFS accepts, in UTF-16 code units, less the 8 Rust keeps
+ * for anything its output planner adds, as in Rust's `named_part`. */
+const NAME_BUDGET = 255 - 8;
+
+/** The new PDF's name as Rust gives it, unless a file of that name is already there: a
+ * long stem is shortened so the name fits, and dots and spaces that would end it go. */
 export function outputName(name: string, action: PageAction): string {
-  const stem = name.replace(/\.[^.]*$/, '');
+  // Rust's `file_stem`: a leading dot does not start an extension.
+  const dot = name.lastIndexOf('.');
+  const stem = dot > 0 ? name.slice(0, dot) : name;
   const label = action === 'rotate' ? 'rotated' : action === 'delete' ? 'pages deleted' : 'pages extracted';
-  return `${stem} ${label}.pdf`;
+  const tail = ` ${label}.pdf`;
+  let kept = '';
+  for (const char of stem) {
+    if (kept.length + char.length > NAME_BUDGET - tail.length) break;
+    kept += char;
+  }
+  return `${kept.replace(/[. ]+$/, '')}${tail}`;
 }
 
 export type PagesState =
