@@ -22,6 +22,9 @@ import time
 from pathlib import Path
 
 WAIT = 90
+# How long Convertit keeps running once WebView2's folder is there, for what it writes once the
+# page has loaded.
+SETTLE = 5
 # Where Windows itself records programs that ran; Convertit does not write there.
 WINDOWS_RECORDS = (
     'software\\microsoft\\windows nt\\currentversion\\appcompatflags',
@@ -74,6 +77,22 @@ def registry_mentions(word: str = 'convertit') -> set[str]:
     return found
 
 
+def watch(app: subprocess.Popen, marker: Path, wait: float = WAIT, settle: float = SETTLE) -> list[str]:
+    """Waits up to `wait` seconds for WebView2's folder `marker`, then `settle` seconds more, and
+    gives the problems: no folder, or `app` ending by itself at any point. `app` is left running."""
+    deadline = time.monotonic() + wait
+    while not marker.is_dir() and app.poll() is None and time.monotonic() < deadline:
+        time.sleep(0.25)
+    if app.poll() is None and not marker.is_dir():
+        return [f'WebView2 made no folder in {marker.parent} within {wait} s']
+    end = time.monotonic() + settle
+    while app.poll() is None and time.monotonic() < end:
+        time.sleep(0.25)
+    if app.poll() is not None:
+        return [f'convertit.exe ended by itself, with exit code {app.returncode}']
+    return []
+
+
 def smoke(folder: Path) -> list[str]:
     """The problems found; empty if the portable copy ran as it should."""
     exe = folder / 'convertit.exe'
@@ -83,17 +102,8 @@ def smoke(folder: Path) -> list[str]:
     # Without the test overrides CI sets, such as CONVERTIT_ENGINE_DIR, as on a user's PC.
     env = {name: value for name, value in os.environ.items() if not name.upper().startswith('CONVERTIT_')}
     app = subprocess.Popen([str(exe)], cwd=os.environ.get('RUNNER_TEMP', folder.anchor), env=env)
-    problems = []
     try:
-        deadline = time.monotonic() + WAIT
-        while not marker.is_dir() and app.poll() is None and time.monotonic() < deadline:
-            time.sleep(1)
-        if app.poll() is not None:
-            problems.append(f'convertit.exe exited with {app.returncode} before its window opened')
-        elif not marker.is_dir():
-            problems.append(f'WebView2 made no folder in {marker.parent} within {WAIT} s')
-        # A few more seconds, to catch what it writes once the page has loaded.
-        time.sleep(5)
+        problems = watch(app, marker)
     finally:
         app.kill()
         app.wait()

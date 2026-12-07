@@ -189,6 +189,8 @@ jobs:
           python -m unittest discover -s scripts -p 'test_smoke_portable.py'
           out="$RUNNER_TEMP/portable"
           zip="$(python -I scripts/make_portable.py "$out")"
+          # Python on Windows ends the line with CRLF, and not every bash drops the CR in $(...).
+          zip="${zip%$'\r'}"
           dir="$(cygpath -w "$RUNNER_TEMP")\\Ü 音 portable"
           python -I -c 'import sys, zipfile; zipfile.ZipFile(sys.argv[1]).extractall(sys.argv[2])' "$zip" "$dir"
           python -I scripts/check_install.py --portable "$dir\\Convertit"
