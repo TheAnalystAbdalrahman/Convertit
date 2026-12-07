@@ -74,7 +74,7 @@ FFmpeg is configured with `--disable-everything`, then only these are enabled:
 | Parsers | `aac`, `ac3` (also E-AC-3), `mpegaudio`, `h264`, `hevc`, `mpeg4video`, `vp9`, `av1`, `opus`, `flac`, `vorbis` | Stream details and copying. |
 | Bitstream filters | `aac_adtstoasc`, `h264_mp4toannexb`, `hevc_mp4toannexb`, `extract_extradata`, `vp9_superframe` | Stream copy between containers. |
 | Encoders | `libmp3lame`, `aac`, `pcm_s16le`, `flac`, `mpeg4` | MP3 and M4A outputs; `flac` and `mpeg4` only make test fixtures. |
-| Filters | `abuffer`, `abuffersink`, `buffer`, `buffersink`, `aresample`, `aformat`, `anull`, `null`, `format`, `scale`, `atrim`, `trim`, `asetpts`, `setpts`, and the sources `sine`, `aevalsrc`, `anoisesrc`, `testsrc`, `testsrc2`, `color` | Conversions and cuts FFmpeg sets up itself; the sources make test fixtures. |
+| Filters | `aresample`, `aformat`, `anull`, `null`, `format`, `scale`, `atrim`, `trim`, `asetpts`, `setpts`, and the sources `sine`, `aevalsrc`, `anoisesrc`, `testsrc`, `testsrc2`, `color` | Conversions and cuts FFmpeg sets up itself; the sources make test fixtures. The buffer sources and sinks every filter graph uses are always built, so they are not named. |
 
 Two tests encode transparent VP9 with `libvpx-vp9`, to check that WebM's `alpha_mode` tag is read. That encoder would add libvpx, with its own source and notices, only for a test. Instead, those two clips become small committed fixtures, made by a script with the development engine, and the test reads them; the shipped engine only decodes VP9.
 
