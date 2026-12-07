@@ -429,6 +429,23 @@ fn information(picture: &Picture) -> Result<PictureInformation, WriteError> {
     if data.starts_with(b"\x89PNG") && data.get(25) == Some(&4) {
         info.color_depth = u32::from(data[24]) * 2;
     }
+    // lofty reads the header of baseline and progressive JPEGs only, and declares nothing
+    // for others, such as extended sequential ones; the image decoder reads them all.
+    if info.width == 0 || info.height == 0 {
+        use image::ImageDecoder;
+        let decoder = image::ImageReader::new(std::io::Cursor::new(data))
+            .with_guessed_format()
+            .ok()
+            .and_then(|reader| reader.into_decoder().ok())
+            .ok_or(WriteError::NotWritten)?;
+        let (width, height) = decoder.dimensions();
+        info = PictureInformation {
+            width,
+            height,
+            color_depth: u32::from(decoder.color_type().bits_per_pixel()),
+            num_colors: 0,
+        };
+    }
     Ok(info)
 }
 

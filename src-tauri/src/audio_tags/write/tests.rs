@@ -1422,6 +1422,22 @@ fn a_cover_of_more_than_100_megapixels_is_refused() {
     assert_eq!(fs::read(&path).unwrap(), bytes);
 }
 
+/// `jpeg`, a baseline JPEG, with its frame marked as extended sequential instead: the same
+/// image, whose header says SOF1 where it said SOF0.
+fn as_sof1(jpeg: &[u8]) -> Vec<u8> {
+    let mut bytes = jpeg.to_vec();
+    // After the start of image, each segment is a marker and a big-endian length.
+    let mut at = 2;
+    loop {
+        assert_eq!(bytes[at], 0xFF, "a JPEG segment starts at {at}");
+        if bytes[at + 1] == 0xC0 {
+            bytes[at + 1] = 0xC1;
+            return bytes;
+        }
+        at += 2 + usize::from(u16::from_be_bytes([bytes[at + 2], bytes[at + 3]]));
+    }
+}
+
 /// FLAC and Vorbis comments declare a new cover's size and colour depth, two channels
 /// for grey with alpha.
 #[test]
@@ -1434,10 +1450,14 @@ fn a_new_cover_declares_its_size_and_depth() {
     image::RgbaImage::new(6, 2).save(&rgba).unwrap();
     let rgb = dir.0.join("rgb.jpg");
     image::RgbImage::new(7, 4).save(&rgb).unwrap();
+    // The same JPEG marked as extended sequential (SOF1), whose header lofty does not read.
+    let extended = dir.0.join("extended.jpg");
+    fs::write(&extended, as_sof1(&fs::read(&rgb).unwrap())).unwrap();
     for (image, size, depth) in [
         (&grey_alpha, (5, 3), 16),
         (&rgba, (6, 2), 32),
         (&rgb, (7, 4), 24),
+        (&extended, (7, 4), 24),
     ] {
         let path = copy(&dir, "tone.flac", "song.flac");
         edit(&path, AudioFormat::Flac, &cover(image)).unwrap();
