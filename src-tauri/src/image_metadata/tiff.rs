@@ -52,19 +52,20 @@ pub struct ExifFacts {
 /// Reads the facts the tool shows from EXIF `data`, which starts with the TIFF header
 /// (`II*\0` or `MM\0*`). Parts that cannot be read, other than IFD0, are left out.
 ///
-/// Only the first EXIF and GPS directory IFD0 points to is read, so that the work stays
-/// bounded however many pointers hostile data repeats; a second GPS pointer counts as
-/// location, unread.
+/// Only the first EXIF and GPS directory IFD0 points to, and the first value of each text
+/// tag, are read, so that the work stays bounded however often hostile data repeats them;
+/// a second GPS pointer counts as location, unread.
 pub fn read(data: &[u8]) -> Result<ExifFacts, Damaged> {
     let tiff = Tiff::new(data)?;
     let ifd0 = tiff.first().ok_or(Damaged)?;
     let mut facts = ExifFacts::default();
+    // Each text tag's first value, once it has been read.
     let (mut make, mut model) = (None, None);
     let (mut exif_read, mut gps_read) = (false, false);
     for entry in tiff.entries(&ifd0) {
         match entry.tag {
-            MAKE => make = tiff.text(entry),
-            MODEL => model = tiff.text(entry),
+            MAKE if make.is_none() => make = Some(tiff.text(entry)),
+            MODEL if model.is_none() => model = Some(tiff.text(entry)),
             ORIENTATION => {
                 facts.orientation = tiff
                     .number(entry)
@@ -73,15 +74,17 @@ pub fn read(data: &[u8]) -> Result<ExifFacts, Damaged> {
             }
             EXIF_IFD if !exif_read => {
                 exif_read = true;
-                let mut digitized = None;
+                let (mut taken, mut digitized) = (None, None);
                 for inner in tiff.pointed(entry).iter().flat_map(|ifd| tiff.entries(ifd)) {
                     match inner.tag {
-                        DATE_TAKEN => facts.taken = tiff.text(inner),
-                        DATE_DIGITIZED => digitized = tiff.text(inner),
+                        DATE_TAKEN if taken.is_none() => taken = Some(tiff.text(inner)),
+                        DATE_DIGITIZED if digitized.is_none() => {
+                            digitized = Some(tiff.text(inner));
+                        }
                         _ => {}
                     }
                 }
-                facts.taken = facts.taken.take().or(digitized);
+                facts.taken = taken.flatten().or(digitized.flatten());
             }
             GPS_IFD => {
                 facts.location |= gps_read
@@ -93,7 +96,7 @@ pub fn read(data: &[u8]) -> Result<ExifFacts, Damaged> {
             _ => {}
         }
     }
-    facts.camera = match (make, model) {
+    facts.camera = match (make.flatten(), model.flatten()) {
         (Some(make), Some(model)) if model.to_lowercase().starts_with(&make.to_lowercase()) => {
             Some(model)
         }
@@ -415,28 +418,28 @@ impl<'a> Tiff<'a> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use proptest::prelude::*;
 
     /// Lays out TIFF data in either byte order, children before the directories that
     /// point to them.
-    struct Writer {
+    pub(crate) struct Writer {
         big_endian: bool,
-        data: Vec<u8>,
+        pub(crate) data: Vec<u8>,
     }
 
-    type Field = (u16, u16, u32, Vec<u8>);
+    pub(crate) type Field = (u16, u16, u32, Vec<u8>);
 
     impl Writer {
-        fn new(big_endian: bool) -> Self {
+        pub(crate) fn new(big_endian: bool) -> Self {
             let header = if big_endian { b"MM\0*" } else { b"II*\0" };
             let mut data = header.to_vec();
             data.extend_from_slice(&[0; 4]);
             Self { big_endian, data }
         }
 
-        fn u16(&self, value: u16) -> Vec<u8> {
+        pub(crate) fn u16(&self, value: u16) -> Vec<u8> {
             if self.big_endian {
                 value.to_be_bytes().to_vec()
             } else {
@@ -444,7 +447,7 @@ mod tests {
             }
         }
 
-        fn u32(&self, value: u32) -> Vec<u8> {
+        pub(crate) fn u32(&self, value: u32) -> Vec<u8> {
             if self.big_endian {
                 value.to_be_bytes().to_vec()
             } else {
@@ -452,14 +455,14 @@ mod tests {
             }
         }
 
-        fn raw(&mut self, bytes: &[u8]) -> u32 {
+        pub(crate) fn raw(&mut self, bytes: &[u8]) -> u32 {
             let at = self.data.len() as u32;
             self.data.extend_from_slice(bytes);
             at
         }
 
         /// Appends a directory, with values over four bytes right after it.
-        fn ifd(&mut self, fields: &[Field], next: u32) -> u32 {
+        pub(crate) fn ifd(&mut self, fields: &[Field], next: u32) -> u32 {
             let at = self.data.len();
             let mut later = at + 2 + 12 * fields.len() + 4;
             let mut table = self.u16(fields.len() as u16);
@@ -484,7 +487,7 @@ mod tests {
             at as u32
         }
 
-        fn finish(mut self, ifd0: u32) -> Vec<u8> {
+        pub(crate) fn finish(mut self, ifd0: u32) -> Vec<u8> {
             let offset = self.u32(ifd0);
             self.data[4..8].copy_from_slice(&offset);
             self.data
@@ -496,13 +499,17 @@ mod tests {
     }
 
     /// The latitude the phone fixtures record, 41° 12.34′, as it is stored.
-    fn latitude(big_endian: bool) -> Vec<u8> {
+    pub(crate) fn latitude(big_endian: bool) -> Vec<u8> {
         rationals(&Writer::new(big_endian), &[41, 1, 1234, 100, 0, 1])
     }
 
     /// EXIF like a phone writes it: IFD0 with the camera, orientation 6 and pointers to
     /// an EXIF directory with the date and a GPS directory, then IFD1 for `thumbnail`.
-    fn phone(big_endian: bool, gps: Option<Vec<Field>>, thumbnail: Option<&[u8]>) -> Vec<u8> {
+    pub(crate) fn phone(
+        big_endian: bool,
+        gps: Option<Vec<Field>>,
+        thumbnail: Option<&[u8]>,
+    ) -> Vec<u8> {
         let mut writer = Writer::new(big_endian);
         let date = b"2024:05:01 12:30:00\0".to_vec();
         let exif = writer.ifd(&[(DATE_TAKEN, 2, 20, date)], 0);
@@ -529,7 +536,7 @@ mod tests {
         writer.finish(ifd0)
     }
 
-    fn located(big_endian: bool) -> Vec<Field> {
+    pub(crate) fn located(big_endian: bool) -> Vec<Field> {
         let writer = Writer::new(big_endian);
         vec![
             (GPS_VERSION, 1, 4, vec![2, 3, 0, 0]),
@@ -540,7 +547,7 @@ mod tests {
         ]
     }
 
-    const THUMBNAIL: &[u8] = b"\xFF\xD8 stands in for a small JPEG \xFF\xD9";
+    pub(crate) const THUMBNAIL: &[u8] = b"\xFF\xD8 stands in for a small JPEG \xFF\xD9";
 
     /// The tags an independent EXIF reader finds.
     fn independent(data: &[u8]) -> Vec<exif::Tag> {
@@ -809,6 +816,17 @@ mod tests {
         assert_eq!(writer.raw(&vec![b'A'; 1 << 20]), text);
         let data = writer.finish(ifd0);
         assert_eq!(read(&data).unwrap().camera, Some("A".repeat(MAX_TEXT)));
+    }
+
+    #[test]
+    fn only_the_first_value_of_a_text_tag_is_read() {
+        let mut writer = Writer::new(false);
+        let fields = [
+            (MAKE, 2, 1, b"\0".to_vec()),
+            (MAKE, 2, 6, b"Canon\0".to_vec()),
+        ];
+        let ifd0 = writer.ifd(&fields, 0);
+        assert_eq!(read(&writer.finish(ifd0)).unwrap().camera, None);
     }
 
     #[test]
