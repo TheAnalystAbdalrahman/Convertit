@@ -107,6 +107,8 @@ def run_ffmpeg(engine: Path, lock: dict) -> list[str]:
             capture_output=True, text=True, timeout=TIMEOUT,
         )
         try:
+            if probe.returncode != 0:
+                raise ValueError(probe.returncode)
             info = json.loads(probe.stdout)
             stream, duration = info['streams'][0], float(info['format']['duration'])
         except (ValueError, KeyError, IndexError):
