@@ -113,7 +113,8 @@ jobs:
       - name: Create the prerelease
         # It holds the engine, its checksum, the exact sources and recipe (the LGPL source
         # offer) and the licence texts. gh would attach to a tag that already exists, which may
-        # name another commit, so an existing tag stops it.
+        # name another commit, so the tag is created first at this commit: GitHub refuses a ref
+        # that exists, and any other failure stops the job too.
         env:
           GH_TOKEN: ${{ github.token }}
           BUILD: ${{ inputs.build }}
@@ -123,10 +124,10 @@ jobs:
           version=$(sed -n 's/^FFmpeg \([0-9.]*\) .*/\1/p' BUILD-INFO.txt)
           tag="engine-ffmpeg-$version-$BUILD"
           [ "$zip" = "convertit-ffmpeg-$version-$BUILD-win64.zip" ] || { echo "::error::$zip does not match $tag"; exit 1; }
-          if gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$tag" --silent 2>/dev/null; then
-            echo "::error::tag $tag already exists; run again with the next build number"
+          gh api "repos/$GITHUB_REPOSITORY/git/refs" -f "ref=refs/tags/$tag" -f "sha=$GITHUB_SHA" --silent || {
+            echo "::error::could not create tag $tag at $GITHUB_SHA; if it already exists, run again with the next build number"
             exit 1
-          fi
+          }
           sha256sum "$zip" > "$zip.sha256"
           {
             echo "Convertit's FFmpeg engine: FFmpeg $version with LAME, LGPL-2.1-or-later, built from source with no network code."
@@ -138,7 +139,7 @@ jobs:
             cat BUILD-INFO.txt
             echo '```'
           } > notes.md
-          gh release create "$tag" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --prerelease \
+          gh release create "$tag" --repo "$GITHUB_REPOSITORY" --verify-tag --prerelease \
             --title "FFmpeg engine $version (build $BUILD)" --notes-file notes.md \
             "$zip" "$zip.sha256" BUILD-INFO.txt sources/*.tar.* sources/build_ffmpeg.sh sources/ffmpeg_notices.py \
             sources/ffmpeg-release-key.asc licences/*
