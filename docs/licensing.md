@@ -112,4 +112,6 @@ A Windows release, and every installer built for it, must include:
 4. The extra notices for native code inside crates, listed under "Native code" above.
 5. For each engine: its licence and notice texts, its exact version and checksum, and its source offer, as its section above requires.
 
+`scripts/third_party_notices.py` writes items 2 to 4 into `src-tauri/generated/THIRD-PARTY-NOTICES.txt`, and the installer ships it as `THIRD-PARTY-NOTICES.txt` next to `LICENSE.txt`. It copies each package's own licence files. The few packages that hold none take theirs from `notices/packages.json`, keyed by name and version, which records where each text came from and also adds libwebp's `COPYING` and `PATENTS`. A package with no licence text stops it, and CI runs it on every change. Not in it yet: the WebView2 SDK's licence (item 4, for `webview2-com-sys`) and the engines' notices (item 5).
+
 Before tagging a release, run `python scripts/licence_inventory.py --check` on the release commit and confirm that every engine section above names the exact build being shipped. The beta (#28, #29) and 1.0 (#34) release issues depend on this.

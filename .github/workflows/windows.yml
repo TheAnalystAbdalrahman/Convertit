@@ -86,6 +86,13 @@ jobs:
       - name: Install npm dependencies
         run: npm ci
 
+      - name: Write the third-party notices
+        # See docs/licensing.md section 5. Fails if a shipped crate or npm package has no licence text,
+        # so a dependency update cannot drop one from the installer unnoticed.
+        run: |
+          python -m unittest discover -s scripts -p 'test_third_party_notices.py'
+          python -I scripts/third_party_notices.py
+
       - name: Run frontend unit tests
         run: npm test
 

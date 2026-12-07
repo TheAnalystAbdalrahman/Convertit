@@ -5,7 +5,8 @@
     "targets": ["nsis"],
     "resources": {
       "engines/pdf-engine/*": "pdf-engine/",
-      "../LICENSE": "LICENSE.txt"
+      "../LICENSE": "LICENSE.txt",
+      "generated/THIRD-PARTY-NOTICES.txt": "THIRD-PARTY-NOTICES.txt"
     },
     "windows": {
       "webviewInstallMode": { "type": "embedBootstrapper", "silent": true },
