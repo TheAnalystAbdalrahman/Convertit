@@ -5,7 +5,13 @@ import { createRoot } from 'react-dom/client';
 import { CompressPanel } from './compress/CompressPanel';
 import { ConvertPanel } from './convert/ConvertPanel';
 import { JobHistory } from './convert/JobHistory';
-import { describeDetail, detailOf, type FileDetail, type InspectUpdate } from './convert/inspection';
+import {
+  describeDetail,
+  detailOf,
+  inspectionSummary,
+  type FileDetail,
+  type InspectUpdate,
+} from './convert/inspection';
 import { MergePanel } from './merge/MergePanel';
 import { RenameWorkspace } from './rename/RenameWorkspace';
 import { SplitPanel } from './split/SplitPanel';
@@ -129,8 +135,9 @@ function InputPicker({
   const [generation, setGeneration] = useState<number | null>(null);
   const inspectRun = useRef(0);
 
-  /** Reads selection `selected` with FFprobe. Updates from an older run are ignored, and
-   * Rust refuses the run if another selection was committed first. */
+  /** Reads selection `selected`: media with FFprobe, images and PDFs without it. Updates
+   * from an older run are ignored, and Rust refuses the run if another selection was
+   * committed first. */
   function inspect(count: number, selected: number) {
     const run = ++inspectRun.current;
     setSelection(run);
@@ -144,11 +151,6 @@ function InputPicker({
     const channel = new Channel<InspectUpdate>((update) => {
       if (run !== inspectRun.current) return;
       switch (update.kind) {
-        case 'engineUnavailable':
-          setInspectStatus(`Files could not be read. ${update.message}`);
-          setReading(false);
-          setUnreadable(update.message);
-          break;
         case 'file': {
           read += 1;
           const detail: FileDetail = detailOf(update);
@@ -163,11 +165,7 @@ function InputPicker({
         }
         case 'done':
           setReading(false);
-          setInspectStatus(
-            failed
-              ? `Read ${countLabel(count)}. ${failed} could not be read; the others are ready.`
-              : `Read ${countLabel(count)}.`,
-          );
+          setInspectStatus(inspectionSummary(count, failed));
           break;
         case 'started':
           setGeneration(update.generation);

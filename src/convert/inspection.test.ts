@@ -7,6 +7,7 @@ import {
   describePdf,
   detailOf,
   formatDuration,
+  inspectionSummary,
 } from './inspection';
 
 test('durations read as m:ss or h:mm:ss', () => {
@@ -69,4 +70,12 @@ test('PDFs read as their page count, noting a repair', () => {
   assert.strictEqual(describeDetail({ pdf }), 'PDF · 20,000 pages');
   assert.strictEqual(describePdf({ pages: 1, repaired: false }), 'PDF · 1 page');
   assert.strictEqual(describePdf({ pages: 2, repaired: true }), 'PDF · 2 pages · damaged, but readable');
+});
+
+test('the summary after reading says how many files failed, and never calls none ready', () => {
+  assert.strictEqual(inspectionSummary(3, 0), 'Read 3 files.');
+  assert.strictEqual(inspectionSummary(1, 0), 'Read 1 file.');
+  assert.strictEqual(inspectionSummary(3, 1), 'Read 3 files. 1 could not be read; the others are ready.');
+  assert.strictEqual(inspectionSummary(1000, 1000), 'None of the 1000 files could be read.');
+  assert.strictEqual(inspectionSummary(1, 1), 'The file could not be read.');
 });
