@@ -5,7 +5,7 @@ import { applyEvent, type BatchEvent, type BatchItem, isActive, type Row } from 
 import { VirtualList } from '../convert/VirtualList';
 import { StatusLine } from '../StatusLine';
 import { compressBlocker, compressRowStatus, compressStatus, type Sizes } from './model';
-import { say, useI18n } from '../i18n/i18n';
+import { type Message, say, useI18n } from '../i18n/i18n';
 
 const ROW_HEIGHT = 64;
 const LIST_HEIGHT = ROW_HEIGHT * 6;
@@ -20,7 +20,8 @@ interface Run {
   selection: number;
 }
 
-function errorText(error: unknown, fallback: string) {
+/** Rust's own words for a failure, or `fallback` when it gave none. */
+function errorText(error: unknown, fallback: Message): string | Message {
   return typeof error === 'string' ? error : fallback;
 }
 
@@ -73,7 +74,8 @@ export function CompressPanel({
   const [batch, setBatch] = useState<Run | null>(null);
   const [cancelling, setCancelling] = useState(false);
   const [stopping, setStopping] = useState<ReadonlySet<number>>(new Set());
-  const [notice, setNotice] = useState('');
+  // Rust's words, or a message written in the language shown.
+  const [notice, setNotice] = useState<string | Message>('');
   const run = useRef(0);
   // The run whose start_batch has not answered yet. A Cancel then waits for it, because
   // Rust claims the batch only when that call runs.
@@ -138,7 +140,7 @@ export function CompressPanel({
     } catch (error) {
       if (current !== run.current) return;
       setBatch(null);
-      setNotice(errorText(error, 'Compressing could not start.'));
+      setNotice(errorText(error, { key: 'compress.startFailed' }));
       return;
     } finally {
       // An older run answering late must not clear a newer run's pending start.
@@ -154,7 +156,7 @@ export function CompressPanel({
     } catch (error) {
       if (current !== run.current) return;
       setCancelling(false);
-      setNotice(errorText(error, 'Compressing could not be cancelled.'));
+      setNotice(errorText(error, { key: 'compress.cancelFailed' }));
     }
   }
 
@@ -171,7 +173,7 @@ export function CompressPanel({
     try {
       await invoke<boolean>('cancel_batch_item', { job: batch.job, item });
     } catch (error) {
-      setNotice(errorText(error, 'The file could not be cancelled.'));
+      setNotice(errorText(error, { key: 'compress.fileCancelFailed' }));
     }
   }
 
@@ -181,7 +183,7 @@ export function CompressPanel({
     try {
       await invoke('show_batch_output', { job: batch.job, item });
     } catch (error) {
-      setNotice(errorText(error, 'The folder could not be opened.'));
+      setNotice(errorText(error, { key: 'convert.folderFailed' }));
     }
   }
 
@@ -197,9 +199,9 @@ export function CompressPanel({
     const item = batch ? row.item : null;
     const text =
       item !== null && stopping.has(item) && isActive(row)
-        ? 'Cancelling…'
+        ? t('convert.cancelling')
         : !batch && row.state.stage === 'waiting'
-          ? 'Will be compressed'
+          ? t('compress.willCompress')
           : compressRowStatus(row, sizes.get(at), t);
     return (
       <div className="queue-row" data-outcome={row.outcome ?? undefined}>
@@ -214,20 +216,20 @@ export function CompressPanel({
             type="button"
             className="btn btn-quiet"
             disabled={batch?.job == null || stopping.has(item) || cancelling}
-            aria-label={`Cancel ${row.name}`}
+            aria-label={t('convert.cancelNamed', { name: row.name })}
             onClick={() => void cancelItem(item)}
           >
-            Cancel
+            {t('convert.cancel')}
           </button>
         )}
         {item !== null && row.outcome === 'converted' && (
           <button
             type="button"
             className="btn btn-quiet"
-            aria-label={`Show ${row.name} in folder`}
+            aria-label={t('convert.showNamed', { name: row.name })}
             onClick={() => void showOutput(item)}
           >
-            Show in folder
+            {t('convert.showInFolder')}
           </button>
         )}
       </div>
@@ -236,12 +238,8 @@ export function CompressPanel({
 
   return (
     <section className="convert-panel" aria-labelledby={`${id}-title`}>
-      <h3 id={`${id}-title`}>Compress</h3>
-      <p className="hint">
-        PDFs are made smaller without changing what their pages show: images and fonts are kept as they are, and the
-        file around them is packed tighter. A smaller copy is saved next to each PDF, such as report optimized.pdf.
-        Signed, encrypted and damaged PDFs, and any that would not get smaller, are left as they are.
-      </p>
+      <h3 id={`${id}-title`}>{t('compress.title')}</h3>
+      <p className="hint">{t('compress.about')}</p>
       {single && (
         <p className="split-file">
           <span className="file-name">{single.name}</span>
@@ -251,7 +249,7 @@ export function CompressPanel({
       <div className="row">
         {running ? (
           <button type="button" className="btn" disabled={cancelling} onClick={cancelAll}>
-            {cancelling ? 'Cancelling…' : batch.rows.length > 1 ? 'Cancel all' : 'Cancel'}
+            {t(cancelling ? 'convert.cancelling' : batch.rows.length > 1 ? 'convert.cancelAll' : 'convert.cancel')}
           </button>
         ) : (
           <button
@@ -260,17 +258,17 @@ export function CompressPanel({
             disabled={!desktop || ready === 0 || generation === null}
             onClick={() => void start()}
           >
-            Compress
+            {t('compress.start')}
           </button>
         )}
         {!running && !batch && single?.state.stage === 'skipped' && <p className="hint">{say(single.state.reason, t)}</p>}
         {!running && !batch && names.length > 1 && (
           <p className="hint">
             {ready === 0
-              ? 'None of these files can be compressed.'
+              ? t('compress.noneCompressible')
               : skipped > 0
-                ? `${ready} of ${names.length} files will be compressed. The rest are skipped, with the reason shown.`
-                : `All ${names.length} files will be compressed.`}
+                ? t('compress.someCompressible', { ready, count: names.length })
+                : t('compress.allCompressible', { count: names.length })}
           </p>
         )}
       </div>
@@ -278,7 +276,7 @@ export function CompressPanel({
       <StatusLine
         className="job-status"
         ok={batch?.done && single?.outcome ? single.outcome !== 'failed' && single.outcome !== 'cancelled' : undefined}
-        text={batch ? (running && cancelling ? 'Cancelling…' : compressStatus(batch.rows, batch.done, sizes, t)) : ''}
+        text={batch ? (running && cancelling ? t('convert.cancelling') : compressStatus(batch.rows, batch.done, sizes, t)) : ''}
         urgent={!running || cancelling}
       />
       {rows.length > 1 && (
@@ -286,17 +284,17 @@ export function CompressPanel({
           count={rows.length}
           rowHeight={ROW_HEIGHT}
           height={LIST_HEIGHT}
-          label={batch ? 'Compress queue' : 'Files to compress'}
+          label={t(batch ? 'compress.queue' : 'compress.toCompress')}
           renderRow={renderRow}
         />
       )}
       {single?.outcome === 'converted' && single.item !== null && (
         <button type="button" className="btn btn-quiet" onClick={() => void showOutput(0)}>
-          Show in folder
+          {t('convert.showInFolder')}
         </button>
       )}
       <p role="alert" className="warning" hidden={!notice}>
-        {notice}
+        {say(notice, t)}
       </p>
     </section>
   );

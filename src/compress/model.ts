@@ -25,18 +25,18 @@ export function sizeText(bytes: number): string {
 }
 
 /** Such as "1.2 MB to 900 KB, 27% smaller". */
-export function savingText({ before, after }: Sizes): string {
+export function savingText({ before, after }: Sizes, t: Translate): string {
   const percent = before > 0 ? Math.floor(((before - after) * 100) / before) : 0;
-  const saving = percent >= 1 ? `${percent}% smaller` : 'slightly smaller';
-  return `${sizeText(before)} to ${sizeText(after)}, ${saving}`;
+  const smaller = percent >= 1 ? t('compress.percentSmaller', { percent }) : t('compress.slightlySmaller');
+  return t('compress.saving', { before: sizeText(before), after: sizeText(after), smaller });
 }
 
 /** Why a chosen file cannot be compressed, or `null` when it can. */
 export function compressBlocker(detail: FileDetail | undefined): string | Message | null {
-  if (!detail) return 'Wait until this file has been read.';
+  if (!detail) return { key: 'compress.notRead' };
   if ('error' in detail) return detail.error;
   if ('pdf' in detail) return null;
-  return 'Only PDFs can be compressed so far.';
+  return { key: 'compress.onlyPdf' };
 }
 
 /** A row's status. A smaller copy says how much it saved, such as "Saved report
@@ -45,17 +45,15 @@ export function compressRowStatus(row: Row, sizes: Sizes | undefined, t: Transla
   const { state } = row;
   switch (state.stage) {
     case 'converting':
-      return 'Compressing…';
+      return t('compress.compressing');
     case 'ended':
-      if (row.outcome === 'converted' && state.saved && sizes) return `Saved ${state.saved}: ${savingText(sizes)}.`;
+      if (row.outcome === 'converted' && state.saved && sizes) {
+        return t('compress.saved', { name: state.saved, saving: savingText(sizes, t) });
+      }
       return rowStatus(row, t);
     default:
       return rowStatus(row, t);
   }
-}
-
-function plural(count: number, one: string, many = `${one}s`) {
-  return `${count} ${count === 1 ? one : many}`;
 }
 
 /** The status line: progress while files are compressed, then what happened to them. */
@@ -68,18 +66,18 @@ export function compressStatus(
   if (rows.length === 1 && rows[0].state.stage !== 'skipped') {
     const [row] = rows;
     if (row.state.stage === 'ended') return compressRowStatus(row, sizes.get(0), t);
-    return `Compressing ${row.name}…`;
+    return t('compress.compressingNamed', { name: row.name });
   }
   const items = rows.filter((row) => row.state.stage !== 'skipped');
   const count = (outcome: Row['outcome']) => items.filter((row) => row.outcome === outcome).length;
-  if (!done) return `Compressing ${plural(items.length, 'file')}: ${items.length - count(null)} done.`;
-  const parts = [`${count('converted')} smaller`];
-  if (count('kept')) parts.push(`${count('kept')} left as ${count('kept') === 1 ? 'it was' : 'they were'}`);
-  if (count('failed')) parts.push(`${count('failed')} failed`);
-  if (count('cancelled')) parts.push(`${count('cancelled')} cancelled`);
+  if (!done) return t('compress.running', { count: items.length, done: items.length - count(null) });
+  const parts = [t('compress.smaller', { count: count('converted') })];
+  if (count('kept')) parts.push(t('queue.kept', { count: count('kept') }));
+  if (count('failed')) parts.push(t('queue.failed', { count: count('failed') }));
+  if (count('cancelled')) parts.push(t('queue.cancelled', { count: count('cancelled') }));
   const skipped = rows.length - items.length;
-  if (skipped) parts.push(`${skipped} skipped`);
+  if (skipped) parts.push(t('queue.skippedCount', { count: skipped }));
   const saved = [...sizes.values()].reduce((total, size) => total + Math.max(size.before - size.after, 0), 0);
-  const total = saved > 0 ? ` ${sizeText(saved)} saved in all.` : '';
-  return `Done: ${parts.join(', ')}.${total}`;
+  const joined = parts.join(t('queue.separator'));
+  return saved > 0 ? t('compress.doneSaved', { parts: joined, size: sizeText(saved) }) : t('queue.done', { parts: joined });
 }

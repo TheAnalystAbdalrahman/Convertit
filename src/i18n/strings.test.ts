@@ -12,6 +12,8 @@ const MOVED = [
   'convert/inspection.ts',
   'convert/queue.ts',
   'convert/ConvertPanel.tsx',
+  'compress/model.ts',
+  'compress/CompressPanel.tsx',
 ];
 
 /** The interface's source files, by their path under src. */
