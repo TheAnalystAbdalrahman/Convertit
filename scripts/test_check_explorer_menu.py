@@ -4,6 +4,8 @@ import unittest
 
 import check_explorer_menu as menu
 
+# Always there in the registry.
+CLASSES = r'Software\Classes'
 INSTALL = r'C:\Users\ü 音\AppData\Local\Convertit'
 EXE = INSTALL + r'\convertit.exe'
 
@@ -13,7 +15,10 @@ class FakeRegistry:
 
     def __init__(self, values=None, keys=()):
         self.values = dict(values or {})
-        self.keys = set(keys) | {key for key, _ in self.values}
+        self.keys = set()
+        # A key's parents exist too, as in the registry.
+        for key in set(keys) | {key for key, _ in self.values}:
+            self.create_key(key)
 
     def exists(self, key):
         return key in self.keys
@@ -27,6 +32,35 @@ class FakeRegistry:
         if data is None:
             return None
         return {int: 'dword', str: 'string', bytes: 'binary'}[type(data)], data
+
+    # Writing, as WindowsRegistry does; `fail_at` makes the nth value written fail.
+    fail_at = None
+
+    def create_key(self, key):
+        # As CreateKey, it makes every missing key above it too.
+        parts = key.split('\\')
+        self.keys.update('\\'.join(parts[: n + 1]) for n in range(len(parts)))
+
+    def set(self, key, value, kind, data):
+        if self.fail_at is not None:
+            self.fail_at -= 1
+            if self.fail_at < 0:
+                raise OSError('the write failed')
+        self.create_key(key)
+        self.values[(key, value)] = data
+
+    def delete_value(self, key, value):
+        self.values.pop((key, value), None)
+
+    def is_empty(self, key):
+        return not any(k == key for k, _ in self.values) and not any(k.startswith(key + '\\') for k in self.keys)
+
+    def delete_key(self, key):
+        assert self.is_empty(key), key
+        self.keys.discard(key)
+
+    def snapshot(self):
+        return set(self.keys), dict(self.values)
 
 
 def installed(*types, exe=EXE):
@@ -96,6 +130,60 @@ class CheckExplorerMenuTest(unittest.TestCase):
             [('', 'dword'), ('', 'string'), ('Kept', 'binary')],
         )
         self.assertGreater(len(menu.KEEPERS[1][3]), 8192)
+
+    def test_planting_and_removing_leaves_the_registry_as_it_was(self):
+        # Another app's value in a key the planting shares, and an unrelated key.
+        registry = FakeRegistry({(r'Software\Classes\SystemFileAssociations\.png', 'Other'): 'theirs'}, keys={CLASSES})
+        before = registry.snapshot()
+        self.assertEqual(menu.plant(registry), [])
+        self.assertEqual(menu.check_kept(registry), [])
+        self.assertTrue(registry.exists(menu.RECORD))
+        self.assertEqual(menu.unplant(registry), [])
+        self.assertEqual(registry.snapshot(), before)
+        # A second removal finds nothing recorded and touches nothing.
+        self.assertEqual(menu.unplant(registry), [])
+        self.assertEqual(registry.snapshot(), before)
+
+    def test_planting_refuses_over_any_value_or_an_earlier_planting_and_writes_nothing(self):
+        key, value, _, _ = menu.KEEPERS[2]
+        registry = FakeRegistry({(key, value): b'theirs'})
+        before = registry.snapshot()
+        self.assertEqual(menu.plant(registry), [f'{key}: Kept is there already'])
+        self.assertEqual(registry.snapshot(), before)
+        registry = FakeRegistry(keys={menu.RECORD})
+        before = registry.snapshot()
+        self.assertEqual(len(menu.plant(registry)), 1)
+        self.assertEqual(registry.snapshot(), before)
+
+    def test_removing_leaves_a_value_changed_after_planting_and_the_key_that_holds_it(self):
+        registry = FakeRegistry()
+        menu.plant(registry)
+        dword_key = menu.KEEPERS[0][0]
+        registry.values[(dword_key, '')] = 8
+        self.assertEqual(
+            menu.unplant(registry),
+            [f'{dword_key}: the default value changed after it was planted, so it was left'],
+        )
+        self.assertEqual(registry.values, {(dword_key, ''): 8})
+        self.assertTrue(registry.exists(dword_key))
+        self.assertFalse(registry.exists(menu.RECORD))
+
+    def test_without_a_record_nothing_is_removed_even_values_that_look_planted(self):
+        kept = {(key, value): data for key, value, _, data in menu.KEEPERS}
+        registry = FakeRegistry(kept)
+        before = registry.snapshot()
+        self.assertEqual(menu.unplant(registry), [])
+        self.assertEqual(registry.snapshot(), before)
+
+    def test_a_planting_that_fails_partway_removes_what_it_wrote(self):
+        registry = FakeRegistry(keys={CLASSES})
+        before = registry.snapshot()
+        # The record is written once, then again after each key and value; fail at the second value.
+        registry.fail_at = 1 + 4 + 2
+        with self.assertRaises(OSError):
+            menu.plant(registry)
+        registry.fail_at = None
+        self.assertEqual(registry.snapshot(), before)
 
 
 if __name__ == '__main__':

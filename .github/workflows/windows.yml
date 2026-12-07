@@ -182,6 +182,14 @@ jobs:
           python -I scripts/check_explorer_menu.py --absent --planted
           if ($LASTEXITCODE -ne 0) { throw 'the uninstaller left the File Explorer menu entry, or removed what is not its own' }
 
+      - name: Remove the planted values
+        # When a step above failed after --plant, the values it wrote are still there. --unplant
+        # removes only what --plant recorded, and only while it is as it was written; after a
+        # passing run nothing is recorded, and it changes nothing.
+        if: always()
+        shell: pwsh
+        run: python -I scripts/check_explorer_menu.py --unplant
+
       - name: Make, check and run the portable zip
         # See docs/architecture/windows-installer.md. make_portable.py lays the zip out as the
         # installer lays out an installation. The copy is unpacked to a folder with a space and
