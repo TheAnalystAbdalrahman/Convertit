@@ -76,6 +76,8 @@ FFmpeg is configured with `--disable-everything`, then only these are enabled:
 | Encoders | `libmp3lame`, `aac`, `pcm_s16le`, `flac`, `mpeg4` | MP3 and M4A outputs; `flac` and `mpeg4` only make test fixtures. |
 | Filters | `aresample`, `aformat`, `anull`, `null`, `format`, `scale`, `atrim`, `trim`, `asetpts`, `setpts`, and the sources `sine`, `aevalsrc`, `anoisesrc`, `testsrc`, `testsrc2`, `color` | Conversions and cuts FFmpeg sets up itself; the sources make test fixtures. The buffer sources and sinks every filter graph uses are always built, so they are not named. |
 
+configure also turns on what these components need: the H.263 decoder and encoder, on which MPEG-4's are built; the `vp9_superframe_split` bitstream filter, which the VP9 decoder uses; and the `alphamerge`, `crop`, `hflip`, `rotate`, `transpose` and `vflip` filters, which the `ffmpeg` program needs. The build checks that the enabled components are exactly this table and those, and nothing else.
+
 Two tests encode transparent VP9 with `libvpx-vp9`, to check that WebM's `alpha_mode` tag is read. That encoder would add libvpx, with its own source and notices, only for a test. Instead, those two clips become small committed fixtures, made by a script with the development engine, and the test reads them; the shipped engine only decodes VP9.
 
 One cutting test also makes an H.264 clip with B-frames, using `h264_nvenc`. It already skips that clip when the engine cannot encode it, which with the shipped engine is always, so the test would pass while checking only MPEG-4 cuts. That clip becomes a committed fixture too, made once with an engine that can encode it; until it is, the test run records the skip.
