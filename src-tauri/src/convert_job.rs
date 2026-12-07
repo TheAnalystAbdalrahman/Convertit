@@ -77,9 +77,13 @@ pub enum JobUpdate {
 pub enum JobEnd {
     /// The checked output, under its final name. `larger` says it takes more space than
     /// the source, which can happen when a source is already small.
+    /// `note` tells something the user would not expect, such as "Keep original"
+    /// converting a track no file could hold as it is.
     Finished {
         output: PathBuf,
         larger: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        note: Option<String>,
     },
     /// `cleaned` is false if the temporary output could not be removed.
     Cancelled {
@@ -296,9 +300,14 @@ pub fn run_job(
         Ok(stream) => stream,
         Err(error) => return stop(error.to_string()),
     };
-    if let Err(error) = media_convert::check_compatible(preset, chosen) {
-        return stop(error.to_string());
-    }
+    let resolved = match media_convert::resolve(preset, chosen) {
+        Ok(resolved) => resolved,
+        Err(error) => return stop(error.to_string()),
+    };
+    let preset = resolved.preset;
+    let Some(extension) = preset.extension() else {
+        return stop(media_convert::PlanError::Unresolved.to_string());
+    };
     let expected = media_convert::expected_duration(&info, chosen);
     if cancelled() {
         return JobEnd::Cancelled { cleaned: true };
@@ -377,9 +386,16 @@ pub fn run_job(
         (Ok(made), Some(original)) if made > original
     );
     let mut planner = OutputPlanner::new(dir, existing_names(dir));
-    let candidates = std::iter::from_fn(|| planner.plan(source, preset.extension()).ok());
+    let candidates = std::iter::from_fn(|| planner.plan(source, extension).ok());
+    let note = resolved
+        .converted_from
+        .map(|codec| converted_note(&codec, extension));
     match reserved.publish_first_free(candidates) {
-        Ok(output) => JobEnd::Finished { output, larger },
+        Ok(output) => JobEnd::Finished {
+            output,
+            larger,
+            note,
+        },
         // A failed publication removes the reserved file when it can prove the file is its
         // own; after these two errors it cannot, so the file stays.
         Err(error) => JobEnd::Failed {
@@ -391,6 +407,22 @@ pub fn run_job(
                 .is_err_and(|error| error.kind() == io::ErrorKind::NotFound),
         },
     }
+}
+
+/// The ending's note when "Keep original" converted a track with `codec` to `extension`.
+fn converted_note(codec: &str, extension: &str) -> String {
+    let name = match codec {
+        "ac3" => "AC-3".to_string(),
+        "eac3" => "E-AC-3".to_string(),
+        "opus" => "Opus".to_string(),
+        "vorbis" => "Vorbis".to_string(),
+        other if other.starts_with("pcm_") => "This PCM".to_string(),
+        other => other.to_uppercase(),
+    };
+    format!(
+        "{name} audio cannot be kept as it is in a file Convertit writes, so it was converted to {}.",
+        extension.to_uppercase()
+    )
 }
 
 /// Merges `sources`, in order, into one file next to the first, named after it with
@@ -587,6 +619,7 @@ pub(crate) fn publish_planned(
         Ok(output) => JobEnd::Finished {
             output,
             larger: false,
+            note: None,
         },
         Err(error) => JobEnd::Failed {
             message: error.to_string(),
@@ -656,7 +689,10 @@ pub fn run_cut(
                     .into(),
             ),
         },
-        CutMode::Accurate(preset) => (preset.extension().to_string(), ""),
+        CutMode::Accurate(preset) => match preset.extension() {
+            Some(extension) if !preset.copies() => (extension.to_string(), ""),
+            _ => return stop(media_split::SplitError::CopyNotAccurate.to_string()),
+        },
     };
     let info = match media_inspect::inspect_file_watched(engine, source, &mut CancelWatch(cancel)) {
         Ok(info) => info,
@@ -829,6 +865,7 @@ pub fn run_cut(
         Ok(output) => JobEnd::Finished {
             output,
             larger: false,
+            note: None,
         },
         Err(error) => JobEnd::Failed {
             message: error.to_string(),
@@ -1361,6 +1398,95 @@ mod tests {
         output.stdout
     }
 
+    /// The SHA-256 of each packet of the first audio track in `path`, as FFprobe reads them.
+    fn packets(engine: &Engine, path: &Path) -> Vec<String> {
+        let output = Command::new(engine.ffprobe())
+            .args(["-v", "error", "-select_streams", "a:0", "-show_entries"])
+            .args([
+                "packet=data_hash",
+                "-show_data_hash",
+                "sha256",
+                "-of",
+                "csv=p=0",
+            ])
+            .arg(path)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{path:?}");
+        let text = String::from_utf8(output.stdout).unwrap();
+        text.lines().map(str::to_owned).collect()
+    }
+
+    /// #131: "Keep original" copies AAC, MP3, FLAC, ALAC and PCM tracks packet for packet into a
+    /// file of their own type, leaving the source as it was, and converts AC-3 and
+    /// big-endian PCM, which no file Convertit writes holds as they are, saying so.
+    #[test]
+    fn keep_original_copies_the_track_or_converts_with_a_note() {
+        let Some((engine, corpus)) = setup() else {
+            return;
+        };
+        let tmp = TempDir::new("original");
+        let idle = AtomicBool::new(false);
+        let aac = tmp.0.join("aac.mp4");
+        fs::copy(corpus.join("one_aac.mp4"), &aac).unwrap();
+        let mp3 = tmp.0.join("mp3.mp4");
+        noise(&engine, &mp3, 2, &["-c:a", "libmp3lame", "-f", "mp4"]);
+        let flac = tmp.0.join("flac.mp4");
+        noise(&engine, &flac, 2, &["-c:a", "flac", "-f", "mp4"]);
+        let wav = tmp.0.join("pcm.wav");
+        noise(&engine, &wav, 2, &["-c:a", "pcm_s16le"]);
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .join("fixtures")
+            .join("mp4");
+        let alac = tmp.0.join("alac.m4a");
+        fs::copy(fixtures.join("alac.m4a"), &alac).unwrap();
+        for (source, extension) in [
+            (&aac, "m4a"),
+            (&mp3, "mp3"),
+            (&flac, "flac"),
+            (&wav, "wav"),
+            (&alac, "m4a"),
+        ] {
+            let before = fs::read(source).unwrap();
+            let (end, _) = convert(&engine, source, Preset::Original, None, &idle);
+            let JobEnd::Finished { output, note, .. } = end else {
+                panic!("{source:?}: {end:?}");
+            };
+            assert_eq!(output.extension().unwrap(), extension, "{output:?}");
+            assert_eq!(note, None);
+            let copied = packets(&engine, &output);
+            assert!(!copied.is_empty());
+            assert_eq!(copied, packets(&engine, source), "{output:?}");
+            assert_eq!(fs::read(source).unwrap(), before);
+        }
+
+        for (name, extension, said) in [
+            ("ac3.mp4", "mp3", "AC-3 audio cannot be kept as it is"),
+            (
+                "pcm_be.mov",
+                "flac",
+                "This PCM audio cannot be kept as it is",
+            ),
+        ] {
+            let source = tmp.0.join(name);
+            fs::copy(fixtures.join(name), &source).unwrap();
+            let (end, _) = convert(&engine, &source, Preset::Original, None, &idle);
+            let JobEnd::Finished { output, note, .. } = end else {
+                panic!("{name}: {end:?}");
+            };
+            assert_eq!(output.extension().unwrap(), extension, "{output:?}");
+            let note = note.unwrap();
+            assert!(note.starts_with(said), "{note}");
+            assert!(
+                note.ends_with(&format!("converted to {}.", extension.to_uppercase())),
+                "{note}"
+            );
+            assert!(plays(&engine, &output), "{output:?}");
+        }
+    }
+
     /// #131: WAV and FLAC are made from WAV and MP4 sources, checked and playable, and FLAC
     /// of a 16-bit WAV holds exactly the same samples.
     #[test]
@@ -1412,7 +1538,7 @@ mod tests {
         for preset in [Preset::Mp3, Preset::Mp3Small, Preset::M4aSmall] {
             for source in [&wav, &mp4] {
                 let (end, _) = convert(&engine, source, preset, None, &idle);
-                let JobEnd::Finished { output, larger } = end else {
+                let JobEnd::Finished { output, larger, .. } = end else {
                     panic!("{preset:?} of {source:?}: {end:?}");
                 };
                 // The corpus MP4 is tiny, so some results are larger: the flag must say so.
@@ -1429,7 +1555,7 @@ mod tests {
         assert!(sizes[1] < sizes[0], "{sizes:?}");
 
         let (end, _) = convert(&engine, &small, Preset::Mp3, None, &idle);
-        let JobEnd::Finished { output, larger } = end else {
+        let JobEnd::Finished { output, larger, .. } = end else {
             panic!("{end:?}");
         };
         assert!(
@@ -1483,6 +1609,7 @@ mod tests {
             JobEnd::Finished {
                 output: tmp.0.join("one_aac.mp3"),
                 larger: false,
+                note: None,
             }
         );
         assert!(matches!(updates.first(), Some(JobUpdate::Started { .. })));
@@ -1500,6 +1627,7 @@ mod tests {
             JobEnd::Finished {
                 output: tmp.0.join("one_aac (1).mp3"),
                 larger: false,
+                note: None,
             }
         );
 
@@ -1814,7 +1942,8 @@ mod tests {
             end,
             JobEnd::Finished {
                 output: output.clone(),
-                larger: false
+                larger: false,
+                note: None,
             }
         );
         assert_eq!(updates.first(), Some(&JobUpdate::Merging));
@@ -1838,7 +1967,8 @@ mod tests {
             end,
             JobEnd::Finished {
                 output: tmp.0.join("b joined (1).m4a"),
-                larger: false
+                larger: false,
+                note: None,
             }
         );
         let after: Vec<_> = sources.iter().map(|source| sha256(source)).collect();
@@ -1881,7 +2011,8 @@ mod tests {
             end,
             JobEnd::Finished {
                 output: tmp.0.join("one joined.wav"),
-                larger: false
+                larger: false,
+                note: None,
             }
         );
         let joined = media_inspect::inspect_file(&engine, &tmp.0.join("one joined.wav")).unwrap();
@@ -1902,7 +2033,8 @@ mod tests {
             end,
             JobEnd::Finished {
                 output: output.clone(),
-                larger: false
+                larger: false,
+                note: None,
             }
         );
         let one = media_inspect::inspect_file(&engine, &clips[0]).unwrap();
@@ -2122,7 +2254,8 @@ mod tests {
             end,
             JobEnd::Finished {
                 output: output.clone(),
-                larger: false
+                larger: false,
+                note: None,
             }
         );
         assert_eq!(updates.first(), Some(&JobUpdate::Cutting));
@@ -2204,7 +2337,8 @@ mod tests {
             end,
             JobEnd::Finished {
                 output: output.clone(),
-                larger: false
+                larger: false,
+                note: None,
             }
         );
         let Some(&JobUpdate::CutAt { start_ms, end_ms }) = updates.last() else {
@@ -2266,7 +2400,8 @@ mod tests {
             end,
             JobEnd::Finished {
                 output: output.clone(),
-                larger: false
+                larger: false,
+                note: None,
             }
         );
         assert!(

@@ -1,7 +1,7 @@
 /** Convert job model: what can be converted, and how a running job reads on the page. */
 import { IMAGE_FORMAT_NAMES, type FileDetail, type ImageFormat } from './inspection';
 
-export type AudioPreset = 'mp3' | 'm4aCopy' | 'mp3Small' | 'm4aSmall' | 'wav' | 'flac';
+export type AudioPreset = 'mp3' | 'original' | 'm4aCopy' | 'mp3Small' | 'm4aSmall' | 'wav' | 'flac';
 export type ImageQuality = 'high' | 'balanced' | 'small';
 
 export interface ImagePreset {
@@ -73,9 +73,9 @@ export function isImagePreset(preset: Preset): preset is ImagePreset {
 export const PRESETS: { value: AudioPreset; label: string; hint: string }[] = [
   { value: 'mp3', label: 'MP3', hint: 'Plays everywhere. Re-encoded at high quality.' },
   {
-    value: 'm4aCopy',
-    label: 'M4A, original quality',
-    hint: 'Copies an AAC track without re-encoding.',
+    value: 'original',
+    label: 'Keep original',
+    hint: 'Copies the audio as it is into M4A, MP3, FLAC or WAV. Other audio is converted, and you are told.',
   },
   { value: 'mp3Small', label: 'MP3, smaller', hint: 'About 115 kbit/s. Fine for speech and casual listening.' },
   {
@@ -120,6 +120,8 @@ export function presetLabel(preset: JobPreset): string {
     const how = cut === 'fast' ? 'fast' : `accurate, ${presetLabel(cut.accurate)}`;
     return `Split ${clock(part.startMs)} to ${clock(part.endMs)}, ${how}`;
   }
+  // "M4A, original quality" is no longer offered, but older jobs in the history used it.
+  if (preset === 'm4aCopy') return 'M4A, original quality';
   if (!isImagePreset(preset)) return PRESETS.find((item) => item.value === preset)?.label ?? preset;
   const quality = QUALITIES.find((item) => item.value === preset.quality)?.label ?? preset.quality;
   return `${IMAGE_FORMAT_NAMES[preset.format] ?? preset.format}, ${quality.toLowerCase()}`;
@@ -140,7 +142,7 @@ export type ConvertEvent =
   | { kind: 'cutAt'; startMs: number; endMs: number }
   | ({ kind: 'progress' } & Progress)
   | { kind: 'validating' }
-  | { kind: 'finished'; name: string; larger?: boolean; sizes?: { before: number; after: number } }
+  | { kind: 'finished'; name: string; larger?: boolean; sizes?: { before: number; after: number }; note?: string }
   | { kind: 'cancelled'; cleaned: boolean }
   | { kind: 'failed'; message: string; cleaned: boolean }
   | { kind: 'skipped'; message: string; cleaned: boolean };
@@ -194,9 +196,13 @@ export function advance(state: JobState, event: ConvertEvent): JobState {
         name,
         ok: true,
         saved: event.name,
-        message: event.larger
-          ? `Saved ${event.name} next to the original. It is larger than the original.`
-          : `Saved ${event.name} next to the original.`,
+        message: [
+          `Saved ${event.name} next to the original.`,
+          event.larger ? 'It is larger than the original.' : null,
+          event.note ?? null,
+        ]
+          .filter(Boolean)
+          .join(' '),
       };
     case 'cancelled':
       return {

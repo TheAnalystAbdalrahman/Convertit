@@ -78,6 +78,20 @@ test('an optimized PDF runs like a conversion, and one left as it is ends withou
   assert.strictEqual(smaller.stage === 'ended' && smaller.saved, 'a optimized.pdf');
 });
 
+test('Keep original takes any audio, and its ending says when it converted', () => {
+  const ac3 = file([{ index: 1, codec: 'ac3' }]);
+  assert.strictEqual(blocker(ac3, 'original', 1), null);
+  const running: JobState = { stage: 'validating', name: 'film.mp4', fraction: 1 };
+  const note = 'AC-3 audio cannot be kept as it is in a file Convertit writes, so it was converted to MP3.';
+  const ended = advance(running, { kind: 'finished', name: 'film.mp3', larger: false, note });
+  assert.strictEqual(ended.stage === 'ended' && ended.message, `Saved film.mp3 next to the original. ${note}`);
+  const both = advance(running, { kind: 'finished', name: 'film.mp3', larger: true, note });
+  assert.strictEqual(
+    both.stage === 'ended' && both.message,
+    `Saved film.mp3 next to the original. It is larger than the original. ${note}`,
+  );
+});
+
 test('the smaller presets take any audio, and a larger result says so', () => {
   const opus = file([{ index: 1, codec: 'opus' }]);
   assert.strictEqual(blocker(opus, 'mp3Small', 1), null);
@@ -110,6 +124,8 @@ test('images take image formats, and media files take audio formats', () => {
   }
   assert.strictEqual(presetLabel('m4aSmall'), 'M4A, 128 kbit/s');
   assert.strictEqual(presetLabel('wav'), 'WAV');
+  assert.strictEqual(presetLabel('original'), 'Keep original');
+  assert.strictEqual(presetLabel('m4aCopy'), 'M4A, original quality');
   assert.strictEqual(presetLabel('flac'), 'FLAC');
   assert.strictEqual(presetLabel(webp), 'WebP, small size');
   assert.strictEqual(presetLabel('merge'), 'Merge');

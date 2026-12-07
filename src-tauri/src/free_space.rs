@@ -78,6 +78,9 @@ pub fn check(dir: &Path, needed: Option<u64>) -> Result<(), String> {
     }
 }
 
+/// Room for the header and tags of a file a track is copied into.
+const COPY_HEADER_ROOM: u64 = 64 * 1024;
+
 /// The most an audio preset writes for `seconds` of audio: the highest bit rate its
 /// encoder settings reach. `None` when what it needs is unknown, and the check is then
 /// skipped.
@@ -99,6 +102,15 @@ pub fn audio_estimate(
     source_len: Option<u64>,
 ) -> Option<u64> {
     let bits_per_second = match preset {
+        // A track copied as it is, into a file with a small header, is never larger than
+        // the file it comes from.
+        Preset::Mp3Copy
+        | Preset::FlacCopy
+        | Preset::WavCopy
+        | Preset::AlacCopy
+        | Preset::Original => {
+            return source_len.map(|len| len.saturating_add(COPY_HEADER_ROOM));
+        }
         // LAME's VBR quality 2 stays within MP3's 320 kbit/s ceiling.
         Preset::Mp3 => 320_000.0,
         // Quality 6 averages about 115 kbit/s; its peaks stay well below 192.
@@ -270,6 +282,23 @@ mod tests {
             audio_estimate(Preset::Flac, Some(10.0), Some(2), None, None),
             None
         );
+        // A track copied as it is: the source's size and room for a header, whatever its
+        // length; unknown when the source's size is.
+        for copy in [
+            Preset::Mp3Copy,
+            Preset::FlacCopy,
+            Preset::WavCopy,
+            Preset::AlacCopy,
+        ] {
+            assert_eq!(
+                audio_estimate(copy, None, None, None, Some(1_000_000)),
+                Some(1_065_536)
+            );
+            assert_eq!(
+                audio_estimate(copy, Some(10.0), Some(2), Some(48_000), None),
+                None
+            );
+        }
     }
 
     #[test]

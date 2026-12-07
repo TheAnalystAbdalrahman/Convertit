@@ -30,25 +30,61 @@ pub enum Preset {
     /// FLAC, at the source's sample rate and channels. Lossless up to 24 bits a sample;
     /// deeper samples (32-bit or floating point) are stored at 24 bits.
     Flac,
+    /// The chosen track kept as it is, in a file of its own type, or converted when no such
+    /// file fits it. [`resolve`] decides which, once the track is known.
+    Original,
+    /// MP3 audio copied into an MP3 file. Only [`resolve`] chooses it.
+    #[serde(skip)]
+    Mp3Copy,
+    /// FLAC audio copied into a FLAC file. Only [`resolve`] chooses it.
+    #[serde(skip)]
+    FlacCopy,
+    /// PCM or ADPCM audio copied into a WAV file. Only [`resolve`] chooses it.
+    #[serde(skip)]
+    WavCopy,
+    /// ALAC audio copied into an M4A file. Only [`resolve`] chooses it.
+    #[serde(skip)]
+    AlacCopy,
 }
 
 impl Preset {
-    pub fn extension(self) -> &'static str {
+    /// The output's extension, or `None` for [`Preset::Original`], whose type depends on
+    /// the track.
+    pub fn extension(self) -> Option<&'static str> {
         match self {
-            Self::Mp3 | Self::Mp3Small => "mp3",
-            Self::M4aCopy | Self::M4aSmall => "m4a",
-            Self::Wav => "wav",
-            Self::Flac => "flac",
+            Self::Mp3 | Self::Mp3Small | Self::Mp3Copy => Some("mp3"),
+            Self::M4aCopy | Self::M4aSmall | Self::AlacCopy => Some("m4a"),
+            Self::Wav | Self::WavCopy => Some("wav"),
+            Self::Flac | Self::FlacCopy => Some("flac"),
+            Self::Original => None,
         }
     }
 
-    /// The codec FFprobe reports for the output's one audio stream.
-    fn output_codec(self) -> &'static str {
+    /// Whether the audio is copied as it is, which cannot cut accurately.
+    pub fn copies(self) -> bool {
+        matches!(
+            self,
+            Self::M4aCopy
+                | Self::Original
+                | Self::Mp3Copy
+                | Self::FlacCopy
+                | Self::WavCopy
+                | Self::AlacCopy
+        )
+    }
+
+    /// The codec FFprobe reports for the output's one audio stream, made from `source`.
+    fn output_codec(self, source: &StreamInfo) -> &str {
         match self {
-            Self::Mp3 | Self::Mp3Small => "mp3",
+            Self::Mp3 | Self::Mp3Small | Self::Mp3Copy => "mp3",
             Self::M4aCopy | Self::M4aSmall => "aac",
             Self::Wav => "pcm_s16le",
-            Self::Flac => "flac",
+            Self::Flac | Self::FlacCopy => "flac",
+            Self::AlacCopy => "alac",
+            // A copy keeps the source's codec; with none known, nothing can match.
+            Self::WavCopy => source.codec.as_deref().unwrap_or("an unknown codec"),
+            // Never validated: it is resolved first.
+            Self::Original => "a resolved format",
         }
     }
 
@@ -57,7 +93,7 @@ impl Preset {
     fn output_channels(self, channels: u32) -> u32 {
         match self {
             Self::Mp3 | Self::Mp3Small => channels.min(2),
-            Self::M4aCopy | Self::M4aSmall | Self::Wav | Self::Flac => channels,
+            _ => channels,
         }
     }
 }
@@ -75,6 +111,8 @@ pub enum PlanError {
     NotAac {
         codec: Option<String>,
     },
+    /// "Keep original" was not resolved to a file type before FFmpeg's arguments were made.
+    Unresolved,
 }
 
 impl fmt::Display for PlanError {
@@ -89,6 +127,7 @@ impl fmt::Display for PlanError {
                 "M4A (original quality) needs an AAC track, but this one is {}. Choose MP3 instead.",
                 codec.as_deref().unwrap_or("an unknown format")
             ),
+            Self::Unresolved => f.write_str("The output's file type was not chosen."),
         }
     }
 }
@@ -122,6 +161,67 @@ pub fn check_compatible(preset: Preset, track: &StreamInfo) -> Result<(), PlanEr
     Ok(())
 }
 
+/// What a conversion makes: `preset`, which for [`Preset::Original`] is the copy that
+/// fits the track's codec, or a conversion when no file Convertit writes can hold it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Resolved {
+    /// Never [`Preset::Original`].
+    pub preset: Preset,
+    /// The codec that could not be kept as it is, when "Keep original" converted instead.
+    pub converted_from: Option<String>,
+}
+
+/// Codecs a WAV file holds as they are.
+const WAV_CODECS: [&str; 10] = [
+    "pcm_u8",
+    "pcm_s16le",
+    "pcm_s24le",
+    "pcm_s32le",
+    "pcm_f32le",
+    "pcm_f64le",
+    "pcm_alaw",
+    "pcm_mulaw",
+    "adpcm_ms",
+    "adpcm_ima_wav",
+];
+
+/// Resolves `preset` for `track`, after checking it can be made (see [`check_compatible`]).
+/// "Keep original" copies AAC and ALAC into M4A, MP3 into MP3, FLAC into FLAC and what
+/// WAV holds into WAV. Any other codec is converted: other PCM (such as big-endian) to
+/// FLAC, the rest (such as AC-3, E-AC-3, Opus and Vorbis) to MP3.
+pub fn resolve(preset: Preset, track: &StreamInfo) -> Result<Resolved, PlanError> {
+    check_compatible(preset, track)?;
+    if preset != Preset::Original {
+        return Ok(Resolved {
+            preset,
+            converted_from: None,
+        });
+    }
+    let codec = track.codec.as_deref().unwrap_or_default();
+    let copy = match codec {
+        "aac" => Some(Preset::M4aCopy),
+        "mp3" => Some(Preset::Mp3Copy),
+        "flac" => Some(Preset::FlacCopy),
+        "alac" => Some(Preset::AlacCopy),
+        _ if WAV_CODECS.contains(&codec) => Some(Preset::WavCopy),
+        _ => None,
+    };
+    Ok(match copy {
+        Some(preset) => Resolved {
+            preset,
+            converted_from: None,
+        },
+        None => Resolved {
+            preset: if codec.starts_with("pcm_") {
+                Preset::Flac
+            } else {
+                Preset::Mp3
+            },
+            converted_from: Some(track.codec.clone().unwrap_or_else(|| "unknown".into())),
+        },
+    })
+}
+
 /// The complete FFmpeg argument vector. `output` is the reserved temporary file, which
 /// FFmpeg overwrites in place (`-y`). Both paths get the `file:` prefix, so neither can be
 /// read as an option, a URL or another protocol, and the muxer is named explicitly because
@@ -134,6 +234,9 @@ pub fn ffmpeg_args(
 ) -> Result<Vec<OsString>, PlanError> {
     if !input.is_absolute() || !output.is_absolute() {
         return Err(PlanError::RelativePath);
+    }
+    if preset == Preset::Original {
+        return Err(PlanError::Unresolved);
     }
     let mut args: Vec<OsString> = [
         "-hide_banner",
@@ -179,6 +282,12 @@ pub fn encode_args(preset: Preset) -> &'static [&'static str] {
         // its size; smaller files stay ordinary WAV.
         Preset::Wav => &["-c:a", "pcm_s16le", "-rf64", "auto", "-f", "wav"],
         Preset::Flac => &["-c:a", "flac", "-f", "flac"],
+        Preset::Mp3Copy => &["-c:a", "copy", "-f", "mp3"],
+        Preset::FlacCopy => &["-c:a", "copy", "-f", "flac"],
+        Preset::WavCopy => &["-c:a", "copy", "-rf64", "auto", "-f", "wav"],
+        Preset::AlacCopy => &["-c:a", "copy", "-f", "ipod"],
+        // Refused by `ffmpeg_args` and `accurate_args` before this is used.
+        Preset::Original => &[],
     }
 }
 
@@ -348,7 +457,7 @@ pub fn validate_output(
     if stream.kind != StreamKind::Audio {
         return Err(ValidationError::UnexpectedStreams { count: 1 });
     }
-    let expected_codec = preset.output_codec();
+    let expected_codec = preset.output_codec(source);
     if stream.codec.as_deref() != Some(expected_codec) {
         return Err(ValidationError::WrongCodec {
             expected: expected_codec.to_string(),
@@ -461,6 +570,124 @@ mod tests {
     }
 
     #[test]
+    fn keep_original_copies_what_a_file_can_hold_and_converts_the_rest() {
+        let keep = |codec: &str| {
+            resolve(
+                Preset::Original,
+                &stream(1, StreamKind::Audio, codec, Some(2)),
+            )
+            .unwrap()
+        };
+        let copied = |preset| Resolved {
+            preset,
+            converted_from: None,
+        };
+        assert_eq!(keep("aac"), copied(Preset::M4aCopy));
+        assert_eq!(keep("mp3"), copied(Preset::Mp3Copy));
+        assert_eq!(keep("flac"), copied(Preset::FlacCopy));
+        assert_eq!(keep("alac"), copied(Preset::AlacCopy));
+        for codec in [
+            "pcm_s16le",
+            "pcm_s24le",
+            "pcm_f32le",
+            "pcm_mulaw",
+            "adpcm_ms",
+        ] {
+            assert_eq!(keep(codec), copied(Preset::WavCopy), "{codec}");
+        }
+        let converted = |preset, codec: &str| Resolved {
+            preset,
+            converted_from: Some(codec.into()),
+        };
+        // Lossless audio stays lossless; the rest becomes MP3.
+        for codec in ["pcm_s16be", "pcm_f64be"] {
+            assert_eq!(keep(codec), converted(Preset::Flac, codec));
+        }
+        for codec in ["ac3", "eac3", "opus", "vorbis"] {
+            assert_eq!(keep(codec), converted(Preset::Mp3, codec));
+        }
+        let unknown = StreamInfo {
+            codec: None,
+            ..stream(1, StreamKind::Audio, "aac", Some(2))
+        };
+        assert_eq!(
+            resolve(Preset::Original, &unknown),
+            Ok(converted(Preset::Mp3, "unknown"))
+        );
+        // Every other preset is made as chosen, and still checked.
+        let opus = stream(1, StreamKind::Audio, "opus", Some(2));
+        assert_eq!(resolve(Preset::Flac, &opus), Ok(copied(Preset::Flac)));
+        assert!(matches!(
+            resolve(Preset::M4aCopy, &opus),
+            Err(PlanError::NotAac { .. })
+        ));
+
+        // The copies' arguments, and "Keep original" itself never reaches FFmpeg.
+        let input = PathBuf::from(r"C:\Media\clip.mp4");
+        let output = PathBuf::from(r"C:\Media\.convertit-1-0.part");
+        assert_eq!(
+            ffmpeg_args(Preset::Original, &input, 1, &output),
+            Err(PlanError::Unresolved)
+        );
+        assert_eq!(encode_args(Preset::Mp3Copy), ["-c:a", "copy", "-f", "mp3"]);
+        assert_eq!(
+            encode_args(Preset::FlacCopy),
+            ["-c:a", "copy", "-f", "flac"]
+        );
+        assert_eq!(
+            encode_args(Preset::WavCopy),
+            ["-c:a", "copy", "-rf64", "auto", "-f", "wav"]
+        );
+        assert_eq!(
+            encode_args(Preset::AlacCopy),
+            ["-c:a", "copy", "-f", "ipod"]
+        );
+        assert_eq!(Preset::AlacCopy.extension(), Some("m4a"));
+        assert_eq!(Preset::Original.extension(), None);
+        assert!(Preset::Original.copies() && Preset::WavCopy.copies());
+        assert!(!Preset::Flac.copies());
+        // The page can ask for "Keep original", but never for a copy by name.
+        assert_eq!(
+            serde_json::from_value::<Preset>(serde_json::json!("original")).unwrap(),
+            Preset::Original
+        );
+        assert!(serde_json::from_value::<Preset>(serde_json::json!("wavCopy")).is_err());
+    }
+
+    #[test]
+    fn copies_keep_the_source_codec_and_channels() {
+        let pcm = stream(1, StreamKind::Audio, "pcm_s24le", Some(6));
+        assert_eq!(
+            validate_output(
+                Preset::WavCopy,
+                &pcm,
+                Some(1.0),
+                &output("pcm_s24le", 6, 1.0)
+            ),
+            Ok(())
+        );
+        assert!(matches!(
+            validate_output(
+                Preset::WavCopy,
+                &pcm,
+                Some(1.0),
+                &output("pcm_s16le", 6, 1.0)
+            ),
+            Err(ValidationError::WrongCodec { .. })
+        ));
+        let mp3 = stream(1, StreamKind::Audio, "mp3", Some(2));
+        assert_eq!(
+            validate_output(Preset::Mp3Copy, &mp3, Some(1.0), &output("mp3", 2, 1.0)),
+            Ok(())
+        );
+        let flac = stream(1, StreamKind::Audio, "flac", Some(6));
+        assert!(matches!(
+            validate_output(Preset::FlacCopy, &flac, Some(1.0), &output("flac", 2, 1.0)),
+            Err(ValidationError::WrongChannels { expected: 6, .. })
+        ));
+    }
+
+    #[test]
     fn builds_fixed_file_only_arguments() {
         let input = PathBuf::from(r"C:\Media\-two aac ü 音.mp4");
         let output = PathBuf::from(r"\\?\C:\Media\.convertit-1-0.part");
@@ -509,15 +736,15 @@ mod tests {
             codec(Preset::M4aSmall),
             ["-c:a", "aac", "-b:a", "128k", "-f", "ipod"]
         );
-        assert_eq!(Preset::M4aSmall.extension(), "m4a");
+        assert_eq!(Preset::M4aSmall.extension(), Some("m4a"));
         // WAV and FLAC keep the source's rate and channels; WAV is always 16-bit.
         assert_eq!(
             codec(Preset::Wav),
             ["-c:a", "pcm_s16le", "-rf64", "auto", "-f", "wav"]
         );
         assert_eq!(codec(Preset::Flac), ["-c:a", "flac", "-f", "flac"]);
-        assert_eq!(Preset::Wav.extension(), "wav");
-        assert_eq!(Preset::Flac.extension(), "flac");
+        assert_eq!(Preset::Wav.extension(), Some("wav"));
+        assert_eq!(Preset::Flac.extension(), Some("flac"));
         assert_eq!(
             serde_json::to_value(Preset::Flac).unwrap(),
             serde_json::json!("flac")
@@ -810,7 +1037,9 @@ mod tests {
             );
             let result = probe(reserved.temp_path());
             validate_output(preset, chosen, expected, &result).unwrap();
-            let target = out_dir.0.join(format!("out.{}", preset.extension()));
+            let target = out_dir
+                .0
+                .join(format!("out.{}", preset.extension().unwrap()));
             let published = reserved.publish_first_free([target.clone()]).unwrap();
             assert_eq!(published, target);
         }

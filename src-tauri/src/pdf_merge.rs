@@ -436,6 +436,7 @@ mod tests {
         let JobEnd::Finished {
             output,
             larger: false,
+            ..
         } = end
         else {
             panic!("{end:?}")
