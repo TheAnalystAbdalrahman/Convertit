@@ -1693,6 +1693,12 @@ fn main() -> Result<(), tauri::Error> {
     // A portable copy keeps its data beside it, and stops before Tauri starts if it cannot,
     // so no second start can hand its files to a copy that is about to close.
     let portable = portable::exe_dir().as_deref().and_then(portable::data_dir);
+    // WebView2 draws the window. Without it Tauri would fail to start with a message of its
+    // own in release builds only.
+    if tauri::webview_version().is_err() {
+        portable::show_error(&portable::missing_webview_message(portable.is_some()));
+        std::process::exit(1);
+    }
     if let Some(dir) = &portable
         && let Err(error) = portable::check_writable(dir)
     {
@@ -1785,6 +1791,7 @@ fn main() -> Result<(), tauri::Error> {
             checksum::open_checksum_list,
             checksum::compute_checksums,
             checksum::cancel_checksums,
+            checksum::export_checksums,
             inspect_inputs,
             start_conversion,
             start_merge,

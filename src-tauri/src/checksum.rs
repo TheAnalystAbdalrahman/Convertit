@@ -19,6 +19,8 @@ use tauri::Manager;
 use tauri::ipc::Channel;
 use tauri_plugin_dialog::DialogExt;
 
+use crate::output_file::{PublishError, ReservedOutput};
+use crate::output_path::OutputPlanner;
 use crate::{checksum_list, inputs};
 
 const MAIN_WINDOW: &str = "main";
@@ -201,6 +203,9 @@ pub struct ChecksumState {
     /// The page's ID of the run to stop. The page sends it with the calculation, so a Stop
     /// that arrives before the calculation has started still stops it.
     cancel_run: AtomicU64,
+    /// The selection version of the latest calculation and the checksums it found so far,
+    /// for Save checksum list.
+    results: Mutex<(u64, Vec<Option<String>>)>,
 }
 
 impl ChecksumState {
@@ -470,8 +475,21 @@ pub async fn compute_checksums(
             let running = claim(&state.running).ok_or(RUNNING)?;
             (selection.0.clone(), running)
         };
+        if let Ok(mut results) = state.results.lock() {
+            *results = (version, vec![None; paths.len()]);
+        }
         let cancelled = || state.stopped(run);
         hash_all(&paths, &cancelled, &mut |update| {
+            if let ChecksumUpdate::File {
+                index,
+                sha256: Some(sha256),
+                ..
+            } = &update
+                && let Ok(mut results) = state.results.lock()
+                && let Some(slot) = results.1.get_mut(*index)
+            {
+                *slot = Some(sha256.clone());
+            }
             let _ = channel.send(update);
         });
         Ok(())
@@ -479,6 +497,211 @@ pub async fn compute_checksums(
     .await
     .map_err(|_| "The checksums could not be calculated.".to_string())?
     .map_err(str::to_string)
+}
+
+/// What Save checksum list did.
+#[derive(serde::Serialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum ExportOutcome {
+    /// `count` checksums were saved in the file called `name`.
+    Saved {
+        count: usize,
+        name: String,
+    },
+    Cancelled,
+}
+
+/// Saves the checksums the latest calculation of selection `version` found, as a checksum
+/// file in the `sha256sum` form, where the user chooses.
+#[tauri::command]
+pub async fn export_checksums(
+    window: tauri::WebviewWindow,
+    state: tauri::State<'_, ChecksumState>,
+    version: u64,
+) -> Result<ExportOutcome, String> {
+    if window.label() != MAIN_WINDOW {
+        return Err("Checksums are only available in the main window.".into());
+    }
+    let (paths, hashes) = {
+        if state.running.load(Ordering::Acquire) {
+            return Err(RUNNING.into());
+        }
+        let selection = state
+            .selection
+            .lock()
+            .map_err(|_| "The selection could not be read.")?;
+        let results = state
+            .results
+            .lock()
+            .map_err(|_| "The checksums could not be read.")?;
+        if selection.1 != version || results.0 != version {
+            return Err("The chosen files changed. Calculate again, then save.".into());
+        }
+        (selection.0.clone(), results.1.clone())
+    };
+    if hashes.iter().all(Option::is_none) {
+        return Err("There are no checksums to save yet.".into());
+    }
+    let _picking = claim(&state.picking).ok_or("The file dialog is already open.")?;
+    let parent = window.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let Some(picked) = parent
+            .dialog()
+            .file()
+            .set_parent(&parent)
+            .set_title("Save checksum list")
+            .set_file_name("SHA256SUMS.txt")
+            .add_filter("Checksum list (TXT, SHA256)", &["txt", "sha256"])
+            .blocking_save_file()
+        else {
+            return Ok(ExportOutcome::Cancelled);
+        };
+        let target = picked
+            .into_path()
+            .map_err(|_| NOT_LOCAL_EXPORT.to_string())?;
+        let (count, saved) = export_to(&target, &paths, &hashes)?;
+        let name = inputs::display_names(std::slice::from_ref(&saved)).remove(0);
+        Ok(ExportOutcome::Saved { count, name })
+    })
+    .await
+    .map_err(|_| "The file dialog could not be opened.".to_string())?
+}
+
+const NOT_LOCAL_EXPORT: &str = "Save the checksum list in a folder on a local drive.";
+
+/// Opens `folder` so that, until the handle closes, nobody can rename or delete it, or put
+/// a link in its place by moving it: it is opened for listing and does not share deletion.
+/// Windows also refuses to rename a folder above one that is open. A link at `folder`
+/// itself is opened as the link, and refused.
+fn hold_folder(folder: &Path) -> Result<File, String> {
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ,
+            FILE_SHARE_WRITE,
+        };
+        options
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let held = options
+        .open(folder)
+        .map_err(|error| match error.raw_os_error() {
+            // ERROR_SHARING_VIOLATION: something is about to delete or move the folder.
+            Some(32) => "The folder is in use. Try again, or choose another folder.",
+            _ => NOT_LOCAL_EXPORT,
+        })?;
+    let meta = held.metadata().map_err(|_| NOT_LOCAL_EXPORT)?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(NOT_LOCAL_EXPORT.into());
+        }
+    }
+    if !meta.is_dir() {
+        return Err(NOT_LOCAL_EXPORT.into());
+    }
+    Ok(held)
+}
+
+/// Writes `bytes` into the reserved file, through a handle that is checked to be that file
+/// before anything is written.
+fn write_reserved(reserved: &ReservedOutput, bytes: &[u8]) -> std::io::Result<()> {
+    let mut options = fs::OpenOptions::new();
+    options.write(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let mut file = options.open(reserved.temp_path())?;
+    #[cfg(windows)]
+    if crate::output_file::file_identity(&file)? != reserved.identity() {
+        return Err(ErrorKind::Other.into());
+    }
+    std::io::Write::write_all(&mut file, bytes)?;
+    file.sync_all()
+}
+
+/// Saves the checksums of `paths` that have one as a checksum file named like `target`, and
+/// returns how many it lists and where it went. Like every Convertit output, the list never
+/// replaces a file: it is written to a temporary file of its own and then takes the first
+/// free name, `target` or `name (1).ext` and so on, in the same folder.
+fn export_to(
+    target: &Path,
+    paths: &[PathBuf],
+    hashes: &[Option<String>],
+) -> Result<(usize, PathBuf), String> {
+    export_held(target, paths, hashes, &mut || {})
+}
+
+/// [`export_to`], calling `written` just before the list takes its name.
+fn export_held(
+    target: &Path,
+    paths: &[PathBuf],
+    hashes: &[Option<String>],
+    written: &mut dyn FnMut(),
+) -> Result<(usize, PathBuf), String> {
+    let folder = target.parent().ok_or(NOT_LOCAL_EXPORT)?;
+    let name = target.file_name().ok_or(NOT_LOCAL_EXPORT)?;
+    // Held until the list is in place, so the check below stays true of the folder.
+    let _held = hold_folder(folder)?;
+    // The folder must be a plain folder on a local drive, reached through no link.
+    let classified =
+        inputs::classify_any_file(&[folder.to_path_buf()]).map_err(|_| NOT_LOCAL_EXPORT)?;
+    if classified.skipped.folders != 1 {
+        return Err(NOT_LOCAL_EXPORT.into());
+    }
+    let files: Vec<(&Path, &str)> = paths
+        .iter()
+        .zip(hashes)
+        .filter_map(|(path, hash)| Some((path.as_path(), hash.as_deref()?)))
+        .collect();
+    let text = checksum_list::list_text(folder, files.iter().copied()).ok_or(
+        "A file name holds characters a checksum list can't record exactly, so no list was saved.",
+    )?;
+    // Every list saved here must open again with Open checksum file.
+    if text.len() as u64 > checksum_list::MAX_LIST_BYTES {
+        return Err(
+            "This list would be too large to open again. Save it in the folder that \
+                    holds the files, so it can name them more briefly."
+                .into(),
+        );
+    }
+    let failed = |error: PublishError| format!("The checksum list could not be saved. {error}");
+    let mut reserved = ReservedOutput::create(folder).map_err(failed)?;
+    reserved.keep().map_err(failed)?;
+    write_reserved(&reserved, text.as_bytes())
+        .map_err(|_| "The checksum list could not be saved.".to_string())?;
+    written();
+    // Planned from the bare name, so the name itself is the first candidate.
+    let wanted = Path::new(name);
+    let extension = wanted
+        .extension()
+        .map(|extension| extension.to_string_lossy())
+        .filter(|extension| {
+            (1..=16).contains(&extension.len())
+                && extension.bytes().all(|b| b.is_ascii_alphanumeric())
+        })
+        .map_or_else(|| "txt".to_string(), |extension| extension.into_owned());
+    let existing: Vec<_> = fs::read_dir(folder)
+        .map(|entries| {
+            entries
+                .filter_map(Result::ok)
+                .map(|entry| entry.file_name())
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut planner = OutputPlanner::new(folder, existing);
+    let candidates = std::iter::from_fn(|| planner.plan(wanted, &extension).ok());
+    let saved = reserved.publish_first_free(candidates).map_err(failed)?;
+    Ok((files.len(), saved))
 }
 
 /// Hashes `paths` in order and reports each step to `send`. Progress counts each file at
@@ -758,6 +981,211 @@ not a line
                 .iter()
                 .any(|update| update.contains("not on a local drive"))
         );
+    }
+
+    #[test]
+    fn a_saved_list_holds_every_checksum_and_opens_again() {
+        let tmp = TempDir::new("export");
+        let abc = tmp.file("abc.txt", b"abc");
+        fs::create_dir(tmp.0.join("sub")).unwrap();
+        let empty = tmp.0.join("sub").join("empty.bin");
+        fs::write(&empty, b"").unwrap();
+        let gone = tmp.0.join("gone.txt");
+        let paths = [abc.clone(), gone, empty.clone()];
+        let hashes = [Some(hash(&abc).unwrap()), None, Some(hash(&empty).unwrap())];
+        let target = tmp.0.join("SHA256SUMS.txt");
+
+        assert_eq!(export_to(&target, &paths, &hashes), Ok((2, target.clone())));
+        let (listed, names, expected, unreadable) = list_from(&target).unwrap();
+        assert_eq!(listed, [abc, empty]);
+        assert_eq!(names, ["abc.txt", "sub/empty.bin"]);
+        assert_eq!(
+            expected,
+            [hashes[0].clone().unwrap(), hashes[2].clone().unwrap()]
+        );
+        assert_eq!(unreadable, 0);
+        // An earlier list keeps its name and contents; the new one takes the next name.
+        assert_eq!(
+            export_to(&target, &paths, &hashes),
+            Ok((2, tmp.0.join("SHA256SUMS (1).txt")))
+        );
+        assert_eq!(
+            fs::read(&target).unwrap(),
+            fs::read(tmp.0.join("SHA256SUMS (1).txt")).unwrap()
+        );
+        // Only the lists are left behind, no temporary file.
+        let mut entries: Vec<_> = fs::read_dir(&tmp.0)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        entries.sort();
+        assert_eq!(
+            entries,
+            ["SHA256SUMS (1).txt", "SHA256SUMS.txt", "abc.txt", "sub"]
+        );
+    }
+
+    #[test]
+    fn a_list_never_replaces_a_file_or_a_folder() {
+        let tmp = TempDir::new("export-refused");
+        let abc = tmp.file("abc.txt", b"abc");
+        let paths = [abc.clone()];
+        let hashes = [Some(hash(&abc).unwrap())];
+        assert_eq!(
+            export_to(&tmp.0.join("ABC.TXT"), &paths, &hashes),
+            Ok((1, tmp.0.join("ABC (1).txt")))
+        );
+        assert_eq!(fs::read(&abc).unwrap(), b"abc");
+
+        fs::create_dir(tmp.0.join("folder")).unwrap();
+        let (_, saved) = export_to(&tmp.0.join("folder"), &paths, &hashes).unwrap();
+        assert_eq!(saved, tmp.0.join("folder.txt"));
+        assert!(tmp.0.join("folder").is_dir());
+
+        assert!(export_to(&tmp.0.join("gone").join("list.txt"), &paths, &hashes).is_err());
+    }
+
+    /// A Windows name that is not valid Unicode can't be written exactly in a UTF-8 list,
+    /// so no list is saved rather than one naming another file.
+    #[cfg(windows)]
+    #[test]
+    fn a_name_a_list_cannot_hold_exactly_is_not_saved() {
+        use std::os::windows::ffi::OsStringExt;
+        let tmp = TempDir::new("export-surrogate");
+        let odd = tmp.0.join(std::ffi::OsString::from_wide(&[
+            u16::from(b'a'),
+            0xD800,
+            u16::from(b'.'),
+            u16::from(b'b'),
+            u16::from(b'i'),
+            u16::from(b'n'),
+        ]));
+        fs::write(&odd, b"odd").unwrap();
+        let hashes = [Some(hash(&odd).unwrap())];
+        let refused = export_to(&tmp.0.join("list.txt"), std::slice::from_ref(&odd), &hashes);
+        assert!(refused.unwrap_err().contains("can't record exactly"));
+        assert_eq!(fs::read_dir(&tmp.0).unwrap().count(), 1);
+    }
+
+    /// A list too large for Open checksum file is not saved: long full names add up.
+    #[test]
+    fn a_list_too_large_to_open_again_is_not_saved() {
+        let tmp = TempDir::new("export-large");
+        fs::create_dir(tmp.0.join("out")).unwrap();
+        // About 4,300 characters, in folders of 215.
+        let long: PathBuf = (0..20)
+            .map(|n| format!("{n:02}{}", "d".repeat(213)))
+            .collect();
+        fs::create_dir_all(tmp.0.join(&long)).unwrap();
+        let paths: Vec<PathBuf> = (0..1000)
+            .map(|n| tmp.0.join(&long).join(format!("{n}.bin")))
+            .collect();
+        let hashes = vec![Some("ab".repeat(32)); paths.len()];
+        let refused = export_to(&tmp.0.join("out").join("list.txt"), &paths, &hashes);
+        assert!(refused.unwrap_err().contains("too large to open again"));
+        assert_eq!(fs::read_dir(tmp.0.join("out")).unwrap().count(), 0);
+        // Named from their own folder, the same files fit.
+        let (count, list) = export_to(&tmp.0.join(&long).join("list.txt"), &paths, &hashes)
+            .unwrap_or_else(|error| panic!("{error}"));
+        assert_eq!(count, 1000);
+        assert_eq!(list_from(&list).unwrap().2.len(), 1000);
+    }
+
+    /// A chosen file moved to the list's name at the last moment keeps it, and its contents.
+    #[test]
+    fn a_file_that_takes_the_name_first_is_kept() {
+        let tmp = TempDir::new("export-late");
+        let source = tmp.file("source.txt", b"keep");
+        let target = tmp.0.join("list.txt");
+        let hashes = [Some(hash(&source).unwrap())];
+        let saved = export_held(&target, std::slice::from_ref(&source), &hashes, &mut || {
+            fs::rename(&source, &target).unwrap();
+        });
+        assert_eq!(saved, Ok((1, tmp.0.join("list (1).txt"))));
+        assert_eq!(fs::read(&target).unwrap(), b"keep");
+    }
+
+    /// Before the list takes its name, neither the folder nor one above it can be moved and
+    /// replaced by a junction to the chosen file's folder.
+    #[cfg(windows)]
+    #[test]
+    fn a_held_folder_cannot_be_swapped_for_a_link_while_the_list_is_saved() {
+        let tmp = TempDir::new("export-swap");
+        fs::create_dir(tmp.0.join("sources")).unwrap();
+        let source = tmp.file(r"sources\important.txt", b"keep");
+        let above = tmp.0.join("above");
+        let output = above.join("output");
+        fs::create_dir_all(&output).unwrap();
+        let hashes = [Some(hash(&source).unwrap())];
+        for moved in [output.clone(), above.clone()] {
+            let mut tried = None;
+            let saved = export_held(
+                &output.join("important.txt"),
+                std::slice::from_ref(&source),
+                &hashes,
+                &mut || {
+                    let renamed = fs::rename(&moved, tmp.0.join("moved"));
+                    if renamed.is_ok() {
+                        std::process::Command::new("cmd")
+                            .args(["/C", "mklink", "/J"])
+                            .arg(&moved)
+                            .arg(tmp.0.join("sources"))
+                            .output()
+                            .unwrap();
+                    }
+                    tried = Some(renamed);
+                },
+            );
+            let renamed = tried.expect("the list was written");
+            assert!(renamed.is_err(), "{moved:?} was moved while held");
+            assert_eq!(saved, Ok((1, output.join("important.txt"))));
+            assert_eq!(fs::read(&source).unwrap(), b"keep");
+            fs::remove_file(output.join("important.txt")).unwrap();
+        }
+    }
+
+    /// The short 8.3 name of `path`, if the drive keeps those.
+    #[cfg(windows)]
+    fn short_name(path: &Path) -> Option<PathBuf> {
+        use std::os::windows::ffi::{OsStrExt, OsStringExt};
+        use windows_sys::Win32::Storage::FileSystem::GetShortPathNameW;
+        let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+        let mut buffer = vec![0u16; 1024];
+        // SAFETY: `wide` ends in a NUL and `buffer` holds the length passed.
+        let len = unsafe { GetShortPathNameW(wide.as_ptr(), buffer.as_mut_ptr(), 1024) };
+        let short = PathBuf::from(std::ffi::OsString::from_wide(&buffer[..len as usize]));
+        (len > 0 && len < 1024 && short != path).then_some(short)
+    }
+
+    /// Every other spelling of a chosen file still names that file, which is never replaced.
+    #[cfg(windows)]
+    #[test]
+    fn a_list_never_replaces_a_chosen_file_under_another_name() {
+        let tmp = TempDir::new("export-alias");
+        let source = tmp.file("source file.txt", b"keep");
+        let verbatim = PathBuf::from(format!(r"\\?\{}", source.display()));
+        let accented = tmp.file("Ünïcode.txt", b"keep");
+        let linked = tmp.0.join("hard link.txt");
+        fs::hard_link(&source, &linked).unwrap();
+        let mut aliases = vec![
+            (verbatim.clone(), source.clone()),
+            (source.clone(), verbatim),
+            (accented.clone(), tmp.0.join("üNÏCODE.TXT")),
+            (source.clone(), linked),
+        ];
+        match short_name(&source) {
+            Some(short) => aliases.push((source.clone(), short)),
+            None => eprintln!("This drive keeps no 8.3 names; that case was not checked."),
+        }
+        for (chosen, target) in aliases {
+            let hashes = [Some(hash(&chosen).unwrap())];
+            let saved = export_to(&target, std::slice::from_ref(&chosen), &hashes);
+            let (count, list) = saved.unwrap_or_else(|error| panic!("{target:?}: {error}"));
+            assert_eq!(count, 1);
+            assert_ne!(list.file_name(), target.file_name());
+            assert_eq!(list_from(&list).unwrap().2, hashes.map(Option::unwrap));
+            assert_eq!(fs::read(&chosen).unwrap(), b"keep");
+        }
     }
 
     #[test]

@@ -4,6 +4,7 @@ import {
   type ChecksumPick,
   type ChecksumUpdate,
   comparison,
+  type ExportOutcome,
   expectedHash,
   type FileRow,
   newRunId,
@@ -33,6 +34,8 @@ export function ChecksumsPanel({ desktop }: { desktop: boolean }) {
   const [outcome, setOutcome] = useState('');
   // Only a run that reached every file gets the summary; a stopped or failed one keeps its outcome.
   const [completed, setCompleted] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [saveStatus, setSaveStatus] = useState('');
   const [expectedText, setExpectedText] = useState('');
   const run = useRef(0);
   const expected = expectedHash(expectedText);
@@ -42,7 +45,7 @@ export function ChecksumsPanel({ desktop }: { desktop: boolean }) {
 
   /** Chooses files, or opens a checksum file and takes the files it lists. */
   async function chooseFiles(command: 'choose_checksum_files' | 'open_checksum_list') {
-    if (picking || running) return;
+    if (picking || running || saving) return;
     setPicking(true);
     setPickStatus('Waiting for the file dialog…');
     try {
@@ -56,6 +59,7 @@ export function ChecksumsPanel({ desktop }: { desktop: boolean }) {
       setVersion(pick.version);
       setOutcome('');
       setCompleted(false);
+      setSaveStatus('');
       if (pick.kind === 'listed') {
         const lines = pick.unreadableLines;
         const skipped = lines ? ` ${lines} line${lines === 1 ? ' was' : 's were'} not understood and skipped.` : '';
@@ -72,7 +76,7 @@ export function ChecksumsPanel({ desktop }: { desktop: boolean }) {
   }
 
   async function calculate() {
-    if (version === null || running || picking) return;
+    if (version === null || running || picking || saving) return;
     const id = newRunId();
     run.current = id;
     setRunning(true);
@@ -80,6 +84,7 @@ export function ChecksumsPanel({ desktop }: { desktop: boolean }) {
     setBytes({ done: 0, total: 0 });
     setOutcome('Calculating…');
     setCompleted(false);
+    setSaveStatus('');
     let current: FileRow[] = rows.map((row) => ({ ...row, sha256: null, error: null }));
     setRows(current);
     const channel = new Channel<ChecksumUpdate>((update) => {
@@ -120,6 +125,25 @@ export function ChecksumsPanel({ desktop }: { desktop: boolean }) {
     }
   }
 
+  /** Saves the checksums found so far as a checksum file where the user chooses. */
+  async function save() {
+    if (version === null || running || picking || saving) return;
+    setSaving(true);
+    setSaveStatus('Waiting for the file dialog…');
+    try {
+      const saved = await invoke<ExportOutcome>('export_checksums', { version });
+      setSaveStatus(
+        saved.kind === 'cancelled'
+          ? 'Dialog cancelled. Nothing was saved.'
+          : `Saved the checksums of ${files(saved.count)} in ${saved.name}.`,
+      );
+    } catch (error) {
+      setSaveStatus(errorText(error, 'The checksum list could not be saved.'));
+    } finally {
+      setSaving(false);
+    }
+  }
+
   async function stop() {
     if (!running || cancelling) return;
     setCancelling(true);
@@ -138,7 +162,7 @@ export function ChecksumsPanel({ desktop }: { desktop: boolean }) {
           <button
             type="button"
             className="btn"
-            disabled={!desktop || picking || running}
+            disabled={!desktop || picking || running || saving}
             onClick={() => void chooseFiles('choose_checksum_files')}
           >
             {picking ? 'Choosing…' : 'Choose files'}
@@ -146,7 +170,7 @@ export function ChecksumsPanel({ desktop }: { desktop: boolean }) {
           <button
             type="button"
             className="btn btn-quiet"
-            disabled={!desktop || picking || running}
+            disabled={!desktop || picking || running || saving}
             onClick={() => void chooseFiles('open_checksum_list')}
           >
             Open checksum file
@@ -181,7 +205,7 @@ export function ChecksumsPanel({ desktop }: { desktop: boolean }) {
           <button
             type="button"
             className="btn"
-            disabled={!desktop || version === null || running || picking}
+            disabled={!desktop || version === null || running || picking || saving}
             onClick={() => void calculate()}
           >
             {running ? 'Calculating…' : 'Calculate checksums'}
@@ -189,6 +213,16 @@ export function ChecksumsPanel({ desktop }: { desktop: boolean }) {
           {running && (
             <button type="button" className="btn btn-quiet" disabled={cancelling} onClick={() => void stop()}>
               {cancelling ? 'Stopping…' : 'Stop'}
+            </button>
+          )}
+          {!running && rows.some((row) => row.sha256) && (
+            <button
+              type="button"
+              className="btn btn-quiet"
+              disabled={!desktop || picking || saving}
+              onClick={() => void save()}
+            >
+              {saving ? 'Saving…' : 'Save checksum list'}
             </button>
           )}
         </div>
@@ -203,6 +237,7 @@ export function ChecksumsPanel({ desktop }: { desktop: boolean }) {
           </div>
         )}
         <p role="status">{completed && !running ? summaryText(rows, expected) : outcome}</p>
+        <p role="status">{saveStatus}</p>
         {rows.length > 0 ? (
           <ol className="checksum-list" aria-label={`Checksums, ${files(rows.length)}`}>
             {rows.map((row, index) => {

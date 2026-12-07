@@ -53,6 +53,7 @@ Compress takes only PDFs so far. To save space with audio or images, use the sma
 | Desktop app with navigation between Convert, Compress, Merge, Split, Pages, Rename and Checksums sections | ✅ Available |
 | Choose MP4, M4A and WAV files and JPEG, PNG and WebP images in Convert (up to 1,000 at once) | ✅ Available |
 | Drag and drop files into Convert, Compress, Merge, Split and Pages | ✅ Available |
+| Open files with Convertit from File Explorer's right-click menu | 🚧 In progress |
 | See details of each chosen MP4, M4A or WAV file (length, audio and video tracks) | ✅ Available |
 | Save the audio of MP4, M4A and WAV files as MP3, M4A, WAV or FLAC | ✅ Available |
 | Keep original: copy the audio as it is, or convert it with a note when it can't be kept | ✅ Available |
@@ -76,6 +77,7 @@ Compress takes only PDFs so far. To save space with audio or images, use the sma
 | Split audio and video by time, with fast and accurate cuts | ✅ Available |
 | Saved presets and watched folders | 📋 Planned |
 | Windows installer | 🚧 In progress |
+| Portable copy: unzip it and run it, with its data kept beside it | 🚧 In progress |
 | macOS and Linux | 📋 Planned |
 
 ## What's next
@@ -109,10 +111,14 @@ Compress takes only PDFs so far. To save space with audio or images, use the sma
 - A per-user Windows installer is built and test-installed for every pull request and every push to `main`. It includes the PDF engine, Convertit's licence and the notices of everything it ships.
 - Convertit builds its own small FFmpeg from source, with only what it uses and no network code, and publishes it with its source. The installer puts it in the `engine` folder, where Convertit looks for it, and its check makes an MP3 with the installed copy. The audio and video tests run against it in CI.
 - Convert adds WAV and FLAC. Keep original replaces the M4A copy of AAC audio: it copies AAC, ALAC, MP3, FLAC and WAV-style PCM audio as it is into a file of its own type, and converts anything else, saying so.
+- Files opened with Convertit go to the window already open, which comes to the front, and are checked like a drop. The installer registers **Convert with Convertit** in File Explorer's right-click menu for MP4, M4A, WAV, JPEG, PNG, WebP and PDF files, and uninstalling removes it. On Windows 11 it should appear under **Show more options**. CI checks the registry entries, but the menu has not yet been tried in File Explorer by hand.
+- A portable copy runs from a folder on a local drive, such as a USB stick, without being installed. From a network share it cannot run its engines, because Convertit runs engines only from local drives. With `portable.txt` beside `convertit.exe`, Convertit keeps its data, including WebView2's, in a `data` folder beside it. If that folder cannot be written, it says why. If Microsoft's WebView2 Runtime is missing, Convertit says where to get it.
 
 ## Download
 
-There is no release yet. Each CI run builds an unsigned test installer, kept for 14 days as the run's `convertit-installer-<commit>` artifact on the [Windows build](https://github.com/TheAnalystAbdalrahman/Convertit/actions/workflows/windows.yml) page (you need to be signed in to GitHub to download it). It is about 14 MB, installs for your Windows account only, with no administrator rights, and includes Convertit's FFmpeg and qpdf, the engines that the audio, video and PDF features use. Windows may warn that it is from an unknown publisher, because it is not signed.
+There is no release yet. Each CI run builds an unsigned test installer, kept for 14 days as the run's `convertit-installer-<commit>` artifact on the [Windows build](https://github.com/TheAnalystAbdalrahman/Convertit/actions/workflows/windows.yml) page (you need to be signed in to GitHub to download it). It is about 14 MB, installs for your Windows account only, with no administrator rights, and includes Convertit's FFmpeg and qpdf, the engines that the audio, video and PDF features use. Windows may warn that it is from an unknown publisher, because it is not signed. It registers **Convert with Convertit** in File Explorer's right-click menu for the files Convertit opens. The menu has not yet been tried in File Explorer by hand.
+
+Each run also builds a portable copy, kept as the `convertit-portable-<commit>` artifact, about 16 MB. Unzip it to a folder on a local drive, such as a USB stick, and run `Convertit\convertit.exe`; from a network share it cannot run its engines. It needs no installation and keeps its data in a `data` folder beside it. It needs Microsoft's WebView2 Runtime, which Windows 11 includes; if the runtime is missing, Convertit says where to get it. The portable copy does not add the File Explorer entry. It has not yet been tried by hand from a USB stick or on another PC.
 
 To build it yourself, follow [Windows development](#windows-development) below. [docs/architecture/windows-installer.md](docs/architecture/windows-installer.md) explains how the installer is built and checked.
 
@@ -143,7 +149,7 @@ To type-check and bundle the frontend, run `npm run build`. To run the frontend 
 
 ## Continuous integration
 
-`.github/workflows/windows.yml` runs on pull requests targeting `main` and on pushes to `main`. It uses a `windows-2025` runner, Node.js from `.node-version`, and the Rust toolchain pinned in `rust-toolchain.toml`. It checks formatting, the Cargo lockfile and the licences of third-party code, runs the frontend tests, compiles the release executable without bundling, runs Clippy and runs the Rust tests. Before the Rust tests, it downloads the qpdf and FFmpeg releases pinned in `scripts/dev-pdf-engine-lock.json` and `scripts/dev-media-engine-lock.json`, checks their sizes and SHA-256s, and makes the MP4 test files, so the PDF, audio and video tests run the real engines. It then builds the Windows installer, installs it silently, checks the installed files, runs the installed qpdf and makes an MP3 with the installed FFmpeg, uninstalls it, and uploads the installer with its SHA-256 as an artifact.
+`.github/workflows/windows.yml` runs on pull requests targeting `main` and on pushes to `main`. It uses a `windows-2025` runner, Node.js from `.node-version`, and the Rust toolchain pinned in `rust-toolchain.toml`. It checks formatting, the Cargo lockfile and the licences of third-party code, runs the frontend tests, compiles the release executable without bundling, runs Clippy and runs the Rust tests. Before the Rust tests, it downloads the qpdf and FFmpeg releases pinned in `scripts/dev-pdf-engine-lock.json` and `scripts/dev-media-engine-lock.json`, checks their sizes and SHA-256s, and makes the MP4 test files, so the PDF, audio and video tests run the real engines. It then builds the Windows installer, installs it silently, checks the installed files, runs the installed qpdf and makes an MP3 with the installed FFmpeg, uninstalls it, and uploads the installer with its SHA-256 as an artifact. It checks that installing adds the File Explorer entries and uninstalling removes them. It then builds the portable zip and unpacks it to a folder whose name has a space and non-Latin characters. It checks the copy like an installation and runs it. It confirms that Convertit kept its data beside it, added nothing at the top of `%APPDATA%` or `%LOCALAPPDATA%` (apart from a `Temp` folder in either, which it does not check), and wrote nothing that names Convertit under `HKEY_CURRENT_USER\Software`, then uploads the zip.
 
 `.github/workflows/ffmpeg-engine.yml` builds Convertit's FFmpeg from source when its recipe changes, and tests it on Windows. Run by hand on `main`, it publishes the build as an `engine-ffmpeg-<version>-<n>` prerelease with its source; see [docs/architecture/ffmpeg-packaging.md](docs/architecture/ffmpeg-packaging.md).
 
