@@ -299,6 +299,20 @@ fn inspect(path: &Path, supported: impl Fn(&Path) -> bool) -> Kind {
 mod tests {
     use super::*;
     use std::cell::Cell;
+
+    /// The Explorer menu entry (#134) is offered for exactly the types Convertit opens.
+    #[test]
+    fn the_explorer_menu_lists_every_type_convertit_opens() {
+        let hook = include_str!("../windows/explorer-menu.nsh");
+        let listed = |verb: &str| -> Vec<&str> {
+            let prefix = format!("!insertmacro {verb} ");
+            hook.lines()
+                .filter_map(|line| line.trim().strip_prefix(prefix.as_str()))
+                .collect()
+        };
+        assert_eq!(listed("CONVERTIT_ADD_VERB"), CONVERT_EXTENSIONS);
+        assert_eq!(listed("CONVERTIT_REMOVE_VERB"), CONVERT_EXTENSIONS);
+    }
     use std::io::ErrorKind;
     use std::sync::atomic::{AtomicUsize, Ordering};
 

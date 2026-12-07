@@ -155,6 +155,8 @@ jobs:
           # pinned engines runs too.
           python -m unittest discover -s scripts -p 'test_check_install.py'
           if ($LASTEXITCODE -ne 0) { throw 'the check_install tests failed' }
+          python -m unittest discover -s scripts -p 'test_check_explorer_menu.py'
+          if ($LASTEXITCODE -ne 0) { throw 'the check_explorer_menu tests failed' }
           $setup = @(Get-ChildItem src-tauri/target/release/bundle/nsis/*-setup.exe)
           if ($setup.Count -ne 1) { throw "expected one installer, found $($setup.Count)" }
           $dir = Join-Path $env:RUNNER_TEMP 'convertit-install'
@@ -162,11 +164,15 @@ jobs:
           if ($install.ExitCode -ne 0) { throw "the installer exited with $($install.ExitCode)" }
           python -I scripts/check_install.py $dir
           if ($LASTEXITCODE -ne 0) { throw 'the installation does not match' }
+          python -I scripts/check_explorer_menu.py --present $dir
+          if ($LASTEXITCODE -ne 0) { throw 'the File Explorer menu entry is not as expected' }
           $uninstall = Start-Process -FilePath (Join-Path $dir 'uninstall.exe') -ArgumentList '/S' -Wait -PassThru
           if ($uninstall.ExitCode -ne 0) { throw "the uninstaller exited with $($uninstall.ExitCode)" }
           for ($i = 0; $i -lt 120 -and (Test-Path $dir); $i++) { Start-Sleep -Milliseconds 500 }
           if (Test-Path $dir) { Get-ChildItem -Recurse $dir; throw 'the uninstaller left files behind' }
           Write-Output 'uninstalled; the folder is gone'
+          python -I scripts/check_explorer_menu.py --absent
+          if ($LASTEXITCODE -ne 0) { throw 'the uninstaller left the File Explorer menu entry' }
 
       - name: Record the installer's checksum
         working-directory: src-tauri/target/release/bundle/nsis
