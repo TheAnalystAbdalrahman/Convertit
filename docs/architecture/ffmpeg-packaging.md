@@ -53,7 +53,7 @@ Decided on 2026-12-07 by the project owner: **Convertit ships its own minimal LG
 | Licence | LGPL-2.1-or-later. Not `--enable-gpl`, `--enable-version3` or `--enable-nonfree`; LAME is LGPL-2.0-or-later. |
 | Scope | Audio, as Convertit does today: the formats in section 5. Video encoders are added when #23 starts, after its own licensing and patent review. |
 | Network | None: `--disable-network`, and only the `file` and `pipe` protocols. |
-| Linking | Static `ffmpeg.exe` and `ffprobe.exe`, with no DLLs. Every part is LGPL or more permissive, and its full source is offered (section 6), which lets anyone rebuild and relink it. |
+| Linking | Static `ffmpeg.exe` and `ffprobe.exe`, with no DLLs. FFmpeg and LAME are LGPL, and their complete corresponding source and build recipe are offered (section 6), so anyone can rebuild and relink them. The MinGW runtime is linked in too, under its own permissive terms, and so is libgcc, which is GPL-3.0 with the GCC Runtime Library Exception (section 7). |
 | Toolchain | Cross-compiled on GitHub's `ubuntu-24.04` runner with the distribution's mingw-w64 GCC (`x86_64-w64-mingw32-`). The package versions are recorded with each build. |
 
 Why: the prebuilt archive is about 162 MB installed and includes network, device and GPU code that Convertit never uses. It ships only FFmpeg's own `LICENSE.txt`, and its sources and notices would have to be collected by hand for about 30 libraries. A build from source is much smaller, holds no network code, and needs the sources and notices of only FFmpeg, LAME and the MinGW runtime. The cost is a build pipeline, which runs only when the engine changes.
@@ -62,25 +62,28 @@ Why: the prebuilt archive is about 162 MB installed and includes network, device
 
 FFmpeg is configured with `--disable-everything`, then only these are enabled:
 
-| Kind | Enabled | Why |
+| Kind | Enabled (configure names) | Why |
 |---|---|---|
 | Programs | `ffmpeg`, `ffprobe` (not `ffplay`) | Converting, cutting and joining; reading files' details. |
 | Protocols | `file`, `pipe` | Local files only. |
-| Demuxers | `mov` (MP4, M4A), `wav`, `mp3`, `aac`, `concat`, `flac`, `matroska` (WebM in tests) | Inputs, checking outputs, Merge's file list. |
-| Muxers | `mp4`, `ipod`, `mov`, `mp3`, `wav`, `null`, `s16le`, `flac`, `webm` | Outputs and checks; `flac` and `webm` for test fixtures. |
-| Audio decoders | `aac`, `mp3`, `mp3float`, `alac`, `flac`, `opus`, `vorbis`, PCM | Audio tracks found in MP4, M4A and WAV files. |
-| Video decoders | `h264`, `hevc`, `mpeg4`, `vp9`, `av1` (native) | Reading video tracks' details. Video is copied, never re-encoded. |
-| Parsers | `aac`, `mpegaudio`, `h264`, `hevc`, `mpeg4video`, `vp9`, `av1`, `opus`, `flac` | Stream details and copying. |
+| Input devices | `lavfi` only, so `avdevice` stays | The tests make their fixtures with `-f lavfi`. No capture device is built. |
+| Demuxers | `mov` (MP4, M4A), `wav`, `mp3`, `aac`, `ac3`, `eac3`, `concat`, `flac`, `matroska` (WebM) | Inputs, checking outputs, Merge's file list, test fixtures. |
+| Muxers | `mp4`, `ipod`, `mov`, `mp3`, `wav`, `null`, `pcm_s16le` (`-f s16le`), `flac`, `webm` | Outputs and checks; `flac` and `webm` for test fixtures. |
+| Audio decoders | `aac`, `mp3`, `mp3float`, `alac`, `flac`, `opus`, `vorbis`, `ac3`, `eac3`, and `pcm_u8`, `pcm_s16le`, `pcm_s16be`, `pcm_s24le`, `pcm_s24be`, `pcm_s32le`, `pcm_s32be`, `pcm_f32le`, `pcm_f32be`, `pcm_f64le`, `pcm_f64be`, `pcm_alaw`, `pcm_mulaw`, `adpcm_ms`, `adpcm_ima_wav` | Every audio codec Merge accepts (`JOINABLE_AUDIO` in `media_join.rs`), plus what WAV files commonly hold. Convert and accurate cuts decode them. |
+| Video decoders | `h264`, `hevc`, `mpeg4`, `vp9`, `wrapped_avframe` | Reading video tracks' details, and lavfi's frames in tests. Video is copied, never re-encoded. FFmpeg's own `av1` decoder needs a hardware accelerator, so AV1 tracks are read through the `av1` parser and container only. |
+| Parsers | `aac`, `ac3` (also E-AC-3), `mpegaudio`, `h264`, `hevc`, `mpeg4video`, `vp9`, `av1`, `opus`, `flac`, `vorbis` | Stream details and copying. |
 | Bitstream filters | `aac_adtstoasc`, `h264_mp4toannexb`, `hevc_mp4toannexb`, `extract_extradata`, `vp9_superframe` | Stream copy between containers. |
 | Encoders | `libmp3lame`, `aac`, `pcm_s16le`, `flac`, `mpeg4` | MP3 and M4A outputs; `flac` and `mpeg4` only make test fixtures. |
-| Filters | `aresample`, `aformat`, `anull`, `format`, `null`, `scale`, and the `sine`, `aevalsrc`, `anoisesrc`, `testsrc2` sources | Format conversion FFmpeg inserts itself; the sources make test fixtures. |
+| Filters | `abuffer`, `abuffersink`, `buffer`, `buffersink`, `aresample`, `aformat`, `anull`, `null`, `format`, `scale`, `atrim`, `trim`, `asetpts`, `setpts`, and the sources `sine`, `aevalsrc`, `anoisesrc`, `testsrc`, `testsrc2`, `color` | Conversions and cuts FFmpeg sets up itself; the sources make test fixtures. |
+
+Two tests encode transparent VP9 with `libvpx-vp9`, to check that WebM's `alpha_mode` tag is read. That encoder would add libvpx, with its own source and notices, only for a test. Instead, those two clips become small committed fixtures, made by a script with the development engine, and the test reads them; the shipped engine only decodes VP9.
 
 This list is the starting point. The PR that switches Convertit to the build runs every FFmpeg test against it, and anything they need that is missing is added there, with the reason. Encoders and filters that only make test fixtures add little size and are kept, so the tests run on the engine that ships.
 
 ## 6. Build, publication and source offer
 
 - `scripts/build_ffmpeg.sh` downloads the two tarballs, checks their SHA-256 (and FFmpeg's signature), and builds LAME, then FFmpeg, with the configuration above.
-- A GitHub Actions workflow runs it by hand (`workflow_dispatch`) or when the recipe changes. It publishes a prerelease in this repository, tagged `engine-ffmpeg-<version>-<n>`, holding:
+- A GitHub Actions workflow builds and tests it on pull requests that change the recipe. A manual run (`workflow_dispatch`) from `main` also publishes it; only that publishing job is given `contents: write`, the rest stay read-only. It publishes a prerelease in this repository, tagged `engine-ffmpeg-<version>-<n>`, holding:
   - `convertit-ffmpeg-<version>-<n>-win64.zip` (`ffmpeg.exe`, `ffprobe.exe`) and its SHA-256;
   - the exact source tarballs used, the build script, and the configure line and toolchain versions, as the LGPL source offer;
   - the licence texts (section 7).
@@ -89,11 +92,11 @@ This list is the starting point. The PR that switches Convertit to the build run
 ## 7. Notices the installer ships
 
 Through `notices/engines.json`, as for qpdf:
-- FFmpeg: its LGPL-2.1 text (`COPYING.LGPLv2.1`) and copyright notice;
-- LAME: its `COPYING` (LGPL-2.0) and copyright notice;
-- mingw-w64's runtime and winpthreads, linked statically: their licence texts;
-- GCC's runtime library exception, for libgcc;
-- where the corresponding source is: the release in section 6.
+- FFmpeg: its LGPL-2.1 text (`COPYING.LGPLv2.1`) and copyright notice, plus the notices of any code inside FFmpeg that is under other terms. FFmpeg's `LICENSE.md` lists such code. For example, its IDCT, used by the MPEG-4 decoder and encoder, is derived from the Independent JPEG Group's code, which asks for the statement that the software "is based in part on the work of the Independent JPEG Group". The build PR checks every entry in `LICENSE.md` against the objects the configuration compiles, and records which notices apply.
+- LAME: its `COPYING` (LGPL-2.0) and the copyright notice in its `README`.
+- The mingw-w64 runtime and winpthreads, linked in statically: their licence texts, from the toolchain packages.
+- libgcc: GPL-3.0 with the GCC Runtime Library Exception, which allows it to be linked into programs under other licences.
+- Where the corresponding source is: the release in section 6.
 
 ## 8. Before a release includes it
 
