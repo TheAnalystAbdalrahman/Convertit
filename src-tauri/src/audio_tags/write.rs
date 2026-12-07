@@ -1,11 +1,17 @@
 //! Writing a music file's tags (#133). [`edit`] changes the tags of a copy the caller has
 //! made, never the source.
 //!
-//! Each format's main tag is edited where it stands, so what Convertit does not show, such
-//! as lyrics, ReplayGain or chapters, stays as it was, and the audio is not touched. Older
-//! tags that only fill in for the main one, such as ID3v1 or APE in an MP3, are folded into
-//! it and removed. Left in place, a field cleared in the main tag would still show from
-//! them, and ID3v1 cannot hold text such as Arabic.
+//! Every tag the file has gets the same edit, each where it stands, so what Convertit does
+//! not show, such as lyrics, ReplayGain or chapters, stays as it was, and the audio is not
+//! touched. An older tag beside the main one, such as ID3v1 or APE in an MP3, is edited too:
+//! otherwise a field cleared in the main tag would still show from it. ID3v1 holds only
+//! Latin-1 text, so a value it cannot hold, such as Arabic, clears that field there instead,
+//! and readers take the value from ID3v2.
+//!
+//! The file is read as the reader reads it, in lofty's default mode. A damaged tag that
+//! lofty cannot read is refused. A damaged part lofty skips is missing from the copy,
+//! though the source keeps it. lofty's strict mode would refuse ordinary files instead,
+//! such as an ID3v1 tag with no year.
 
 use std::fs::{File, OpenOptions};
 use std::io::{Seek, Write};
@@ -17,15 +23,17 @@ use lofty::flac::FlacFile;
 use lofty::id3::v2::Id3v2Version;
 use lofty::mp4::Mp4File;
 use lofty::mpeg::MpegFile;
-use lofty::ogg::{OggPictureStorage, OpusFile, VorbisFile};
+use lofty::ogg::{OpusFile, VorbisFile};
 use lofty::tag::items::Timestamp;
-use lofty::tag::{Accessor, ItemKey, MergeTag, SplitTag, Tag, TagType};
+use lofty::tag::{Accessor, ItemKey, MergeTag, SplitTag};
 use serde::Deserialize;
 
 use super::{AudioFormat, TagError, caused_by_allocation, check_format};
 
 /// The longest text a field may be set to, in characters.
 pub const TEXT_LIMIT: usize = 1000;
+/// The highest track number.
+pub const TRACK_LIMIT: u32 = 9999;
 
 /// One field's change.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
@@ -43,13 +51,14 @@ pub enum Change<T> {
 /// The changes to make to one file. A field left out is kept, so one edit can set the album
 /// of many files and leave each one's title alone.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
-#[serde(default, rename_all = "camelCase")]
+#[serde(default, deny_unknown_fields, rename_all = "camelCase")]
 pub struct TagEdit {
     pub title: Change<String>,
     pub artist: Change<String>,
     pub album: Change<String>,
     pub album_artist: Change<String>,
-    /// From 1. Clearing it clears the track total too.
+    /// From 1 to [`TRACK_LIMIT`]. The track total is kept when the number is set, and
+    /// cleared with it.
     pub track: Change<u32>,
     /// From 1 to 9999. Setting it replaces a full date with the year alone, unless the
     /// year is the same.
@@ -64,6 +73,8 @@ pub enum WriteError {
     Read(TagError),
     /// A value the edit asks for cannot be stored.
     Value(&'static str),
+    /// A FLAC file with an ID3v2 tag, which FLAC does not use and lofty cannot write.
+    FlacWithId3v2,
     /// The tags could not be written into the copy.
     NotWritten,
 }
@@ -73,6 +84,10 @@ impl WriteError {
         match self {
             Self::Read(error) => error.message(),
             Self::Value(message) => message,
+            Self::FlacWithId3v2 => {
+                "This FLAC file also carries an ID3v2 tag, which FLAC files do not use, so \
+                 Convertit does not edit its tags."
+            }
             Self::NotWritten => "The tags could not be written into the copy.",
         }
     }
@@ -81,13 +96,7 @@ impl WriteError {
 impl TagEdit {
     /// Checks the values before anything is written.
     pub fn check(&self) -> Result<(), WriteError> {
-        for field in [
-            &self.title,
-            &self.artist,
-            &self.album,
-            &self.album_artist,
-            &self.genre,
-        ] {
+        for field in self.texts() {
             if let Change::Set(text) = field {
                 if text.chars().count() > TEXT_LIMIT {
                     return Err(WriteError::Value("A tag can hold up to 1,000 characters."));
@@ -99,45 +108,74 @@ impl TagEdit {
                 }
             }
         }
-        if self.track == Change::Set(0) {
-            return Err(WriteError::Value("The track number starts at 1."));
+        if matches!(self.track, Change::Set(track) if !(1..=TRACK_LIMIT).contains(&track)) {
+            return Err(WriteError::Value(
+                "The track number must be from 1 to 9999.",
+            ));
         }
         if matches!(self.year, Change::Set(year) if !(1..=9999).contains(&year)) {
             return Err(WriteError::Value("The year must be from 1 to 9999."));
         }
         Ok(())
     }
+
+    fn texts(&self) -> [&Change<String>; 5] {
+        [
+            &self.title,
+            &self.artist,
+            &self.album,
+            &self.album_artist,
+            &self.genre,
+        ]
+    }
+
+    /// This edit for an ID3v1 tag, which holds only Latin-1 text: a value it cannot hold
+    /// clears the field there.
+    fn for_id3v1(&self) -> Self {
+        let latin1 = |change: &Change<String>| match change {
+            Change::Set(text) if text.chars().any(|c| u32::from(c) > 0xFF) => Change::Clear,
+            other => other.clone(),
+        };
+        Self {
+            title: latin1(&self.title),
+            artist: latin1(&self.artist),
+            album: latin1(&self.album),
+            album_artist: latin1(&self.album_artist),
+            genre: latin1(&self.genre),
+            ..self.clone()
+        }
+    }
 }
 
 /// Makes `edit` in the tags of the music file at `copy`, which must hold `format`. The file
-/// is changed in place, so `copy` is the caller's copy, never the source.
+/// is changed in place, so `copy` is the caller's copy, never the source. On an error the
+/// copy may be half written, and the caller discards it.
 pub fn edit(copy: &Path, format: AudioFormat, edit: &TagEdit) -> Result<(), WriteError> {
     edit.check()?;
     let mut file = OpenOptions::new()
         .read(true)
         .write(true)
         .open(copy)
-        .map_err(|_| WriteError::Read(TagError::Unreadable))?;
+        .map_err(|_| WriteError::NotWritten)?;
     let (found, options) = check_format(&mut file, format).map_err(WriteError::Read)?;
     match found {
         AudioFormat::Mp3 => {
             let mut mp3 = MpegFile::read_from(&mut file, options).map_err(read)?;
-            let old: Vec<Tag> = [
-                mp3.remove_id3v1().map(Tag::from),
-                mp3.remove_lyrics3().map(Tag::from),
-                mp3.remove_lyrics3v2().map(Tag::from),
-                mp3.remove_ape().map(Tag::from),
-            ]
-            .into_iter()
-            .flatten()
-            .collect();
             let id3v2 = mp3.remove_id3v2().unwrap_or_default();
             // An ID3v2.3 tag stays 2.3, for older players.
             let v23 = id3v2.original_version() == Id3v2Version::V3;
-            mp3.set_id3v2(edited(id3v2, edit, &old, false));
-            for tag in &old {
-                rewind(&mut file)?;
-                written(tag.tag_type().remove_from(&mut file, WriteOptions::new()))?;
+            mp3.set_id3v2(edited(id3v2, edit));
+            if let Some(tag) = mp3.remove_id3v1() {
+                mp3.set_id3v1(edited(tag, &edit.for_id3v1()));
+            }
+            if let Some(tag) = mp3.remove_ape() {
+                mp3.set_ape(edited(tag, edit));
+            }
+            if let Some(tag) = mp3.remove_lyrics3v2() {
+                mp3.set_lyrics3v2(edited(tag, edit));
+            }
+            if let Some(tag) = mp3.remove_lyrics3() {
+                mp3.set_lyrics3(edited(tag, &edit.for_id3v1()));
             }
             rewind(&mut file)?;
             written(mp3.save_to(&mut file, WriteOptions::new().use_id3v23(v23)))?;
@@ -145,36 +183,31 @@ pub fn edit(copy: &Path, format: AudioFormat, edit: &TagEdit) -> Result<(), Writ
         AudioFormat::M4a => {
             let mut m4a = Mp4File::read_from(&mut file, options).map_err(read)?;
             let ilst = m4a.remove_ilst().unwrap_or_default();
-            m4a.set_ilst(edited(ilst, edit, &[], false));
+            m4a.set_ilst(edited(ilst, edit));
             rewind(&mut file)?;
             written(m4a.save_to(&mut file, WriteOptions::new()))?;
         }
         AudioFormat::Flac => {
             let mut flac = FlacFile::read_from(&mut file, options).map_err(read)?;
-            // ID3v2 in a FLAC file is against its specification; what it says moves into
-            // the Vorbis comments.
-            let old: Vec<Tag> = flac.remove_id3v2().map(Tag::from).into_iter().collect();
-            let has_pictures = !flac.pictures().is_empty();
-            let comments = flac.remove_vorbis_comments().unwrap_or_default();
-            flac.set_vorbis_comments(edited(comments, edit, &old, has_pictures));
-            if !old.is_empty() {
-                rewind(&mut file)?;
-                written(TagType::Id3v2.remove_from(&mut file, WriteOptions::new()))?;
+            if flac.id3v2().is_some() {
+                return Err(WriteError::FlacWithId3v2);
             }
+            let comments = flac.remove_vorbis_comments().unwrap_or_default();
+            flac.set_vorbis_comments(edited(comments, edit));
             rewind(&mut file)?;
             written(flac.save_to(&mut file, WriteOptions::new()))?;
         }
         AudioFormat::OggVorbis => {
             let mut ogg = VorbisFile::read_from(&mut file, options).map_err(read)?;
             let comments = std::mem::take(ogg.vorbis_comments_mut());
-            *ogg.vorbis_comments_mut() = edited(comments, edit, &[], false);
+            *ogg.vorbis_comments_mut() = edited(comments, edit);
             rewind(&mut file)?;
             written(ogg.save_to(&mut file, WriteOptions::new()))?;
         }
         AudioFormat::Opus => {
             let mut opus = OpusFile::read_from(&mut file, options).map_err(read)?;
             let comments = std::mem::take(opus.vorbis_comments_mut());
-            *opus.vorbis_comments_mut() = edited(comments, edit, &[], false);
+            *opus.vorbis_comments_mut() = edited(comments, edit);
             rewind(&mut file)?;
             written(opus.save_to(&mut file, WriteOptions::new()))?;
         }
@@ -201,28 +234,25 @@ fn rewind(file: &mut File) -> Result<(), WriteError> {
 }
 
 /// `tag` with `edit` made through lofty's generic view, keeping what that view does not
-/// cover. A field kept that `tag` lacks is filled from `old`, the tags being folded in.
-fn edited<T>(tag: T, edit: &TagEdit, old: &[Tag], has_pictures: bool) -> T
+/// cover. A field the edit keeps is not touched.
+fn edited<T>(tag: T, edit: &TagEdit) -> T
 where
     T: SplitTag,
     T::Remainder: MergeTag<Merged = T>,
 {
     let (rest, mut generic) = tag.split_tag();
     for (key, change) in [
-        (ItemKey::TrackTitle, &edit.title),
-        (ItemKey::TrackArtist, &edit.artist),
-        (ItemKey::AlbumTitle, &edit.album),
-        (ItemKey::AlbumArtist, &edit.album_artist),
-        (ItemKey::Genre, &edit.genre),
-    ] {
+        ItemKey::TrackTitle,
+        ItemKey::TrackArtist,
+        ItemKey::AlbumTitle,
+        ItemKey::AlbumArtist,
+        ItemKey::Genre,
+    ]
+    .into_iter()
+    .zip(edit.texts())
+    {
         match change {
-            Change::Keep => {
-                if generic.get_string(key).is_none()
-                    && let Some(text) = old.iter().find_map(|tag| tag.get_string(key))
-                {
-                    generic.insert_text(key, text.to_owned());
-                }
-            }
+            Change::Keep => {}
             Change::Clear => generic.remove_key(key),
             Change::Set(text) => match text.trim() {
                 "" => generic.remove_key(key),
@@ -233,48 +263,23 @@ where
         }
     }
     match edit.track {
-        Change::Keep => {
-            if generic.track().is_none() {
-                if let Some(track) = old.iter().find_map(Accessor::track) {
-                    generic.set_track(track);
-                }
-                if let Some(total) = old.iter().find_map(Accessor::track_total) {
-                    generic.set_track_total(total);
-                }
-            }
-        }
+        Change::Keep => {}
         Change::Clear => {
             generic.remove_track();
             generic.remove_track_total();
         }
         Change::Set(track) => generic.set_track(track),
     }
-    let year = |tag: &Tag| tag.date().map(|date| date.year).filter(|year| *year > 0);
-    let only = |year: u16| Timestamp {
-        year,
-        ..Timestamp::default()
-    };
     match edit.year {
-        Change::Keep => {
-            if year(&generic).is_none()
-                && let Some(found) = old.iter().find_map(year)
-            {
-                generic.set_date(only(found));
-            }
-        }
+        Change::Keep => {}
         Change::Clear => generic.remove_date(),
-        Change::Set(set) => {
-            if year(&generic) != Some(set) {
-                generic.set_date(only(set));
+        Change::Set(year) => {
+            if generic.date().map(|date| date.year) != Some(year) {
+                generic.set_date(Timestamp {
+                    year,
+                    ..Timestamp::default()
+                });
             }
-        }
-    }
-    if !has_pictures
-        && generic.pictures().is_empty()
-        && let Some(tag) = old.iter().find(|tag| !tag.pictures().is_empty())
-    {
-        for picture in tag.pictures() {
-            generic.push_picture(picture.clone());
         }
     }
     rest.merge_tag(generic)

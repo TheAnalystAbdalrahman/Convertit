@@ -5,7 +5,11 @@ use std::process::Command;
 
 use crate::audio_tags::read_tags;
 use crate::pdf_info::test_pdf::TempDir;
+use lofty::ape::{ApeItem, ApeTag};
 use lofty::config::ParseOptions;
+use lofty::file::TaggedFileExt;
+use lofty::id3::v1::Id3v1Tag;
+use lofty::tag::{ItemValue, TagExt, TagType};
 
 fn copy(dir: &TempDir, from: &str, to: &str) -> PathBuf {
     let path = dir.0.join(to);
@@ -21,6 +25,18 @@ fn copy(dir: &TempDir, from: &str, to: &str) -> PathBuf {
 
 fn set(text: &str) -> Change<String> {
     Change::Set(text.to_owned())
+}
+
+fn clear_all() -> TagEdit {
+    TagEdit {
+        title: Change::Clear,
+        artist: Change::Clear,
+        album: Change::Clear,
+        album_artist: Change::Clear,
+        track: Change::Clear,
+        year: Change::Clear,
+        genre: Change::Clear,
+    }
 }
 
 const FIXTURES: [(&str, AudioFormat); 6] = [
@@ -44,9 +60,18 @@ fn audio(path: &Path, format: AudioFormat) -> Vec<u8> {
                     .fold(0usize, |size, byte| (size << 7) | usize::from(*byte));
                 start = 10 + size + if bytes[5] & 0x10 != 0 { 10 } else { 0 };
             }
+            // The audio ends where the first trailing tag starts.
             let mut end = bytes.len();
             if end >= 128 && &bytes[end - 128..end - 125] == b"TAG" {
                 end -= 128;
+            }
+            // An APE tag before that ends in a 32-byte footer. Its size counts the items
+            // and the footer; a header, when the flags say there is one, is 32 more.
+            if end >= 32 && &bytes[end - 32..end - 24] == b"APETAGEX" {
+                let footer = &bytes[end - 32..end];
+                let size = u32::from_le_bytes(footer[12..16].try_into().unwrap()) as usize;
+                let flags = u32::from_le_bytes(footer[20..24].try_into().unwrap());
+                end -= size + if flags & 0x8000_0000 != 0 { 32 } else { 0 };
             }
             bytes[start..end].to_vec()
         }
@@ -146,16 +171,7 @@ fn clearing_every_field_leaves_none() {
     let dir = TempDir::new("tags-clear");
     for (name, format) in FIXTURES {
         let path = copy(&dir, name, name);
-        let clear = TagEdit {
-            title: Change::Clear,
-            artist: Change::Clear,
-            album: Change::Clear,
-            album_artist: Change::Clear,
-            track: Change::Clear,
-            year: Change::Clear,
-            genre: Change::Clear,
-        };
-        edit(&path, format, &clear).unwrap();
+        edit(&path, format, &clear_all()).unwrap();
         let after = read_tags(&path).unwrap();
         assert_eq!(
             (after.title, after.artist, after.album, after.album_artist),
@@ -164,9 +180,41 @@ fn clearing_every_field_leaves_none() {
         );
         assert_eq!(
             (after.track, after.track_total, after.year),
-            (None, None, None)
+            (None, None, None),
+            "{name}"
         );
         assert_eq!(after.genre, None, "{name}");
+    }
+}
+
+/// A file whose only tag field is the one set and then cleared: nothing is left to keep the
+/// tag from being empty.
+#[test]
+fn clearing_the_only_field_of_a_bare_file_leaves_it_bare() {
+    let dir = TempDir::new("tags-bare");
+    for (name, format) in FIXTURES {
+        let path = copy(&dir, name, name);
+        let tags: Vec<TagType> = lofty::read_from_path(&path)
+            .unwrap()
+            .tags()
+            .iter()
+            .map(|tag| tag.tag_type())
+            .collect();
+        for kind in tags {
+            kind.remove_from_path(&path, WriteOptions::default())
+                .unwrap();
+        }
+        let sound = audio(&path, format);
+        let only = TagEdit {
+            title: set("Only"),
+            ..TagEdit::default()
+        };
+        edit(&path, format, &only).unwrap_or_else(|error| panic!("{name}: {error:?}"));
+        assert_eq!(read_tags(&path).unwrap().title.as_deref(), Some("Only"));
+        edit(&path, format, &clear_all()).unwrap();
+        let after = read_tags(&path).unwrap();
+        assert_eq!(after, super::super::empty(after.format), "{name}");
+        assert_eq!(audio(&path, format), sound, "{name}: the audio changed");
     }
 }
 
@@ -184,36 +232,102 @@ fn an_id3v23_tag_stays_23_and_holds_arabic() {
     assert_eq!(read_tags(&path).unwrap().album.as_deref(), Some("ألبوم"));
 }
 
+/// ID3v1 and APE beside ID3v2 get the same edit, keep what they hold besides, and a value
+/// ID3v1 cannot hold clears the field there.
 #[test]
-fn an_id3v1_tag_is_folded_into_id3v2_and_removed() {
-    let dir = TempDir::new("tags-v1");
-    let path = copy(&dir, "untagged.mp3", "song.mp3");
-    let mut old = Tag::new(TagType::Id3v1);
-    old.set_title("Old title".into());
-    old.set_date(Timestamp {
-        year: 1990,
-        ..Timestamp::default()
-    });
-    lofty::tag::TagExt::save_to_path(&old, &path, WriteOptions::default()).unwrap();
+fn older_tags_in_an_mp3_get_the_same_edit() {
+    let dir = TempDir::new("tags-older");
+    let path = copy(&dir, "v24.mp3", "song.mp3");
+    let mut ape = ApeTag::default();
+    ape.set_title("Old".into());
+    ape.set_album("Old album".into());
+    ape.insert(
+        ApeItem::new(
+            "REPLAYGAIN_TRACK_GAIN".into(),
+            ItemValue::Text("-6 dB".into()),
+        )
+        .unwrap(),
+    );
+    ape.save_to_path(&path, WriteOptions::default()).unwrap();
+    let mut v1 = Id3v1Tag::default();
+    v1.set_title("Old".into());
+    v1.set_album("Old album".into());
+    v1.set_artist("Old artist".into());
+    v1.save_to_path(&path, WriteOptions::default()).unwrap();
     let sound = audio(&path, AudioFormat::Mp3);
     let change = TagEdit {
-        artist: set("فرقة"),
+        title: set("عنوان"),
+        album: Change::Clear,
+        artist: set("Band"),
         ..TagEdit::default()
     };
     edit(&path, AudioFormat::Mp3, &change).unwrap();
-    let bytes = fs::read(&path).unwrap();
-    assert!(bytes.starts_with(b"ID3"));
-    assert_ne!(&bytes[bytes.len() - 128..bytes.len() - 125], b"TAG");
+    let mp3 = MpegFile::read_from(
+        &mut File::open(&path).unwrap(),
+        ParseOptions::new().read_properties(false),
+    )
+    .unwrap();
+    let v1 = mp3.id3v1().expect("ID3v1 is kept");
+    assert_eq!(v1.title(), None, "Arabic cannot be held, so it is cleared");
+    assert_eq!(v1.album(), None);
+    assert_eq!(v1.artist().as_deref(), Some("Band"));
+    let ape = mp3.ape().expect("APE is kept");
+    assert_eq!(ape.title().as_deref(), Some("عنوان"));
+    assert_eq!(ape.album(), None);
+    assert!(ape.get("REPLAYGAIN_TRACK_GAIN").is_some());
     let after = read_tags(&path).unwrap();
-    assert_eq!(after.title.as_deref(), Some("Old title"));
-    assert_eq!(after.year, Some(1990));
-    assert_eq!(after.artist.as_deref(), Some("فرقة"));
+    assert_eq!(after.title.as_deref(), Some("عنوان"));
+    assert_eq!(after.album, None, "cleared in every tag");
     assert_eq!(audio(&path, AudioFormat::Mp3), sound);
 }
 
 #[test]
+fn a_flac_file_with_id3v2_is_refused() {
+    let dir = TempDir::new("tags-flac-id3");
+    // An ID3v2 tag before the FLAC stream, made by hand: lofty does not write one.
+    let mp3 = fs::read(copy(&dir, "v24.mp3", "head.mp3")).unwrap();
+    let size = mp3[6..10]
+        .iter()
+        .fold(0usize, |size, byte| (size << 7) | usize::from(*byte));
+    let mut bytes = mp3[..10 + size].to_vec();
+    bytes.extend(fs::read(copy(&dir, "tone.flac", "tone.flac")).unwrap());
+    let path = dir.0.join("song.flac");
+    fs::write(&path, &bytes).unwrap();
+    let change = TagEdit {
+        title: set("x"),
+        ..TagEdit::default()
+    };
+    let error = edit(&path, AudioFormat::Flac, &change).unwrap_err();
+    assert_eq!(error, WriteError::FlacWithId3v2);
+    assert_eq!(fs::read(&path).unwrap(), bytes);
+}
+
+/// A field Convertit does not show survives an edit in every format.
+#[test]
 fn what_convertit_does_not_show_is_kept() {
     let dir = TempDir::new("tags-other");
+    for (name, format) in FIXTURES {
+        let path = copy(&dir, name, name);
+        let mut tagged = lofty::read_from_path(&path).unwrap();
+        let tag = tagged.primary_tag_mut().unwrap();
+        assert!(tag.insert_text(ItemKey::Composer, "Composer ü".into()));
+        assert!(tag.insert_text(ItemKey::Comment, "A comment".into()));
+        tag.save_to_path(&path, WriteOptions::default()).unwrap();
+        edit(&path, format, &clear_all()).unwrap();
+        let tagged = lofty::read_from_path(&path).unwrap();
+        let tag = tagged.primary_tag().unwrap();
+        assert_eq!(
+            tag.get_string(ItemKey::Composer),
+            Some("Composer ü"),
+            "{name}"
+        );
+        assert_eq!(
+            tag.get_string(ItemKey::Comment),
+            Some("A comment"),
+            "{name}"
+        );
+    }
+    // A Vorbis comment no generic key covers.
     let path = copy(&dir, "tone.flac", "song.flac");
     let mut flac = FlacFile::read_from(
         &mut File::open(&path).unwrap(),
@@ -222,25 +336,35 @@ fn what_convertit_does_not_show_is_kept() {
     .unwrap();
     flac.vorbis_comments_mut()
         .unwrap()
-        .insert("REPLAYGAIN_TRACK_GAIN".into(), "-6.5 dB".into());
+        .insert("CONVERTIT_TEST_ONLY".into(), "kept".into());
     flac.save_to_path(&path, WriteOptions::default()).unwrap();
-    edit(
-        &path,
-        AudioFormat::Flac,
-        &TagEdit {
-            title: set("New"),
-            ..TagEdit::default()
-        },
-    )
-    .unwrap();
+    edit(&path, AudioFormat::Flac, &clear_all()).unwrap();
     let flac = FlacFile::read_from(
         &mut File::open(&path).unwrap(),
         ParseOptions::new().read_properties(false),
     )
     .unwrap();
-    let comments = flac.vorbis_comments().unwrap();
-    assert_eq!(comments.get("REPLAYGAIN_TRACK_GAIN"), Some("-6.5 dB"));
-    assert_eq!(comments.get("TITLE"), Some("New"));
+    assert_eq!(
+        flac.vorbis_comments().unwrap().get("CONVERTIT_TEST_ONLY"),
+        Some("kept")
+    );
+}
+
+#[test]
+fn a_damaged_tag_is_refused_rather_than_half_read() {
+    let dir = TempDir::new("tags-damaged");
+    let path = copy(&dir, "v24.mp3", "song.mp3");
+    let mut bytes = fs::read(&path).unwrap();
+    // The first frame claims more than the whole tag holds.
+    bytes[14..18].copy_from_slice(&[0x7F, 0x7F, 0x7F, 0x7F]);
+    fs::write(&path, &bytes).unwrap();
+    let change = TagEdit {
+        title: set("x"),
+        ..TagEdit::default()
+    };
+    let error = edit(&path, AudioFormat::Mp3, &change).unwrap_err();
+    assert_eq!(error, WriteError::Read(TagError::Unreadable));
+    assert_eq!(fs::read(&path).unwrap(), bytes);
 }
 
 #[test]
@@ -248,20 +372,36 @@ fn values_that_cannot_be_stored_are_refused_before_writing() {
     let dir = TempDir::new("tags-bad");
     let path = copy(&dir, "v24.mp3", "song.mp3");
     let original = fs::read(&path).unwrap();
+    let track = "The track number must be from 1 to 9999.";
+    let year = "The year must be from 1 to 9999.";
     for (change, message) in [
         (
             TagEdit {
                 track: Change::Set(0),
                 ..TagEdit::default()
             },
-            "The track number starts at 1.",
+            track,
+        ),
+        (
+            TagEdit {
+                track: Change::Set(TRACK_LIMIT + 1),
+                ..TagEdit::default()
+            },
+            track,
+        ),
+        (
+            TagEdit {
+                year: Change::Set(0),
+                ..TagEdit::default()
+            },
+            year,
         ),
         (
             TagEdit {
                 year: Change::Set(10_000),
                 ..TagEdit::default()
             },
-            "The year must be from 1 to 9999.",
+            year,
         ),
         (
             TagEdit {
@@ -303,15 +443,17 @@ fn a_file_that_is_not_its_type_is_left_alone() {
     assert_eq!(fs::read(&path).unwrap(), original);
 }
 
-/// FFprobe, an independent reader, sees the edit. Runs when `CONVERTIT_FFPROBE` is set, for
-/// the formats that FFprobe can open; Convertit's own engine has no Ogg demuxer.
+/// FFprobe, an independent reader, sees every field of the edit. Runs when
+/// `CONVERTIT_FFPROBE` is set, for the formats that FFprobe can open; Convertit's own engine
+/// has no Ogg demuxer.
 #[test]
 fn ffprobe_reads_the_edit_back() {
     let Some(ffprobe) = std::env::var_os("CONVERTIT_FFPROBE") else {
         eprintln!("skipped: CONVERTIT_FFPROBE is not set");
         return;
     };
-    let probe = |path: &Path| -> Option<serde_json::Value> {
+    // Tags are on the container, or on the audio stream in Ogg; keys in lower case.
+    let probe = |path: &Path| -> Option<serde_json::Map<String, serde_json::Value>> {
         let output = Command::new(&ffprobe)
             .args([
                 "-v",
@@ -324,10 +466,19 @@ fn ffprobe_reads_the_edit_back() {
             .arg(path)
             .output()
             .ok()?;
-        output
-            .status
-            .success()
-            .then(|| serde_json::from_slice(&output.stdout).unwrap())
+        if !output.status.success() {
+            return None;
+        }
+        let found: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        let mut tags = serde_json::Map::new();
+        for at in ["/format/tags", "/streams/0/tags"] {
+            if let Some(serde_json::Value::Object(map)) = found.pointer(at) {
+                for (key, value) in map {
+                    tags.insert(key.to_ascii_lowercase(), value.clone());
+                }
+            }
+        }
+        Some(tags)
     };
     let dir = TempDir::new("tags-ffprobe");
     let mut checked = 0;
@@ -339,26 +490,27 @@ fn ffprobe_reads_the_edit_back() {
         }
         let change = TagEdit {
             title: set("عنوان"),
+            artist: set("Ārtist"),
             album: Change::Clear,
-            ..TagEdit::default()
+            album_artist: set("فرقة"),
+            track: Change::Set(7),
+            year: Change::Set(1999),
+            genre: set("Folk"),
         };
         edit(&path, format, &change).unwrap();
-        let found = probe(&path).unwrap();
-        // Tags are on the container, or on the audio stream in Ogg.
-        let mut tags = serde_json::Map::new();
-        for at in ["/format/tags", "/streams/0/tags"] {
-            if let Some(serde_json::Value::Object(map)) = found.pointer(at) {
-                for (key, value) in map {
-                    tags.insert(key.to_ascii_lowercase(), value.clone());
-                }
-            }
-        }
-        assert_eq!(
-            tags.get("title").and_then(|v| v.as_str()),
-            Some("عنوان"),
-            "{name}"
-        );
+        let tags = probe(&path).unwrap();
+        let text = |key: &str| tags.get(key).and_then(|value| value.as_str());
+        assert_eq!(text("title"), Some("عنوان"), "{name}: {tags:?}");
+        assert_eq!(text("artist"), Some("Ārtist"), "{name}: {tags:?}");
         assert!(!tags.contains_key("album"), "{name}: {tags:?}");
+        let album_artist = text("album_artist").or(text("albumartist"));
+        assert_eq!(album_artist, Some("فرقة"), "{name}: {tags:?}");
+        // Such as "7" or "7/12".
+        let track = text("track").or(text("tracknumber")).unwrap_or_default();
+        assert!(track == "7" || track.starts_with("7/"), "{name}: {tags:?}");
+        let date = text("date").or(text("year")).unwrap_or_default();
+        assert!(date.starts_with("1999"), "{name}: {tags:?}");
+        assert_eq!(text("genre"), Some("Folk"), "{name}: {tags:?}");
         checked += 1;
     }
     assert!(checked >= 4, "FFprobe opened only {checked} fixtures");
@@ -379,4 +531,6 @@ fn an_edit_arrives_from_the_page_as_changes_by_field() {
             ..TagEdit::default()
         }
     );
+    // A misspelt field is an error, not a field quietly kept.
+    assert!(serde_json::from_str::<TagEdit>(r#"{"album_artist":{"change":"clear"}}"#).is_err());
 }
