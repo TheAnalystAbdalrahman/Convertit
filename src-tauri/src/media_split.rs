@@ -61,7 +61,7 @@ pub enum SplitError {
         length_ms: u64,
     },
     Duplicate(Part),
-    /// M4A (original quality) copies the audio, so it cannot cut accurately.
+    /// A format that copies the audio as it is cannot cut accurately.
     CopyNotAccurate,
     /// The file has no audio or video to copy.
     NothingToCopy,
@@ -85,7 +85,7 @@ impl fmt::Display for SplitError {
             ),
             Self::Duplicate(part) => write!(f, "The part {part} is listed twice."),
             Self::CopyNotAccurate => f.write_str(
-                "M4A (original quality) copies the audio, so it cannot cut accurately. Choose another format.",
+                "This format copies the audio as it is, so it cannot cut accurately. Choose another format.",
             ),
             Self::NothingToCopy => f.write_str("This file has no audio or video to cut."),
             Self::UnusablePath => f.write_str("The file's path cannot be passed to FFmpeg."),
@@ -420,7 +420,7 @@ pub fn accurate_args(
     track: u32,
     output: &Path,
 ) -> Result<Vec<OsString>, SplitError> {
-    if preset == Preset::M4aCopy {
+    if preset.copies() {
         return Err(SplitError::CopyNotAccurate);
     }
     let mut args = head(part, input, output)?;
@@ -998,10 +998,12 @@ mod tests {
                 r"file:C:\In\.convertit-2.tmp",
             ]
         );
-        assert_eq!(
-            accurate_args(part(0, 1_000), Preset::M4aCopy, input, 1, output),
-            Err(SplitError::CopyNotAccurate)
-        );
+        for copy in [Preset::M4aCopy, Preset::Original, Preset::WavCopy] {
+            assert_eq!(
+                accurate_args(part(0, 1_000), copy, input, 1, output),
+                Err(SplitError::CopyNotAccurate)
+            );
+        }
         assert_eq!(
             accurate_args(
                 part(0, 1_000),

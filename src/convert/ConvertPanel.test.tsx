@@ -99,12 +99,14 @@ test('the chosen preset and track are checked before Convert is enabled', () => 
   const select = container.querySelector<HTMLSelectElement>('select')!;
   assert.include(select.textContent, 'Track 2: OPUS 5.1');
   choose(select, '2');
-  const m4a = container.querySelector<HTMLInputElement>('input[value="m4aCopy"]')!;
-  act(() => m4a.click());
+  const webp = container.querySelector<HTMLInputElement>('input[value="webp"]')!;
+  act(() => webp.click());
   assert.ok(button('Convert')?.disabled);
-  assert.include(container.textContent, 'not AAC');
-  const mp3 = container.querySelector<HTMLInputElement>('input[value="mp3"]')!;
-  act(() => mp3.click());
+  assert.include(container.textContent, 'This is not an image.');
+  // "Keep original" takes any track: what cannot be copied is converted, and said so.
+  assert.notOk(container.querySelector('input[value="m4aCopy"]'));
+  const original = container.querySelector<HTMLInputElement>('input[value="original"]')!;
+  act(() => original.click());
   assert.notOk(button('Convert')?.disabled);
 });
 
@@ -360,13 +362,13 @@ test('before converting, files that will be skipped are listed with the reason',
   act(() => root.render(<ConvertPanel desktop generation={1} names={names} details={[opus, opus]} />));
   // Every file can become MP3: nothing to explain.
   assert.strictEqual(container.querySelector('.virtual-list'), null);
-  act(() => container.querySelector<HTMLInputElement>('input[value="m4aCopy"]')!.click());
+  act(() => container.querySelector<HTMLInputElement>('input[value="webp"]')!.click());
   assert.ok(button('Convert')?.disabled);
   const list = container.querySelector('.virtual-list')!;
   assert.strictEqual(list.getAttribute('aria-label'), 'Files to convert');
   const details = [...list.querySelectorAll('.file-detail')];
   assert.strictEqual(details.length, 2);
-  assert.include(details[0].textContent, 'not AAC');
+  assert.include(details[0].textContent, 'This is not an image.');
   assert.strictEqual(details[0].getAttribute('title'), details[0].textContent);
   assert.strictEqual(list.querySelectorAll('button').length, 0, 'nothing to cancel or show yet');
 });
@@ -380,7 +382,7 @@ test('a finished batch stays until the choices change', async () => {
   item({ kind: 'finished', name: 'a.mp3' });
   done();
   assert.include(container.querySelector('.virtual-list li')?.textContent, 'Saved a.mp3');
-  act(() => container.querySelector<HTMLInputElement>('input[value="m4aCopy"]')!.click());
+  act(() => container.querySelector<HTMLInputElement>('input[value="original"]')!.click());
   assert.include(container.querySelector('.virtual-list li')?.textContent, 'Will be converted');
   assert.strictEqual(status(), '');
 });

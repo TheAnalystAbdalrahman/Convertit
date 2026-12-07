@@ -1454,7 +1454,11 @@ pub fn run_image_job(
     let mut planner = OutputPlanner::new(dir, existing_names(dir));
     let candidates = std::iter::from_fn(|| planner.plan(source, preset.format.extension()).ok());
     match reservation.publish_first_free(candidates) {
-        Ok(output) => JobEnd::Finished { output, larger },
+        Ok(output) => JobEnd::Finished {
+            output,
+            larger,
+            note: None,
+        },
         Err(error) => JobEnd::Failed {
             message: error.to_string(),
             cleaned: !matches!(
@@ -2630,7 +2634,7 @@ mod tests {
             format: Format::Jpeg,
             quality: Quality::High,
         };
-        let JobEnd::Finished { output, larger } = run(&flat, preset) else {
+        let JobEnd::Finished { output, larger, .. } = run(&flat, preset) else {
             panic!("did not finish");
         };
         assert!(larger);
@@ -2646,7 +2650,7 @@ mod tests {
             format: Format::Jpeg,
             quality: Quality::Small,
         };
-        let JobEnd::Finished { output, larger } = run(&busy, small) else {
+        let JobEnd::Finished { output, larger, .. } = run(&busy, small) else {
             panic!("did not finish");
         };
         assert!(!larger);

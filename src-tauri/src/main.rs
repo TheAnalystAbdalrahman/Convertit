@@ -490,6 +490,9 @@ enum ConvertEnd {
         larger: bool,
         #[serde(skip_serializing_if = "Option::is_none")]
         sizes: Option<Sizes>,
+        /// Something the user would not expect, such as "Keep original" converting.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        note: Option<String>,
     },
     /// The file was left as it is, and nothing was made; `message` says why.
     Skipped {
@@ -508,9 +511,14 @@ enum ConvertEnd {
 impl From<&convert_job::JobEnd> for ConvertEnd {
     fn from(end: &convert_job::JobEnd) -> Self {
         match end {
-            convert_job::JobEnd::Finished { output, larger } => Self::Finished {
+            convert_job::JobEnd::Finished {
+                output,
+                larger,
+                note,
+            } => Self::Finished {
                 larger: *larger,
                 sizes: None,
+                note: note.clone(),
                 name: output
                     .file_name()
                     .map(|name| name.to_string_lossy().into_owned())
@@ -1119,7 +1127,9 @@ fn split_plans(
     track: Option<u32>,
 ) -> Result<Vec<(PathBuf, job_store::JobPreset, Option<u32>)>, String> {
     media_split::check_parts(parts, Some(u64::MAX)).map_err(|error| error.to_string())?;
-    if cut == media_split::CutMode::Accurate(media_convert::Preset::M4aCopy) {
+    if let media_split::CutMode::Accurate(preset) = cut
+        && preset.copies()
+    {
         return Err(media_split::SplitError::CopyNotAccurate.to_string());
     }
     let source = selection.source(index, generation)?;
@@ -1819,10 +1829,20 @@ mod tests {
         let finished = convert_job::JobEnd::Finished {
             output: PathBuf::from(r"C:\Music\ü 音.mp3"),
             larger: true,
+            note: None,
         };
         assert_eq!(
             json(ConvertEvent::End((&finished).into())),
             serde_json::json!({"kind": "finished", "name": "ü 音.mp3", "larger": true})
+        );
+        let converted = convert_job::JobEnd::Finished {
+            output: PathBuf::from(r"C:\Music\clip.mp3"),
+            larger: false,
+            note: Some("AC-3 audio was converted.".into()),
+        };
+        assert_eq!(
+            json(ConvertEvent::End((&converted).into())),
+            serde_json::json!({"kind": "finished", "name": "clip.mp3", "larger": false, "note": "AC-3 audio was converted."})
         );
         assert_eq!(
             json(ConvertEvent::End(ConvertEnd::Cancelled { cleaned: true })),
@@ -2044,6 +2064,8 @@ mod tests {
         assert!(refused(&many, fast, 0, generation).contains("at most 20"));
         let copy = media_split::CutMode::Accurate(media_convert::Preset::M4aCopy);
         assert!(refused(&parts, copy, 0, generation).contains("cannot cut accurately"));
+        let original = media_split::CutMode::Accurate(media_convert::Preset::Original);
+        assert!(refused(&parts, original, 0, generation).contains("cannot cut accurately"));
         assert!(refused(&parts, fast, 2, generation).contains("no longer chosen"));
         assert!(refused(&parts, fast, 0, generation + 1).contains("chosen files changed"));
     }
@@ -2332,6 +2354,7 @@ mod tests {
         let finished = convert_job::JobEnd::Finished {
             output: PathBuf::from(r"C:\Music\a.mp3"),
             larger: false,
+            note: None,
         };
         let event = BatchEvent::Item {
             item: 4,
@@ -2358,6 +2381,7 @@ mod tests {
                 before: 2_000,
                 after: 1_500,
             }),
+            note: None,
         };
         assert_eq!(
             serde_json::to_value(sized).unwrap(),

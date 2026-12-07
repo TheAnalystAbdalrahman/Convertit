@@ -485,7 +485,7 @@ mod tests {
         let original = fs::read(&source).unwrap();
 
         let (end, updates) = optimize(&engine, &source);
-        let JobEnd::Finished { output, larger } = end else {
+        let JobEnd::Finished { output, larger, .. } = end else {
             panic!("{end:?}")
         };
         assert_eq!(output, temp.0.join("report ü optimized.pdf"));

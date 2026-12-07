@@ -549,6 +549,7 @@ mod tests {
         let (state, details) = ending(&JobEnd::Finished {
             output: output.clone(),
             larger: false,
+            note: None,
         });
         assert_eq!(state, JobState::Succeeded);
         assert_eq!(details.output, Some(output));
