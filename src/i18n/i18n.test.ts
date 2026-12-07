@@ -3,7 +3,7 @@ import { act, createElement } from 'react';
 import { createRoot } from 'react-dom/client';
 import { assert, test } from 'vitest';
 import { en } from './en';
-import { createI18n, I18nProvider, LOCALES, pickLocale, useI18n, type Plural } from './i18n';
+import { createI18n, I18nProvider, LOCALES, pickLocale, useI18n, type I18n, type Plural } from './i18n';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -81,9 +81,11 @@ test('every English message is text or plural forms with `other`', () => {
 });
 
 test('components get the provider’s language, and English outside any provider', () => {
+  const seen: I18n[] = [];
   const Title = () => {
-    const { locale, t } = useI18n();
-    return createElement('p', { lang: locale }, t('history.title'));
+    const i18n = useI18n();
+    seen.push(i18n);
+    return createElement('p', { lang: i18n.locale }, i18n.t('history.title'));
   };
   const container = document.createElement('div');
   const root = createRoot(container);
@@ -96,5 +98,8 @@ test('components get the provider’s language, and English outside any provider
       ['en', 'Recent conversions'],
     ],
   );
+  // Inside, the provider's own value, not the default; English is all there is so far.
+  assert.strictEqual(seen.length, 2);
+  assert.notStrictEqual(seen[0], seen[1]);
   act(() => root.unmount());
 });
