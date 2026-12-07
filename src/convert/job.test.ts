@@ -82,6 +82,8 @@ test('the smaller presets take any audio, and a larger result says so', () => {
   const opus = file([{ index: 1, codec: 'opus' }]);
   assert.strictEqual(blocker(opus, 'mp3Small', 1), null);
   assert.strictEqual(blocker(opus, 'm4aSmall', 1), null);
+  assert.strictEqual(blocker(opus, 'wav', 1), null);
+  assert.strictEqual(blocker(opus, 'flac', 1), null);
   assert.match(blocker(opus, 'm4aCopy', 1) ?? '', /not AAC/);
   const running: JobState = { stage: 'validating', name: 'a.m4a', fraction: 1 };
   const ended = advance(running, { kind: 'finished', name: 'a.mp3', larger: true });
@@ -107,6 +109,8 @@ test('images take image formats, and media files take audio formats', () => {
     assert.strictEqual(blocker(pdf, preset, null), 'This is a PDF. Convert works with audio, video and image files.');
   }
   assert.strictEqual(presetLabel('m4aSmall'), 'M4A, 128 kbit/s');
+  assert.strictEqual(presetLabel('wav'), 'WAV');
+  assert.strictEqual(presetLabel('flac'), 'FLAC');
   assert.strictEqual(presetLabel(webp), 'WebP, small size');
   assert.strictEqual(presetLabel('merge'), 'Merge');
   assert.strictEqual(presetLabel('pdfOptimize'), 'Optimize PDF');

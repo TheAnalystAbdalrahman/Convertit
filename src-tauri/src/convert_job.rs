@@ -1349,6 +1349,46 @@ mod tests {
             .success()
     }
 
+    /// The samples FFmpeg decodes from `path`, as 16-bit PCM.
+    fn samples(engine: &Engine, path: &Path) -> Vec<u8> {
+        let output = Command::new(engine.ffmpeg())
+            .args(["-hide_banner", "-v", "error", "-nostdin", "-i"])
+            .arg(path)
+            .args(["-map", "0:a:0", "-c:a", "pcm_s16le", "-f", "s16le", "-"])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{path:?}");
+        output.stdout
+    }
+
+    /// #131: WAV and FLAC are made from WAV and MP4 sources, checked and playable, and FLAC
+    /// of a 16-bit WAV holds exactly the same samples.
+    #[test]
+    fn wav_and_flac_presets_keep_the_sound() {
+        let Some((engine, corpus)) = setup() else {
+            return;
+        };
+        let tmp = TempDir::new("lossless");
+        let wav = tmp.0.join("noise.wav");
+        noise(&engine, &wav, 5, &["-c:a", "pcm_s16le"]);
+        let mp4 = tmp.0.join("clip.mp4");
+        fs::copy(corpus.join("one_aac.mp4"), &mp4).unwrap();
+        let idle = AtomicBool::new(false);
+        for (preset, extension) in [(Preset::Wav, "wav"), (Preset::Flac, "flac")] {
+            for source in [&wav, &mp4] {
+                let (end, _) = convert(&engine, source, preset, None, &idle);
+                let JobEnd::Finished { output, .. } = end else {
+                    panic!("{preset:?} of {source:?}: {end:?}");
+                };
+                assert_eq!(output.extension().unwrap(), extension, "{output:?}");
+                assert!(plays(&engine, &output), "{output:?}");
+                if preset == Preset::Flac && source == &wav {
+                    assert!(samples(&engine, &output) == samples(&engine, &wav));
+                }
+            }
+        }
+    }
+
     /// #25: every audio preset makes a playable file of the source's length from WAV, MP4
     /// and M4A sources, the smaller MP3 is smaller, and a result that ends up larger than
     /// its source says so.
