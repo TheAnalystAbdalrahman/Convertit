@@ -10,6 +10,8 @@ use std::ops::Range;
 use super::{Found, Unreadable, mentions_location, tiff};
 
 const EXIF: &[u8] = b"Exif\0\0";
+/// The name EXIF headers start with; some writers follow it with a byte other than zero.
+const EXIF_NAME: &[u8] = b"Exif\0";
 const XMP: &[u8] = b"http://ns.adobe.com/xap/1.0/\0";
 const XMP_EXTENDED: &[u8] = b"http://ns.adobe.com/xmp/extension/\0";
 const ICC: &[u8] = b"ICC_PROFILE\0";
@@ -20,9 +22,9 @@ const XMP_CHUNK_HEADER: usize = 32 + 4 + 4;
 /// How many thumbnails deep EXIF is read. EXIF in a thumbnail deeper still counts as
 /// location, unread.
 const THUMBNAILS_READ: u32 = 1;
-/// The most EXIF headers looked at in data after the end of the image. Data holding more
-/// counts as location, unread.
-const MAX_TRAILING_EXIF: usize = 16;
+/// The most EXIF headers looked for in segments not read as EXIF and in data after the
+/// end of the image, across a file. One more counts as location, unread.
+const MAX_EMBEDDED_EXIF: usize = 16;
 
 /// What a part of a JPEG holds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -152,6 +154,8 @@ fn kind(marker: u8, body: &[u8]) -> Kind {
         0xE2 if body.starts_with(ICC) => Kind::Display,
         0xE2 if body.starts_with(MPF) => Kind::Mpf,
         0xED if body.starts_with(PHOTOSHOP) => Kind::Photoshop,
+        // A JFXX thumbnail may be a JPEG with metadata of its own; the image does not need it.
+        0xE0 if body.starts_with(b"JFXX\0") => Kind::Other,
         0xE0 | 0xEE => Kind::Display,
         0xE1..=0xEF | 0xFE => Kind::Other,
         _ => Kind::Image,
@@ -171,6 +175,7 @@ pub(crate) fn found(bytes: &[u8], jpeg: &Jpeg) -> Found {
     let mut found = Found::default();
     let mut described = false;
     let mut xmp = Vec::new();
+    let mut budget = MAX_EMBEDDED_EXIF;
     for part in &jpeg.parts {
         let body = &bytes[part.body.clone()];
         match part.kind {
@@ -198,13 +203,16 @@ pub(crate) fn found(bytes: &[u8], jpeg: &Jpeg) -> Found {
                 found.personal = true;
                 found.location |= photoshop_location(&body[PHOTOSHOP.len()..]);
             }
-            Kind::Mpf | Kind::Other => found.personal = true,
+            Kind::Mpf | Kind::Other => {
+                found.personal = true;
+                found.location |= embedded_location(body, &mut budget);
+            }
         }
     }
     found.location |= xmp_location(&xmp);
     if !jpeg.trailing.is_empty() {
         found.personal = true;
-        found.location |= trailing_location(&bytes[jpeg.trailing.clone()]);
+        found.location |= embedded_location(&bytes[jpeg.trailing.clone()], &mut budget);
     }
     found
 }
@@ -255,11 +263,18 @@ pub(crate) fn header_exif(bytes: &[u8]) -> impl Iterator<Item = Range<usize>> + 
             while bytes.get(at..at + 2) == Some(&[0xFF, 0xFF]) {
                 at += 1; // Fill bytes before a marker.
             }
-            let Some(&[0xFF, marker, high, low]) = bytes.get(at..at + 4) else {
+            let Some(&[0xFF, marker]) = bytes.get(at..at + 2) else {
+                return None;
+            };
+            if matches!(marker, 0x01 | 0xD0..=0xD7) {
+                at += 2; // A marker without a length, as `parse` reads it.
+                continue;
+            }
+            let Some(&[high, low]) = bytes.get(at + 2..at + 4) else {
                 return None;
             };
             let length = usize::from(u16::from_be_bytes([high, low]));
-            if matches!(marker, 0x00 | 0x01 | 0xD0..=0xDA | 0xFF) || length < 2 {
+            if matches!(marker, 0x00 | 0xD8..=0xDA) || length < 2 {
                 return None;
             }
             let body = at + 4..at + 2 + length;
@@ -272,8 +287,7 @@ pub(crate) fn header_exif(bytes: &[u8]) -> impl Iterator<Item = Range<usize>> + 
     })
 }
 
-/// Whether XMP segment `bodies` name a place. Extended XMP is split into chunks that are
-/// put back in order before looking, so that no word is missed where they are cut.
+/// Whether XMP segment `bodies` name a place, in a standard packet or in an extended one.
 fn xmp_location(bodies: &[&[u8]]) -> bool {
     let mut chunks = Vec::new();
     for body in bodies {
@@ -284,21 +298,47 @@ fn xmp_location(bodies: &[&[u8]]) -> bool {
         } else if let Some(rest) = body.strip_prefix(XMP_EXTENDED) {
             match rest.split_at_checked(XMP_CHUNK_HEADER) {
                 Some((header, chunk)) => {
-                    let (guid, offset) = header.split_at(32);
-                    chunks.push((guid, &offset[4..], chunk));
+                    let (guid, numbers) = header.split_at(32);
+                    let offset =
+                        u32::from_be_bytes([numbers[4], numbers[5], numbers[6], numbers[7]]);
+                    chunks.push((guid, offset, chunk));
                 }
                 None if mentions_location(rest) => return true,
                 None => {}
             }
         }
     }
+    extended_location(chunks)
+}
+
+/// Whether extended XMP `chunks` (GUID, offset, bytes) name a place. Each packet is put
+/// back together by offset, as readers do, so that no word is missed where chunks are
+/// cut or repeated. Chunks that give the same part different bytes count, since a reader
+/// could take either; a gap starts a new run, as the bytes before and after it do not
+/// join.
+fn extended_location(mut chunks: Vec<(&[u8], u32, &[u8])>) -> bool {
     chunks.sort_unstable_by_key(|&(guid, offset, _)| (guid, offset));
-    let joined: Vec<u8> = chunks
-        .iter()
-        .flat_map(|(_, _, chunk)| *chunk)
-        .copied()
-        .collect();
-    mentions_location(&joined)
+    let mut run = Vec::new();
+    let (mut run_guid, mut run_start): (&[u8], u64) = (&[], 0);
+    for (guid, offset, data) in chunks {
+        let offset = u64::from(offset);
+        let run_end = run_start + run.len() as u64;
+        if guid != run_guid || offset > run_end {
+            if mentions_location(&run) {
+                return true;
+            }
+            run.clear();
+            (run_guid, run_start) = (guid, offset);
+        }
+        // The part of the chunk the run already holds must match it.
+        let at = (offset - run_start) as usize;
+        let repeated = (run.len() - at).min(data.len());
+        if run[at..at + repeated] != data[..repeated] {
+            return true;
+        }
+        run.extend_from_slice(&data[repeated..]);
+    }
+    mentions_location(&run)
 }
 
 /// Whether Photoshop resources `bytes` say where the photo was taken, in an EXIF (0x0422
@@ -338,29 +378,35 @@ fn photoshop_location(mut bytes: &[u8]) -> bool {
     false
 }
 
-/// Whether data after the end of the image, such as the extra images an MPF index lists,
-/// says where the photo was taken: in text such as XMP, or in EXIF found by its header.
-/// EXIF that cannot be read there is ignored, since the header may be chance bytes.
-fn trailing_location(bytes: &[u8]) -> bool {
+/// Whether `bytes`, a segment not read as metadata of its own kind or the data after the
+/// end of the image (such as the extra images an MPF index lists), says where the photo
+/// was taken: in text naming a latitude or longitude, or in EXIF found by an `Exif\0`
+/// header, which readers such as ExifTool also look for in such places. EXIF that cannot
+/// be read there is ignored, since the header may be chance bytes. `budget` is how many
+/// more headers may be read, across the whole file; past it, a header counts, unread.
+fn embedded_location(bytes: &[u8], budget: &mut usize) -> bool {
     if mentions_location(bytes) {
         return true;
     }
     let mut at = 0;
-    for _ in 0..MAX_TRAILING_EXIF {
-        let Some(next) = bytes[at..]
-            .windows(EXIF.len())
-            .position(|window| window == EXIF)
-        else {
-            return false;
+    while let Some(next) = bytes[at..]
+        .windows(EXIF_NAME.len())
+        .position(|window| window == EXIF_NAME)
+    {
+        let Some(left) = budget.checked_sub(1) else {
+            return true;
         };
-        at += next + EXIF.len();
-        // An APP1 segment holds at most 64 KiB.
-        let data = &bytes[at..bytes.len().min(at + 0xFFFF)];
+        *budget = left;
+        // The name is followed by one more byte, normally zero, then the TIFF data, of
+        // at most the 64 KiB an APP1 segment holds.
+        let start = (at + next + EXIF.len()).min(bytes.len());
+        let data = &bytes[start..bytes.len().min(start + 0xFFFF)];
         if tiff::read(data).is_ok_and(|facts| exif_location(data, &facts, THUMBNAILS_READ)) {
             return true;
         }
+        at += next + EXIF_NAME.len();
     }
-    bytes[at..].windows(EXIF.len()).any(|window| window == EXIF)
+    false
 }
 
 #[cfg(test)]
@@ -620,6 +666,12 @@ pub(crate) mod tests {
             let mut filled = thumb.clone();
             filled.insert(2, 0xFF);
             assert!(check(&filled));
+            // Markers without a length are passed over, as `parse` does.
+            for standalone in [0x01, 0xD0, 0xD7] {
+                let mut marked = thumb.clone();
+                marked.splice(2..2, [0xFF, standalone]);
+                assert!(check(&marked), "{standalone:#x}");
+            }
             assert!(!check(&thumbnail(&phone(big_endian, None, None))));
             assert!(check(&thumbnail(b"not tiff")));
             // EXIF in a thumbnail's own thumbnail is not read, and counts.
@@ -645,6 +697,36 @@ pub(crate) mod tests {
         assert!(inspect(&with(&plain(), &chunks, &[])).unwrap().location);
         let cut = segment(0xE1, &[XMP_EXTENDED, b"short GPSLongitude"]);
         assert!(inspect(&with(&plain(), &[cut], &[])).unwrap().location);
+    }
+
+    #[test]
+    fn extended_xmp_is_put_back_together_by_offset() {
+        let check = |chunks: &[(u32, &str)]| {
+            let segments: Vec<_> = chunks
+                .iter()
+                .map(|&(offset, chunk)| extended_xmp(offset, chunk))
+                .collect();
+            inspect(&with(&plain(), &segments, &[])).unwrap().location
+        };
+        // A repeated chunk is read once.
+        assert!(check(&[
+            (0, "GPSLati"),
+            (7, "tu"),
+            (7, "tu"),
+            (9, "de=\"41\"")
+        ]));
+        assert!(check(&[(0, "GPSLati"), (7, "tu"), (8, "ude=")]));
+        // Chunks that give the same bytes different values may be read either way.
+        assert!(check(&[(0, "GPSLati"), (0, "GPSLong")]));
+        // Bytes on either side of a gap do not join, and other packets do not mix.
+        assert!(!check(&[(0, "lati"), (10, "tude")]));
+        let other = {
+            let mut segment = extended_xmp(4, "tude");
+            segment[4 + XMP_EXTENDED.len()] = b'B';
+            segment
+        };
+        let segments = [extended_xmp(0, "lati"), other];
+        assert!(!inspect(&with(&plain(), &segments, &[])).unwrap().location);
     }
 
     #[test]
@@ -709,6 +791,27 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn exif_in_other_segments_and_under_odd_headers_is_found() {
+        let tiff = phone(true, Some(located(true)), None);
+        let check = |segment: Vec<u8>| inspect(&with(&plain(), &[segment], &[])).unwrap().location;
+        assert!(check(segment(0xE3, &[b"Meta", EXIF, &tiff])));
+        assert!(check(segment(0xE1, &[b"Exif\0\xFF", &tiff])));
+        assert!(check(segment(0xE0, &[b"JFXX\0\x10", &thumbnail(&tiff)])));
+        assert!(check(segment(0xFE, &[b"taken at latitude 41.2"])));
+        assert!(!check(segment(
+            0xE3,
+            &[b"Meta", EXIF, &phone(true, None, None)]
+        )));
+        // Headers in many segments share one budget.
+        let many: Vec<_> = (0..=MAX_EMBEDDED_EXIF)
+            .map(|_| segment(0xEC, &[EXIF]))
+            .collect();
+        assert!(inspect(&with(&plain(), &many, &[])).unwrap().location);
+        let few = &many[..MAX_EMBEDDED_EXIF];
+        assert!(!inspect(&with(&plain(), few, &[])).unwrap().location);
+    }
+
+    #[test]
     fn extra_images_after_the_end_are_searched_for_a_location() {
         let check = |trailing: &[u8]| inspect(&with(&plain(), &[], trailing)).unwrap().location;
         let tiff = phone(false, Some(located(false)), None);
@@ -719,8 +822,8 @@ pub(crate) mod tests {
             &[]
         )));
         // Chance EXIF headers that cannot be read are ignored, up to a limit.
-        assert!(!check(&EXIF.repeat(MAX_TRAILING_EXIF)));
-        assert!(check(&EXIF.repeat(MAX_TRAILING_EXIF + 1)));
+        assert!(!check(&EXIF.repeat(MAX_EMBEDDED_EXIF)));
+        assert!(check(&EXIF.repeat(MAX_EMBEDDED_EXIF + 1)));
         assert!(check(&EXIF.repeat(1_000_000)));
     }
 
