@@ -9,10 +9,13 @@ notices for code a crate vendors, such as Unicode tables or a C library, are kep
 Packages that hold none take theirs from notices/packages.json, keyed by name and version. A package with no licence text at all, or an entry in
 notices/packages.json for a package that no longer ships, stops the run.
 
+It also covers the engines the installer puts beside convertit.exe, from notices/engines.json:
+each engine's version, download and file checksums from its lock file, and the notices of
+the engine and every library built into it. An engine whose lock no longer matches that
+entry, or a file in the lock that no part of the entry covers, stops the run.
+
 Identical texts are written once, with the packages that use them. Packages under a licence
 that requires their source to be available (MPL-2.0) say where it is.
-
-Engines and the WebView2 SDK are not covered here yet; see docs/licensing.md.
 
 Usage, from the repository root:
     python scripts/third_party_notices.py                  # writes src-tauri/generated/THIRD-PARTY-NOTICES.txt
@@ -34,6 +37,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 NOTICES = ROOT / 'notices'
 DEFAULT_OUT = ROOT / 'src-tauri' / 'generated' / 'THIRD-PARTY-NOTICES.txt'
+ENGINES = NOTICES / 'engines.json'
 
 # Loaded by path, so the script also works under `python -I`.
 _spec = importlib.util.spec_from_file_location('licence_inventory', ROOT / 'scripts' / 'licence_inventory.py')
@@ -78,6 +82,33 @@ class Package:
         return f'https://www.npmjs.com/package/{self.name}/v/{self.version}'
 
 
+@dataclass
+class Component:
+    """One part of an engine: the engine itself, or a library built into it."""
+
+    name: str
+    licence: str
+    binaries: list[str]
+    statement: str | None = None
+    texts: list[tuple[str, str]] = field(default_factory=list)
+
+    @property
+    def key(self) -> str:
+        return self.name
+
+
+@dataclass
+class Engine:
+    name: str
+    version: str
+    folder: str
+    release: str
+    asset: str
+    archive_sha256: str
+    files: list[tuple[str, str]]  # (file name, SHA-256)
+    components: list[Component]
+
+
 def _read(path: Path) -> str:
     text = path.read_text(encoding='utf-8', errors='replace')
     return '\n'.join(line.rstrip() for line in text.replace('\r\n', '\n').replace('\r', '\n').split('\n')).strip('\n')
@@ -118,22 +149,60 @@ def attach_texts(packages: list[Package], overrides: dict[str, dict], notices: P
         files = licence_files(package.folder, package.licence_file)
         package.texts = [(label, _read(path)) for label, path in files]
         entry = overrides.get(package.key, {})
-        for name in entry.get('files', []):
-            path = notices / name
-            if not path.is_file():
-                raise NoticeError(f'{package.key}: notices/{name} is missing')
-            package.texts.append((f'notices/{name}', _read(path)))
+        package.texts += notice_texts(package.key, entry.get('files', []), notices)
         if not package.texts:
             raise NoticeError(
                 f'{package.key} ({package.licence}) holds no licence file; add its text to notices/packages.json'
             )
 
 
-def render(version: str, crates: list[Package], npm: list[Package]) -> str:
-    """The notices file: every package with its licences, then each distinct text once."""
+def notice_texts(owner: str, names: list[str], notices: Path) -> list[tuple[str, str]]:
+    texts = []
+    for name in names:
+        path = notices / name
+        if not path.is_file():
+            raise NoticeError(f'{owner}: notices/{name} is missing')
+        texts.append((f'notices/{name}', _read(path)))
+    return texts
+
+
+def load_engines(config: dict, notices: Path, root: Path = ROOT) -> list[Engine]:
+    """The engines in notices/engines.json, checked against their lock files."""
+    engines = []
+    for entry in config['engines']:
+        lock = json.loads((root / entry['lock']).read_text(encoding='utf-8'))
+        if (lock['version'], lock['archive']['sha256']) != (entry['version'], entry['archive_sha256']):
+            raise NoticeError(
+                f"{entry['name']}: {entry['lock']} pins {lock['version']} ({lock['archive']['sha256']}), but "
+                f"notices/engines.json describes {entry['version']} ({entry['archive_sha256']}); "
+                'check its notices again and update the entry'
+            )
+        components = []
+        for part in entry['components']:
+            component = Component(part['name'], part['licence'], part['binaries'], part.get('statement'))
+            component.texts = notice_texts(part['name'], part['files'], notices)
+            if not component.texts:
+                raise NoticeError(f"{part['name']} has no licence text in notices/engines.json")
+            components.append(component)
+        shipped = {file['name'] for file in lock['files']}
+        covered = {name for component in components for name in component.binaries}
+        if shipped - covered:
+            raise NoticeError(f"{entry['name']}: no part in notices/engines.json covers " + ', '.join(sorted(shipped - covered)))
+        if covered - shipped:
+            raise NoticeError(f"{entry['name']}: {entry['lock']} has no " + ', '.join(sorted(covered - shipped)))
+        engines.append(Engine(
+            entry['name'], lock['version'], entry['folder'], lock['source']['release'], lock['source']['asset'],
+            lock['archive']['sha256'], [(file['name'], file['sha256']) for file in lock['files']], components,
+        ))
+    return engines
+
+
+def render(version: str, crates: list[Package], npm: list[Package], engines: list[Engine] = ()) -> str:
+    """The notices file: every package and engine with its licences, then each distinct text once."""
     texts: dict[str, int] = {}
     users: list[list[str]] = []
-    for package in crates + npm:
+    components = [component for engine in engines for component in engine.components]
+    for package in crates + npm + components:
         for _, text in package.texts:
             if text not in texts:
                 texts[text] = len(texts)
@@ -158,6 +227,24 @@ def render(version: str, crates: list[Package], npm: list[Package]) -> str:
             if licence_inventory.choose(package.licence or '') in SOURCE_NEEDED:
                 line += f'; source: {package.source()}'
             lines.append(line)
+        lines.append('')
+    if engines:
+        title = f'Engines installed beside convertit.exe ({len(engines)})'
+        lines += [title, '=' * len(title), '']
+    for engine in engines:
+        lines += [
+            f'{engine.name} {engine.version}, in the {engine.folder} folder',
+            f'  From {engine.release}, {engine.asset}, SHA-256 {engine.archive_sha256}',
+        ]
+        lines += [f'  {name}: SHA-256 {digest}' for name, digest in engine.files]
+        for component in engine.components:
+            numbers = sorted({texts[text] + 1 for _, text in component.texts})
+            lines.append(
+                f'  {component.name} ({", ".join(component.binaries)}): {component.licence}; '
+                f'texts {", ".join(f"[{n}]" for n in numbers)}'
+            )
+            if component.statement:
+                lines.append(f'    {component.statement}')
         lines.append('')
     lines += ['Licence texts', '=============', '']
     for text, number in texts.items():
@@ -207,14 +294,15 @@ def main(argv: list[str] | None = None) -> int:
         version = json.loads((ROOT / 'src-tauri' / 'tauri.conf.json').read_text(encoding='utf-8'))['version']
         crates, npm = gather(metadata, lock)
         attach_texts(crates + npm, overrides, NOTICES)
-        text = render(version, crates, npm)
+        engines = load_engines(json.loads(ENGINES.read_text(encoding='utf-8')), NOTICES)
+        text = render(version, crates, npm, engines)
     except (NoticeError, OSError, ValueError, KeyError, subprocess.CalledProcessError) as error:
         print(f'error: {error}', file=sys.stderr)
         return 1
     out = Path(args.out)
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(text, encoding='utf-8', newline='\n')
-    print(f'wrote {out}: {len(crates)} crates, {len(npm)} npm packages')
+    print(f'wrote {out}: {len(crates)} crates, {len(npm)} npm packages, {len(engines)} engines')
     return 0
 
 

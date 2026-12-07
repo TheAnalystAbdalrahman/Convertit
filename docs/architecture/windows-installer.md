@@ -65,5 +65,5 @@ py -3 -I scripts/check_install.py "$env:LOCALAPPDATA\Convertit"
 
 ## Before an installer is shared
 
-- The rest of the third-party notices: the WebView2 SDK's licence, and qpdf's and its libraries' notices (docs/licensing.md sections 4 and 5).
+- Confirm the Microsoft Visual C++ runtime terms that come with qpdf (docs/licensing.md section 4).
 - The offline clean-VM checklist in #28.
