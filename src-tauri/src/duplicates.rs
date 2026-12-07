@@ -25,8 +25,10 @@ use crate::inputs;
 
 const MAIN_WINDOW: &str = "main";
 pub const MAX_FOLDERS: usize = 20;
-/// The most files one scan lists. Past it, listing stops and the files found are compared.
-const MAX_FILES: usize = 200_000;
+/// The most files and folders one scan lists. Past it, listing stops and the files found
+/// are compared. Folders count too, so a tree of many folders can't fill memory with
+/// folders waiting to be listed.
+const MAX_LISTED: usize = 200_000;
 /// Shortest gap between two progress updates for the page.
 const PROGRESS_EVERY: Duration = Duration::from_millis(100);
 const RUNNING: &str = "A duplicate scan is running. Stop it or wait until it finishes.";
@@ -51,7 +53,7 @@ pub struct Skipped {
     pub changed: usize,
     /// Folders or files that could not be read.
     pub unreadable: usize,
-    /// Over [`MAX_FILES`] files were found, so the rest were not listed.
+    /// Over [`MAX_LISTED`] files and folders were found, so the rest were not listed.
     pub too_many: bool,
 }
 
@@ -219,6 +221,17 @@ fn folder_skip(meta: &Metadata) -> Option<Skip> {
     }
 }
 
+/// [`folder_skip`] for the folder at `dir`. A drive's root folder is marked as a system
+/// folder; it may be scanned all the same, and the system folders in it are still left out.
+fn folder_skip_at(dir: &Path, meta: &Metadata) -> Option<Skip> {
+    match folder_skip(meta) {
+        Some(Skip::System) if dir.parent().is_none() => {
+            checksum::is_online_only(attributes(meta)).then_some(Skip::OnlineOnly)
+        }
+        skip => skip,
+    }
+}
+
 /// Whether `meta` marks a file or folder as a system one, or as only online.
 fn marked(meta: &Metadata) -> Option<Skip> {
     let attributes = attributes(meta);
@@ -268,7 +281,7 @@ fn scannable(folder: &Path) -> Result<(), Skip> {
         });
     }
     let meta = fs::symlink_metadata(folder).map_err(|_| Skip::Unreadable)?;
-    if let Some(skip) = folder_skip(&meta).or_else(|| left_out(folder)) {
+    if let Some(skip) = folder_skip_at(folder, &meta).or_else(|| left_out(folder)) {
         return Err(skip);
     }
     Ok(())
@@ -279,6 +292,12 @@ fn scannable(folder: &Path) -> Result<(), Skip> {
 /// moving it: it is opened for reading and does not share deletion. A link at `dir` is
 /// opened as the link, and refused.
 fn open_folder(dir: &Path) -> Result<File, Skip> {
+    // Looked at without opening it for reading first, so a folder that became a link, a
+    // system folder or only online since it was listed is never opened.
+    let before = fs::symlink_metadata(dir).map_err(|_| Skip::Unreadable)?;
+    if let Some(skip) = folder_skip_at(dir, &before) {
+        return Err(skip);
+    }
     let mut options = fs::OpenOptions::new();
     options.read(true);
     #[cfg(windows)]
@@ -293,7 +312,7 @@ fn open_folder(dir: &Path) -> Result<File, Skip> {
             .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT);
     }
     let held = options.open(dir).map_err(|_| Skip::Unreadable)?;
-    match folder_skip(&held.metadata().map_err(|_| Skip::Unreadable)?) {
+    match folder_skip_at(dir, &held.metadata().map_err(|_| Skip::Unreadable)?) {
         Some(skip) => Err(skip),
         None => Ok(held),
     }
@@ -305,12 +324,13 @@ struct Listing {
     files: Vec<Found>,
     subfolders: Vec<PathBuf>,
     skipped: Skipped,
-    /// The file limit was reached in this folder.
+    /// The limit was reached in this folder.
     full: bool,
 }
 
 /// Lists `dir`, which `held` holds open, from the listing alone: no file is opened and no
-/// link is followed. `room` is how many more files may be kept. `None` if cancelled.
+/// link is followed. `room` is how many more files and folders may be kept. `None` if
+/// cancelled.
 fn list_folder(
     dir: &Path,
     held: &File,
@@ -334,10 +354,15 @@ fn list_folder(
             listing.skipped.unreadable += 1;
             continue;
         };
+        let kept = listing.files.len() + listing.subfolders.len();
         if meta.is_dir() || meta.file_type().is_symlink() {
             match folder_skip(&meta) {
                 _ if in_windows_folder(&path) => listing.skipped.system += 1,
                 Some(skip) => listing.skipped.add(skip),
+                None if kept == room => {
+                    listing.full = true;
+                    break;
+                }
                 None => listing.subfolders.push(path),
             }
             continue;
@@ -351,7 +376,7 @@ fn list_folder(
             listing.skipped.unreadable += 1;
         } else if meta.len() == 0 {
             listing.skipped.empty += 1;
-        } else if listing.files.len() == room {
+        } else if kept == room {
             listing.full = true;
             break;
         } else {
@@ -367,7 +392,7 @@ fn list_folder(
     let still = held
         .metadata()
         .map_err(|_| Skip::Unreadable)
-        .and_then(|meta| folder_skip(&meta).map_or(Ok(()), Err));
+        .and_then(|meta| folder_skip_at(dir, &meta).map_or(Ok(()), Err));
     if let Err(skip) = still {
         let mut dropped = Listing::default();
         dropped.skipped.add(skip);
@@ -387,7 +412,20 @@ fn list(
     listed: &mut dyn FnMut(usize),
     skipped: &mut Skipped,
 ) -> Option<Vec<Found>> {
+    list_within(roots, MAX_LISTED, cancelled, listed, skipped)
+}
+
+/// [`list`], keeping at most `limit` files and folders.
+fn list_within(
+    roots: &[PathBuf],
+    limit: usize,
+    cancelled: &dyn Fn() -> bool,
+    listed: &mut dyn FnMut(usize),
+    skipped: &mut Skipped,
+) -> Option<Vec<Found>> {
     let mut found: Vec<Found> = Vec::new();
+    // Folders kept to be listed so far, waiting or done.
+    let mut folders = 0;
     let mut last = Instant::now();
     let mut progress = |count: usize| {
         if last.elapsed() >= PROGRESS_EVERY {
@@ -443,7 +481,7 @@ fn list(
                 &dir,
                 &held,
                 root,
-                MAX_FILES - base,
+                limit - base - folders,
                 cancelled,
                 &mut |count| progress(base + count),
             )?;
@@ -453,6 +491,7 @@ fn list(
             skipped.unreadable += listing.skipped.unreadable;
             skipped.empty += listing.skipped.empty;
             found.append(&mut listing.files);
+            folders += listing.subfolders.len();
             if listing.full {
                 skipped.too_many = true;
                 return Some(found);
@@ -1406,5 +1445,108 @@ mod tests {
         .unwrap();
         assert!(groups.is_empty(), "{groups:?}");
         assert_eq!(skipped.online_only, 2);
+    }
+
+    /// A folder that becomes only online after the folder holding it was listed is left out
+    /// without being opened: here it is held by another program that lets nobody read it,
+    /// so opening it would fail and count it as unreadable instead.
+    #[test]
+    fn a_folder_marked_as_only_online_after_it_was_listed_is_never_opened() {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS;
+        let tmp = TempDir::new("online-queued");
+        tmp.file(r"a\x.txt", "hello");
+        tmp.file(r"a\y.txt", "hello");
+        let queued = tmp.0.join("a");
+        let other = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(&queued)
+            .unwrap();
+        let asked = std::cell::Cell::new(0);
+        // Asked before the chosen folder, before listing it, then once for its one entry:
+        // by then the entry was read, and `a` is still waiting to be listed.
+        let cancelled = || {
+            asked.set(asked.get() + 1);
+            if asked.get() == 3 {
+                set_attributes(&queued, 0x1000);
+            }
+            false
+        };
+        let mut skipped = Skipped::default();
+        let found = list(
+            std::slice::from_ref(&tmp.0),
+            &cancelled,
+            &mut |_| {},
+            &mut skipped,
+        )
+        .unwrap();
+        drop(other);
+        assert!(found.is_empty());
+        assert_eq!(
+            skipped,
+            Skipped {
+                online_only: 1,
+                ..Skipped::default()
+            }
+        );
+    }
+
+    /// Folders count towards the limit as files do, so a tree of many empty folders stops
+    /// at it too.
+    #[test]
+    fn folders_count_towards_the_listing_limit() {
+        let tmp = TempDir::new("many-folders");
+        for n in 0..10 {
+            fs::create_dir_all(tmp.0.join(format!(r"{n}\inner"))).unwrap();
+        }
+        let mut skipped = Skipped::default();
+        let found = list_within(
+            std::slice::from_ref(&tmp.0),
+            5,
+            &|| false,
+            &mut |_| {},
+            &mut skipped,
+        )
+        .unwrap();
+        assert!(found.is_empty());
+        assert!(skipped.too_many);
+        // Under the limit, nothing is cut short.
+        let mut skipped = Skipped::default();
+        list_within(
+            std::slice::from_ref(&tmp.0),
+            25,
+            &|| false,
+            &mut |_| {},
+            &mut skipped,
+        )
+        .unwrap();
+        assert!(!skipped.too_many);
+    }
+
+    /// A drive's root folder, marked as a system folder, may be chosen and is listed.
+    #[test]
+    fn a_drive_root_may_be_scanned() {
+        let drive = PathBuf::from(format!(r"{}\", std::env::var("SystemDrive").unwrap()));
+        assert_eq!(scannable(&drive), Ok(()));
+        assert!(open_folder(&drive).is_ok());
+        // Listing starts, and is stopped here rather than read through.
+        let asked = std::cell::Cell::new(0);
+        let cancelled = || {
+            asked.set(asked.get() + 1);
+            asked.get() > 3
+        };
+        let mut skipped = Skipped::default();
+        assert!(
+            list(
+                std::slice::from_ref(&drive),
+                &cancelled,
+                &mut |_| {},
+                &mut skipped
+            )
+            .is_none()
+        );
+        assert_eq!(skipped.system, 0);
     }
 }
