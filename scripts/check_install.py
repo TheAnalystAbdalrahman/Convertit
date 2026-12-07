@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Check a Convertit installation against the files it should hold (docs/architecture/windows-installer.md).
 
-Given the folder the installer wrote, it checks that:
-- convertit.exe and uninstall.exe are there;
+Given the folder the installer wrote, or with --portable an unpacked portable copy, it checks that:
+- convertit.exe and uninstall.exe are there, or for a portable copy convertit.exe and portable.txt,
+  and nothing else besides the files below;
 - LICENSE.txt is the repository's LICENSE, and THIRD-PARTY-NOTICES.txt is the generated notices file;
 - pdf-engine holds exactly the files the qpdf lock pins, and engine exactly the files the FFmpeg
   lock pins, each with the pinned size and SHA-256;
@@ -11,8 +12,8 @@ Given the folder the installer wrote, it checks that:
 - the installed FFmpeg runs from there: it makes two seconds of tone into an MP3, as Convertit's
   MP3 preset does, and the installed FFprobe reads it back as MP3 audio of that length.
 
-Usage, from the repository root, after the installer has run:
-    python scripts/check_install.py INSTALL_DIR [--notices FILE]
+Usage, from the repository root, after the installer has run or the portable zip is unpacked:
+    python scripts/check_install.py INSTALL_DIR [--notices FILE] [--portable]
 """
 
 from __future__ import annotations
@@ -118,12 +119,19 @@ def run_ffmpeg(engine: Path, lock: dict) -> list[str]:
     return problems
 
 
-def check(install: Path, notices: Path, pdf_lock: dict, media_lock: dict) -> list[str]:
-    """The problems found; empty if the installation is as expected."""
+PORTABLE_FILES = {'convertit.exe', 'portable.txt', 'LICENSE.txt', 'THIRD-PARTY-NOTICES.txt', 'engine', 'pdf-engine'}
+
+
+def check(install: Path, notices: Path, pdf_lock: dict, media_lock: dict, portable: bool = False) -> list[str]:
+    """The problems found; empty if the installation, or the portable copy, is as expected."""
     problems = []
-    for name in ('convertit.exe', 'uninstall.exe'):
+    for name in ('convertit.exe', 'portable.txt' if portable else 'uninstall.exe'):
         if not (install / name).is_file():
             problems.append(f'{name} is missing')
+    if portable:
+        # Before its first start a portable copy holds only what the zip put there.
+        for name in sorted({path.name for path in install.iterdir()} - PORTABLE_FILES):
+            problems.append(f'{name} is not part of the portable copy')
     for installed, expected in (('LICENSE.txt', ROOT / 'LICENSE'), ('THIRD-PARTY-NOTICES.txt', notices)):
         path = install / installed
         if not path.is_file():
@@ -139,18 +147,22 @@ def check(install: Path, notices: Path, pdf_lock: dict, media_lock: dict) -> lis
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument('install', type=Path, help='the folder the installer wrote')
+    parser.add_argument('install', type=Path, help='the folder the installer wrote, or the unpacked portable copy')
     parser.add_argument('--notices', type=Path, default=DEFAULT_NOTICES, help='the generated notices file (default: %(default)s)')
+    parser.add_argument('--portable', action='store_true', help='check an unpacked portable copy instead')
     args = parser.parse_args(argv)
+    # Paths may hold characters the console's code page lacks, such as in CI's test folder.
+    for stream in (sys.stdout, sys.stderr):
+        stream.reconfigure(errors='backslashreplace')
     pdf_lock = json.loads(PDF_LOCK.read_text(encoding='utf-8'))
     media_lock = json.loads(MEDIA_LOCK.read_text(encoding='utf-8'))
-    problems = check(args.install, args.notices, pdf_lock, media_lock)
+    problems = check(args.install, args.notices, pdf_lock, media_lock, args.portable)
     for problem in problems:
         print(f'error: {problem}', file=sys.stderr)
     if problems:
         return 1
     print(
-        f'{args.install}: installation matches; qpdf {pdf_lock["version"]} runs from pdf-engine, and '
+        f'{args.install}: {"portable copy" if args.portable else "installation"} matches; qpdf {pdf_lock["version"]} runs from pdf-engine, and '
         f'FFmpeg {media_lock["version"]} from engine made an MP3'
     )
     return 0

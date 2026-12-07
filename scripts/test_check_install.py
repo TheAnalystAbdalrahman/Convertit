@@ -87,6 +87,22 @@ class CheckTests(unittest.TestCase):
         problems = check(self.install, self.notices, self.pdf_lock, self.media_lock)
         self.assertEqual(problems, [f'THIRD-PARTY-NOTICES.txt differs from {self.notices}'])
 
+    def test_a_portable_copy_has_its_marker_and_nothing_extra(self):
+        (self.install / 'uninstall.exe').unlink()
+        # A problem of its own, so that the check stops before running the fake engines.
+        (self.install / 'LICENSE.txt').write_text('other', encoding='utf-8')
+        found = lambda: check(self.install, self.notices, self.pdf_lock, self.media_lock, portable=True)
+        self.assertEqual(found(), ['portable.txt is missing', 'LICENSE.txt differs from LICENSE'])
+        (self.install / 'portable.txt').write_bytes(b'portable')
+        self.assertEqual(found(), ['LICENSE.txt differs from LICENSE'])
+        (self.install / 'data').mkdir()
+        (self.install / 'uninstall.exe').write_bytes(b'MZ')
+        self.assertEqual(found(), [
+            'data is not part of the portable copy',
+            'uninstall.exe is not part of the portable copy',
+            'LICENSE.txt differs from LICENSE',
+        ])
+
     @unittest.skipUnless(PDF_ENGINE and MEDIA_ENGINE, 'set CONVERTIT_PDF_ENGINE_DIR and CONVERTIT_ENGINE_DIR to run the pinned engines')
     def test_the_pinned_engines_run_from_the_installation(self):
         for folder, engine in (('pdf-engine', PDF_ENGINE), ('engine', MEDIA_ENGINE)):
