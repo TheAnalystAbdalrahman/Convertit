@@ -288,24 +288,131 @@ fn open_folder(dir: &Path) -> Result<File, Skip> {
     }
 }
 
-/// Lists the plain files below `roots` from the folder listings alone: no file is opened
-/// and no link is followed. Each folder is held open while it is listed and checked again
-/// afterwards, so a folder that became a link meanwhile adds nothing. `None` if cancelled.
+/// One folder's listing.
+#[derive(Default)]
+struct Listing {
+    files: Vec<Found>,
+    subfolders: Vec<PathBuf>,
+    skipped: Skipped,
+    /// The file limit was reached in this folder.
+    full: bool,
+}
+
+/// Lists `dir`, which `held` holds open, from the listing alone: no file is opened and no
+/// link is followed. `room` is how many more files may be kept. `None` if cancelled.
+fn list_folder(
+    dir: &Path,
+    held: &File,
+    root: usize,
+    room: usize,
+    cancelled: &dyn Fn() -> bool,
+    progress: &mut dyn FnMut(usize),
+) -> Option<Listing> {
+    let mut listing = Listing::default();
+    let Ok(entries) = fs::read_dir(dir) else {
+        listing.skipped.unreadable += 1;
+        return Some(listing);
+    };
+    for entry in entries {
+        if cancelled() {
+            return None;
+        }
+        progress(listing.files.len());
+        // On Windows this comes from the listing itself and does not follow links.
+        let Ok((path, meta)) = entry.and_then(|entry| Ok((entry.path(), entry.metadata()?))) else {
+            listing.skipped.unreadable += 1;
+            continue;
+        };
+        if meta.is_dir() || meta.file_type().is_symlink() {
+            match folder_skip(&meta) {
+                _ if in_windows_folder(&path) => listing.skipped.system += 1,
+                Some(skip) => listing.skipped.add(skip),
+                None => listing.subfolders.push(path),
+            }
+            continue;
+        }
+        let attributes = attributes(&meta);
+        if attributes & SYSTEM != 0 {
+            listing.skipped.system += 1;
+        } else if checksum::is_online_only(attributes) {
+            listing.skipped.online_only += 1;
+        } else if !meta.is_file() {
+            listing.skipped.unreadable += 1;
+        } else if meta.len() == 0 {
+            listing.skipped.empty += 1;
+        } else if listing.files.len() == room {
+            listing.full = true;
+            break;
+        } else {
+            listing.files.push(Found {
+                path,
+                root,
+                size: meta.len(),
+                modified: meta.modified().ok(),
+            });
+        }
+    }
+    // What was listed counts only if the folder is still the one that was opened.
+    let still = held
+        .metadata()
+        .map_err(|_| Skip::Unreadable)
+        .and_then(|meta| folder_skip(&meta).map_or(Ok(()), Err));
+    if let Err(skip) = still {
+        let mut dropped = Listing::default();
+        dropped.skipped.add(skip);
+        return Some(dropped);
+    }
+    Some(listing)
+}
+
+/// Lists the plain files below `roots`, depth first. Every folder is opened before it is
+/// listed and stays open until everything below it is done. An open folder can't be moved
+/// or deleted, and nor can any folder above it, and a folder with anything in it can't
+/// become a junction, so each path listed leads where the listing found it. `None` if
+/// cancelled.
 fn list(
     roots: &[PathBuf],
     cancelled: &dyn Fn() -> bool,
     listed: &mut dyn FnMut(usize),
     skipped: &mut Skipped,
 ) -> Option<Vec<Found>> {
-    let mut found = Vec::new();
+    let mut found: Vec<Found> = Vec::new();
     let mut last = Instant::now();
+    let mut progress = |count: usize| {
+        if last.elapsed() >= PROGRESS_EVERY {
+            last = Instant::now();
+            listed(count);
+        }
+    };
     for (root, folder) in roots.iter().enumerate() {
+        if cancelled() {
+            return None;
+        }
         if let Err(skip) = scannable(folder) {
             skipped.add(skip);
             continue;
         }
-        let mut folders = vec![folder.clone()];
-        while let Some(dir) = folders.pop() {
+        // Each frame is an open folder and its subfolders still to list.
+        let mut frames: Vec<(File, Vec<PathBuf>)> = Vec::new();
+        let mut next = Some(folder.clone());
+        loop {
+            let dir = match next.take() {
+                Some(dir) => dir,
+                None => match frames.last_mut() {
+                    None => break,
+                    Some((_, pending)) => match pending.pop() {
+                        Some(dir) => dir,
+                        None => {
+                            frames.pop();
+                            continue;
+                        }
+                    },
+                },
+            };
+            if cancelled() {
+                return None;
+            }
+            progress(found.len());
             let held = match open_folder(&dir) {
                 Ok(held) => held,
                 Err(skip) => {
@@ -313,80 +420,34 @@ fn list(
                     continue;
                 }
             };
-            let Ok(entries) = fs::read_dir(&dir) else {
-                skipped.unreadable += 1;
-                continue;
-            };
-            let mut here = Skipped::default();
-            let (mut files, mut subfolders) = (Vec::new(), Vec::new());
-            let mut full = false;
-            for entry in entries {
-                if cancelled() {
-                    return None;
-                }
-                if last.elapsed() >= PROGRESS_EVERY {
-                    last = Instant::now();
-                    listed(found.len() + files.len());
-                }
-                // On Windows this comes from the listing itself and does not follow links.
-                let Ok((path, meta)) =
-                    entry.and_then(|entry| Ok((entry.path(), entry.metadata()?)))
-                else {
-                    here.unreadable += 1;
-                    continue;
-                };
-                if meta.is_dir() || meta.file_type().is_symlink() {
-                    match folder_skip(&meta) {
-                        _ if in_windows_folder(&path) => here.system += 1,
-                        Some(skip) => here.add(skip),
-                        None => subfolders.push(path),
-                    }
-                    continue;
-                }
-                let attributes = attributes(&meta);
-                if attributes & SYSTEM != 0 {
-                    here.system += 1;
-                } else if checksum::is_online_only(attributes) {
-                    here.online_only += 1;
-                } else if !meta.is_file() {
-                    here.unreadable += 1;
-                } else if meta.len() == 0 {
-                    here.empty += 1;
-                } else if found.len() + files.len() == MAX_FILES {
-                    full = true;
-                    break;
-                } else {
-                    files.push(Found {
-                        path,
-                        root,
-                        size: meta.len(),
-                        modified: meta.modified().ok(),
-                    });
-                }
-            }
-            // What was listed counts only if the folder is still the one that was opened.
-            match held
-                .metadata()
-                .map_err(|_| Skip::Unreadable)
-                .and_then(|meta| folder_skip(&meta).map_or(Ok(()), Err))
+            // The chosen folder is checked again now that it, and so every folder above it, is held.
+            if frames.is_empty()
+                && let Err(skip) = scannable(&dir)
             {
-                Ok(()) => {}
-                Err(skip) => {
-                    skipped.add(skip);
-                    continue;
-                }
+                skipped.add(skip);
+                break;
             }
-            skipped.links += here.links;
-            skipped.system += here.system;
-            skipped.online_only += here.online_only;
-            skipped.unreadable += here.unreadable;
-            skipped.empty += here.empty;
-            folders.append(&mut subfolders);
-            found.append(&mut files);
-            if full {
+            let base = found.len();
+            let mut listing = list_folder(
+                &dir,
+                &held,
+                root,
+                MAX_FILES - base,
+                cancelled,
+                &mut |count| progress(base + count),
+            )?;
+            skipped.links += listing.skipped.links;
+            skipped.system += listing.skipped.system;
+            skipped.online_only += listing.skipped.online_only;
+            skipped.unreadable += listing.skipped.unreadable;
+            skipped.empty += listing.skipped.empty;
+            found.append(&mut listing.files);
+            if listing.full {
                 skipped.too_many = true;
                 return Some(found);
             }
+            // Later subfolders are listed first, as a stack does; the order doesn't matter.
+            frames.push((held, listing.subfolders));
         }
     }
     Some(found)
@@ -421,9 +482,19 @@ fn unchanged(file: &Found) -> bool {
         .is_ok_and(|meta| meta.len() == file.size && meta.modified().ok() == file.modified)
 }
 
+/// Whether `path`, or a folder between it and `root`, is now marked as a system file or
+/// folder.
+fn system_on_the_way(root: &Path, path: &Path) -> bool {
+    let depth = root.components().count();
+    path.ancestors()
+        .take_while(|above| above.components().count() >= depth)
+        .any(|above| fs::symlink_metadata(above).is_ok_and(|meta| attributes(&meta) & SYSTEM != 0))
+}
+
 /// Groups `found` by size, then by SHA-256, reading only files that share a size with
 /// another. `None` if cancelled.
 fn compare(
+    roots: &[PathBuf],
     found: Vec<Found>,
     cancelled: &dyn Fn() -> bool,
     send: &mut dyn FnMut(ScanUpdate),
@@ -476,8 +547,17 @@ fn compare(
     for set in sets {
         let size = set[0].size;
         let mut by_hash: HashMap<String, Vec<Found>> = HashMap::new();
+        // Judged again by the handle each file is read through, so a path made a hard link
+        // of another since the check above still counts once.
+        let mut read = HashSet::new();
         for file in set {
-            let result = checksum::sha256_file(&file.path, cancelled, &mut |read| {
+            // Marked as system since it was listed: left alone, unread.
+            if system_on_the_way(&roots[file.root], &file.path) {
+                skipped.system += 1;
+                done += size;
+                continue;
+            }
+            let result = checksum::hash_file(&file.path, cancelled, &mut |read| {
                 if last.elapsed() >= PROGRESS_EVERY {
                     last = Instant::now();
                     send(ScanUpdate::Progress {
@@ -487,9 +567,14 @@ fn compare(
             });
             done += size;
             match result {
+                Ok(hashed) if hashed.attributes & SYSTEM != 0 => skipped.system += 1,
                 // A file that changed since it was listed may not have this size any more.
-                Ok(sha256) if unchanged(&file) => by_hash.entry(sha256).or_default().push(file),
-                Ok(_) | Err(HashError::Changed | HashError::NotAFile | HashError::Missing) => {
+                Ok(_) if !unchanged(&file) => skipped.changed += 1,
+                Ok(hashed) if hashed.id.is_some_and(|id| !read.insert(id)) => {
+                    skipped.hard_links += 1;
+                }
+                Ok(hashed) => by_hash.entry(hashed.sha256).or_default().push(file),
+                Err(HashError::Changed | HashError::NotAFile | HashError::Missing) => {
                     skipped.changed += 1;
                 }
                 Err(HashError::Cancelled) => return None,
@@ -577,7 +662,7 @@ fn scan(roots: &[PathBuf], cancelled: &dyn Fn() -> bool, send: &mut dyn FnMut(Sc
         &mut |files| send(ScanUpdate::Listing { files }),
         &mut skipped,
     );
-    let groups = found.and_then(|found| compare(found, cancelled, send, &mut skipped));
+    let groups = found.and_then(|found| compare(roots, found, cancelled, send, &mut skipped));
     send(match groups {
         Some(groups) => ScanUpdate::Done {
             groups: groups.iter().map(|group| view(roots, group)).collect(),
@@ -905,7 +990,14 @@ mod tests {
         assert_eq!(found.len(), 2);
         // Longer now, so its listed size no longer holds.
         fs::write(&changing, "hello again").unwrap();
-        let groups = compare(found, &|| false, &mut |_| {}, &mut skipped).unwrap();
+        let groups = compare(
+            std::slice::from_ref(&tmp.0),
+            found,
+            &|| false,
+            &mut |_| {},
+            &mut skipped,
+        )
+        .unwrap();
         assert!(groups.is_empty());
         assert_eq!(skipped.changed, 1);
     }
@@ -991,6 +1083,7 @@ mod tests {
         asked.set(0);
         let mut updates = Vec::new();
         let compared = compare(
+            std::slice::from_ref(&tmp.0),
             found,
             &cancelled,
             &mut |update| updates.push(update),
@@ -1022,5 +1115,149 @@ mod tests {
             r"C drive\Users\me\a.txt"
         );
         assert_eq!(shown(&roots, &file(1, r"\\?\d:\b.txt")), r"D drive\b.txt");
+    }
+
+    /// Once a folder is open, neither it nor a folder above it can be moved and replaced by
+    /// a junction while what is below it is listed.
+    #[test]
+    fn a_folder_above_one_being_listed_cannot_be_swapped_for_a_junction() {
+        let tmp = TempDir::new("ancestor");
+        let elsewhere = TempDir::new("ancestor-elsewhere");
+        tmp.file(r"a\b\good.txt", "hello");
+        elsewhere.file(r"b\evil.txt", "hello");
+        let asked = std::cell::Cell::new(0);
+        let moved = std::cell::Cell::new(false);
+        // Asked before each folder and each entry: the fifth time, "a" is open and listed.
+        let cancelled = || {
+            asked.set(asked.get() + 1);
+            if asked.get() >= 5 && fs::rename(tmp.0.join("a"), tmp.0.join("moved")).is_ok() {
+                junction(&tmp.0.join("a"), &elsewhere.0);
+                moved.set(true);
+            }
+            false
+        };
+        let mut skipped = Skipped::default();
+        let found = list(
+            std::slice::from_ref(&tmp.0),
+            &cancelled,
+            &mut |_| {},
+            &mut skipped,
+        )
+        .unwrap();
+        assert!(asked.get() > 5);
+        assert!(!moved.get(), "a folder above the one listed was moved");
+        let names: Vec<_> = found
+            .iter()
+            .map(|file| file.path.file_name().unwrap())
+            .collect();
+        assert_eq!(names, ["good.txt"]);
+    }
+
+    /// Two copies with the same size and date, one made a hard link of the other after the
+    /// hard-link check: they are still one file.
+    #[test]
+    fn a_file_made_a_hard_link_after_the_check_is_still_one_file() {
+        let tmp = TempDir::new("late-link");
+        let x = tmp.file("x.txt", "hello");
+        let y = tmp.file("y.txt", "hello");
+        let when = fs::metadata(&x).unwrap().modified().unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&y)
+            .unwrap()
+            .set_modified(when)
+            .unwrap();
+        let mut skipped = Skipped::default();
+        let found = list(
+            std::slice::from_ref(&tmp.0),
+            &|| false,
+            &mut |_| {},
+            &mut skipped,
+        )
+        .unwrap();
+        let groups = compare(
+            std::slice::from_ref(&tmp.0),
+            found,
+            &|| false,
+            &mut |update| {
+                if let ScanUpdate::Comparing { .. } = update {
+                    fs::remove_file(&y).unwrap();
+                    fs::hard_link(&x, &y).unwrap();
+                }
+            },
+            &mut skipped,
+        )
+        .unwrap();
+        assert!(groups.is_empty(), "{groups:?}");
+        assert_eq!(skipped.hard_links, 1);
+    }
+
+    /// A file, or its folder, marked as system after it was listed is not read.
+    #[test]
+    fn a_file_marked_as_system_after_listing_is_left_alone() {
+        for marked in ["y.txt", "sub"] {
+            let tmp = TempDir::new("late-system");
+            tmp.file("x.txt", "hello");
+            tmp.file(r"sub\y.txt", "hello");
+            let mut skipped = Skipped::default();
+            let found = list(
+                std::slice::from_ref(&tmp.0),
+                &|| false,
+                &mut |_| {},
+                &mut skipped,
+            )
+            .unwrap();
+            let target = if marked == "sub" {
+                tmp.0.join("sub")
+            } else {
+                tmp.0.join(r"sub\y.txt")
+            };
+            let groups = compare(
+                std::slice::from_ref(&tmp.0),
+                found,
+                &|| false,
+                &mut |update| {
+                    if let ScanUpdate::Comparing { .. } = update {
+                        set_attributes(&target, SYSTEM);
+                    }
+                },
+                &mut skipped,
+            )
+            .unwrap();
+            assert!(groups.is_empty(), "{marked}: {groups:?}");
+            assert_eq!(skipped.system, 1, "{marked}");
+        }
+    }
+
+    /// Stop is noticed between folders, even empty ones, and before an empty chosen folder.
+    #[test]
+    fn stop_is_noticed_between_empty_folders() {
+        let tmp = TempDir::new("empty-folders");
+        for n in 0..50 {
+            fs::create_dir(tmp.0.join(n.to_string())).unwrap();
+        }
+        let asked = std::cell::Cell::new(0);
+        let cancelled = || {
+            asked.set(asked.get() + 1);
+            asked.get() > 60
+        };
+        let mut skipped = Skipped::default();
+        assert!(
+            list(
+                std::slice::from_ref(&tmp.0),
+                &cancelled,
+                &mut |_| {},
+                &mut skipped
+            )
+            .is_none()
+        );
+        assert_eq!(asked.get(), 61);
+
+        let empty = TempDir::new("empty-root");
+        let mut updates = Vec::new();
+        scan(std::slice::from_ref(&empty.0), &|| true, &mut |update| {
+            updates.push(update)
+        });
+        assert!(matches!(updates.as_slice(), [ScanUpdate::Cancelled]));
     }
 }
