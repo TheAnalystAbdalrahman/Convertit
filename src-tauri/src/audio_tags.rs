@@ -125,10 +125,37 @@ impl TagError {
 pub fn read_tags(path: &Path) -> Result<Tags, TagError> {
     let named = AudioFormat::from_path(path).ok_or(TagError::Unsupported)?;
     let mut file = File::open(path).map_err(|_| TagError::Unreadable)?;
+    let (format, options) = check_format(&mut file, named)?;
+    let file = Probe::new(BufReader::new(file))
+        .options(options)
+        .guess_file_type()
+        .map_err(|_| TagError::Unreadable)?
+        .read()
+        .map_err(|error| {
+            if caused_by_allocation(&error) {
+                TagError::TooLarge
+            } else {
+                TagError::Unreadable
+            }
+        })?;
+    // The format's main tag first, such as ID3v2 in an MP3; an older one, such as ID3v1,
+    // fills in what it does not say.
+    let primary = file.primary_tag_type();
+    let mut tags: Vec<&Tag> = file.tags().iter().collect();
+    tags.sort_by_key(|tag| tag.tag_type() != primary);
+    Ok(from_tags(format, &tags))
+}
+
+/// Checks that `file` holds what its name says, `named`, judged from its content alone, and
+/// gives the format it holds with the options to read it. Leaves `file` at its start.
+fn check_format(
+    file: &mut File,
+    named: AudioFormat,
+) -> Result<(AudioFormat, ParseOptions), TagError> {
     if named == AudioFormat::Mp3 {
-        check_mp3(&mut file)?;
-        file.rewind().map_err(|_| TagError::Unreadable)?;
+        check_mp3(file)?;
     }
+    file.rewind().map_err(|_| TagError::Unreadable)?;
     // lofty's limits apply to the thread that reads.
     lofty::config::apply_global_options(GlobalOptions::new().allocation_limit(TAG_LIMIT));
     // From the content alone: a path would let lofty fall back on the extension.
@@ -139,25 +166,15 @@ pub fn read_tags(path: &Path) -> Result<Tags, TagError> {
         // As far as check_mp3 looked for the audio.
         options.max_junk_bytes(MP3_SCAN);
     }
-    let probe = Probe::new(BufReader::new(file))
+    let found = Probe::new(BufReader::new(&mut *file))
         .options(options)
         .guess_file_type()
-        .map_err(|_| TagError::Unreadable)?;
-    let found = probe.file_type().ok_or(TagError::NotItsType)?;
+        .map_err(|_| TagError::Unreadable)?
+        .file_type()
+        .ok_or(TagError::NotItsType)?;
     let format = named.holds(found).ok_or(TagError::NotItsType)?;
-    let file = probe.read().map_err(|error| {
-        if caused_by_allocation(&error) {
-            TagError::TooLarge
-        } else {
-            TagError::Unreadable
-        }
-    })?;
-    // The format's main tag first, such as ID3v2 in an MP3; an older one, such as ID3v1,
-    // fills in what it does not say.
-    let primary = file.primary_tag_type();
-    let mut tags: Vec<&Tag> = file.tags().iter().collect();
-    tags.sort_by_key(|tag| tag.tag_type() != primary);
-    Ok(from_tags(format, &tags))
+    file.rewind().map_err(|_| TagError::Unreadable)?;
+    Ok((format, options))
 }
 
 fn caused_by_allocation(error: &(dyn std::error::Error + 'static)) -> bool {
@@ -297,6 +314,8 @@ fn cover(picture: &Picture) -> Cover {
         height: size.map(|(_, height)| height),
     }
 }
+
+pub mod write;
 
 #[cfg(test)]
 mod tests;
