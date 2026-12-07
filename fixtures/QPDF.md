@@ -63,6 +63,18 @@ This is the same script as for FFmpeg, and it works the same way. It checks the 
 
 Exit code 0 means all 5 files were verified.
 
+## In one step
+
+`scripts/fetch_engines.py` does steps 1 and 2 in one go, and CI uses it. It downloads the asset named in the lock from GitHub over HTTPS, refuses anything larger than the pinned size, and then runs the same checks as `prepare_dev_media_engine.py`. With `--from`, it reads the archive from a folder you already downloaded it to instead. It never replaces an existing folder.
+
+```powershell
+py -3 -I scripts/fetch_engines.py pdf --out (Join-Path $work "engines")
+Assert-NativeExit
+$pdfEngine = Join-Path $work "engines\pdf-engine"
+```
+
+The engine lands in `engines\pdf-engine`, the folder name the app looks for next to `convertit.exe`. Without `--out`, it goes to `src-tauri\engines`, which Git ignores; the installer will be built from there.
+
 ## 3. Use it
 
 Set `CONVERTIT_PDF_ENGINE_DIR` to the prepared folder before starting the app or running the Rust tests that need qpdf. Convertit verifies every pinned file's size and hash before first use, and refuses a folder holding any other `.exe` or `.dll`. Without the variable, it looks only in a `pdf-engine` folder next to `convertit.exe`.
