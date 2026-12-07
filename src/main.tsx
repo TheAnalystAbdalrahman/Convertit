@@ -41,9 +41,9 @@ type Tool = (typeof TOOLS)[number];
  * workspace change has happened since the drop began.
  */
 type DropUpdate =
-  | { kind: 'enter' | 'leave' | 'ignored' }
-  | { kind: 'checking'; count: number }
-  | { kind: 'accepted'; names: string[]; skipped: string | null; generation: number }
+  | { kind: 'enter' | 'leave' | 'ignored' | 'filesWaiting' }
+  | { kind: 'checking'; count: number; opened?: boolean }
+  | { kind: 'accepted'; names: string[]; skipped: string | null; generation: number; opened?: boolean }
   | { kind: 'rejected'; message: string };
 
 /** The file dialog's result. `stale` means the workspace changed while it was open. */
@@ -53,6 +53,8 @@ type PickOutcome =
 
 const IGNORED_DROP =
   'Dropped files were ignored. Files can only be dropped in Convert, Compress, Merge or Split, and the chosen files are unchanged.';
+
+const OPEN_FAILED = 'The files Convertit was asked to open could not be opened. Choose them instead.';
 
 const ACTIVATE_FAILED =
   'Could not enable dropping or choosing files. Switch tools and back to try again.';
@@ -106,6 +108,7 @@ function InputPicker({
   tool,
   ready,
   onDropNotice,
+  onFilesWaiting,
   onJobEnded,
 }: {
   desktop: boolean;
@@ -116,6 +119,8 @@ function InputPicker({
   ready: boolean;
   /** Workspace-level notice for drops that Rust ignored; `''` clears it. Must be stable. */
   onDropNotice: (message: string) => void;
+  /** Rust holds files Convertit was started with, or started again with. Must be stable. */
+  onFilesWaiting: () => void;
   /** Called when a conversion ends. */
   onJobEnded: () => void;
 }) {
@@ -197,14 +202,21 @@ function InputPicker({
           break;
         case 'checking':
           onDropNotice('');
-          setStatus(`Checking ${itemLabel(update.count)} from the drop…`);
+          setStatus(
+            update.opened
+              ? `Checking ${itemLabel(update.count)} to open…`
+              : `Checking ${itemLabel(update.count)} from the drop…`,
+          );
           break;
         case 'accepted':
           setNames(update.names);
           inspect(update.names.length, update.generation);
           setStatus(
-            `${countLabel(update.names.length)} chosen from the drop.${skippedSuffix(update.skipped)}`,
+            `${countLabel(update.names.length)} ${update.opened ? 'opened' : 'chosen from the drop'}.${skippedSuffix(update.skipped)}`,
           );
+          break;
+        case 'filesWaiting':
+          onFilesWaiting();
           break;
         case 'rejected':
           setStatus(`${update.message} Previous selection kept.`);
@@ -219,7 +231,7 @@ function InputPicker({
     invoke('watch_input_drops', { channel }).catch(() =>
       setStatus('Dropping files is unavailable. Use Choose files instead.'),
     );
-  }, [desktop, onDropNotice]);
+  }, [desktop, onDropNotice, onFilesWaiting]);
 
   async function chooseFiles() {
     if (picking) return;
@@ -344,6 +356,10 @@ function App() {
   );
   const [active, setActive] = useState<Tool>(TOOLS[0]);
   const [dropNotice, setDropNotice] = useState('');
+  // Files Convertit was started with may be waiting in Rust, so the page asks once it is
+  // ready; Rust says when a later start brings more.
+  const [filesWaiting, setFilesWaiting] = useState(desktop);
+  const onFilesWaiting = useCallback(() => setFilesWaiting(true), []);
   // Bumped when a conversion ends, so the job history reloads.
   const [jobsEnded, setJobsEnded] = useState(0);
   const jobEnded = useCallback(() => setJobsEnded((count) => count + 1), []);
@@ -436,6 +452,19 @@ function App() {
     }
   }
 
+  // Waiting files open in the tool showing when it takes files, otherwise in Convert. Runs
+  // after every render; the checks keep it from acting twice.
+  useEffect(() => {
+    if (!filesWaiting || transitioning) return;
+    if (!hasInputs) {
+      void selectTool(TOOLS[0]);
+      return;
+    }
+    if (!ready) return;
+    setFilesWaiting(false);
+    invoke('open_launch_files').catch(() => setDropNotice(OPEN_FAILED));
+  });
+
   async function checkDesktopConnection() {
     setChecking(true);
     setStatus('Checking connection…');
@@ -498,6 +527,7 @@ function App() {
             tool={inputTool(active) ?? 'convert'}
             ready={ready}
             onDropNotice={setDropNotice}
+            onFilesWaiting={onFilesWaiting}
             onJobEnded={jobEnded}
           />
           <JobHistory desktop={desktop} refresh={jobsEnded} />

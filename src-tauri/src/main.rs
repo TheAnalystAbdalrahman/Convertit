@@ -20,6 +20,7 @@ mod image_convert;
 mod image_metadata;
 mod job_history;
 mod job_store;
+mod launch;
 mod media_convert;
 mod media_inspect;
 mod media_join;
@@ -179,14 +180,22 @@ enum DropUpdate {
     Leave,
     /// Dropped outside Convert: nothing was inspected and the selection is unchanged.
     Ignored,
+    /// Files Convertit was started with, or started again with, are waiting. The page
+    /// shows an input tool, then asks for them with [`open_launch_files`].
+    FilesWaiting,
+    /// `opened`: the files came from a launch, not a drop.
     Checking {
         count: usize,
+        #[serde(skip_serializing_if = "std::ops::Not::not")]
+        opened: bool,
     },
     Accepted {
         names: Vec<String>,
         skipped: Option<String>,
         /// The committed selection; inspection is asked for this one only.
         generation: u64,
+        #[serde(skip_serializing_if = "std::ops::Not::not")]
+        opened: bool,
     },
     Rejected {
         message: String,
@@ -1482,18 +1491,14 @@ fn on_window_event(window: &tauri::Window, event: &WindowEvent) {
                 let _ = channel.send(update);
             }
             Ok((busy, token)) => {
-                let offered = paths.clone();
-                // Sent before the worker starts, so it always precedes the result.
-                let _ = channel.send(DropUpdate::Checking {
-                    count: offered.len(),
-                });
-                let app = window.app_handle().clone();
-                tauri::async_runtime::spawn_blocking(move || {
-                    let _busy = busy;
-                    let selection = app.state::<InputSelection>();
-                    let classified = inputs::classify(&offered);
-                    let _ = channel.send(drop_result(&selection, token, classified));
-                });
+                check_offered(
+                    window.app_handle(),
+                    &channel,
+                    busy,
+                    token,
+                    paths.clone(),
+                    false,
+                );
             }
         },
         _ => {}
@@ -1521,13 +1526,40 @@ fn admit_drop(selection: &InputSelection, count: usize) -> Result<(BusyGuard, u6
     }
 }
 
-/// A successful drop replaces the selection, like a new choice in the file dialog.
+/// Checks `offered` paths, dropped or `opened` from a launch, on one blocking worker that
+/// owns `busy`, and sends the result. Tells the page first, so the result always follows.
+fn check_offered(
+    app: &tauri::AppHandle,
+    channel: &Channel<DropUpdate>,
+    busy: BusyGuard,
+    token: u64,
+    offered: Vec<PathBuf>,
+    opened: bool,
+) {
+    let _ = channel.send(DropUpdate::Checking {
+        count: offered.len(),
+        opened,
+    });
+    let app = app.clone();
+    let channel = channel.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let _busy = busy;
+        let selection = app.state::<InputSelection>();
+        let classified = inputs::classify(&offered);
+        let _ = channel.send(drop_result(&selection, token, classified, opened));
+    });
+}
+
+/// A successful drop replaces the selection, like a new choice in the file dialog. Files
+/// opened from a launch do the same.
 fn drop_result(
     selection: &InputSelection,
     token: u64,
     classified: Result<inputs::Accepted, &'static str>,
+    opened: bool,
 ) -> DropUpdate {
-    match settle(selection, token, classified, "dropped") {
+    let verb = if opened { "opened" } else { "dropped" };
+    match settle(selection, token, classified, verb) {
         Settled::Committed {
             names,
             skipped,
@@ -1536,6 +1568,7 @@ fn drop_result(
             names,
             skipped,
             generation,
+            opened,
         },
         Settled::Rejected(message) => DropUpdate::Rejected { message },
         Settled::Stale => DropUpdate::Rejected {
@@ -1544,9 +1577,75 @@ fn drop_result(
     }
 }
 
+/// Files a launch asked to open: kept until the page asks for them. Once no other launch
+/// has come for [`launch::SETTLE`], the page is told, if it is listening; at startup it asks
+/// by itself once it is ready.
+fn files_launched(app: &tauri::AppHandle, paths: Vec<PathBuf>) {
+    let Some(arrival) = app.state::<launch::LaunchFiles>().add(paths) else {
+        return;
+    };
+    let app = app.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(launch::SETTLE);
+        if app.state::<launch::LaunchFiles>().is_latest(arrival)
+            && let Some(channel) = app.state::<InputSelection>().drop_channel()
+        {
+            let _ = channel.send(DropUpdate::FilesWaiting);
+        }
+    });
+}
+
+/// Opens the files waiting from launches as the selection, checked like a drop, with
+/// progress and the result sent to the drop channel. Returns whether any were taken. The
+/// page calls it while an input tool shows; before its drop channel is registered, or
+/// outside an input tool, they are left waiting.
+#[tauri::command]
+fn open_launch_files(
+    window: tauri::WebviewWindow,
+    selection: tauri::State<'_, InputSelection>,
+    launched: tauri::State<'_, launch::LaunchFiles>,
+) -> Result<bool, String> {
+    if window.label() != MAIN_WINDOW {
+        return Err("Opening files is only available in the main window.".into());
+    }
+    let Some(channel) = selection.drop_channel() else {
+        return Ok(false);
+    };
+    if !selection.convert_active() {
+        return Ok(false);
+    }
+    let paths = launched.take();
+    if paths.is_empty() {
+        return Ok(false);
+    }
+    match admit_drop(&selection, paths.len()) {
+        Err(DropUpdate::Ignored) => {
+            launched.add(paths);
+            return Ok(false);
+        }
+        Err(update) => {
+            let _ = channel.send(update);
+        }
+        Ok((busy, token)) => {
+            check_offered(window.app_handle(), &channel, busy, token, paths, true);
+        }
+    }
+    Ok(true)
+}
+
 fn main() -> Result<(), tauri::Error> {
     tauri::Builder::default()
+        // First, so a second start hands its files over before it sets anything else up.
+        .plugin(tauri_plugin_single_instance::init(|app, args, cwd| {
+            if let Some(window) = app.get_webview_window(MAIN_WINDOW) {
+                let _ = window.unminimize();
+                let _ = window.set_focus();
+            }
+            let args: Vec<std::ffi::OsString> = args.into_iter().map(Into::into).collect();
+            files_launched(app, launch::files_from_args(&args, Path::new(&cwd)));
+        }))
         .plugin(tauri_plugin_dialog::init())
+        .manage(launch::LaunchFiles::default())
         .manage(InputSelection::default())
         .manage(rename_session::RenameSelection::default())
         .manage(checksum::ChecksumState::default())
@@ -1565,6 +1664,9 @@ fn main() -> Result<(), tauri::Error> {
                 .ok()
                 .map(|dir| dir.join("jobs"));
             app.manage(job_history::JobHistory::new(dir));
+            let args: Vec<std::ffi::OsString> = std::env::args_os().collect();
+            let cwd = std::env::current_dir().unwrap_or_default();
+            files_launched(app.handle(), launch::files_from_args(&args, &cwd));
             // Recovering the last session may remove files, so it runs off the event loop.
             // A conversion started meanwhile waits for it.
             let handle = app.handle().clone();
@@ -1579,6 +1681,7 @@ fn main() -> Result<(), tauri::Error> {
             choose_input_files,
             set_input_workspace,
             watch_input_drops,
+            open_launch_files,
             rename_session::choose_rename_files,
             rename_session::preview_renames,
             rename_session::rename_status,
@@ -1913,7 +2016,7 @@ mod tests {
         let (busy, token) = admit_drop(&selection, 1).expect("admitted in Convert");
         drop(busy);
         assert!(matches!(
-            drop_result(&selection, token, offer(&["a.mp4"])),
+            drop_result(&selection, token, offer(&["a.mp4"]), false),
             DropUpdate::Accepted { .. }
         ));
 
@@ -1964,7 +2067,7 @@ mod tests {
         selection.set_convert_active(true).expect("return");
 
         assert!(matches!(
-            drop_result(&selection, token, offer(&["late.mp4"])),
+            drop_result(&selection, token, offer(&["late.mp4"]), false),
             DropUpdate::Rejected { message } if message == LEFT_CONVERT
         ));
         assert!(paths(&selection).is_empty());
@@ -2414,6 +2517,32 @@ mod tests {
     }
 
     #[test]
+    fn launch_updates_reach_the_page_as_names_and_flags() {
+        let json = |update: DropUpdate| serde_json::to_value(update).unwrap();
+        assert_eq!(
+            json(DropUpdate::FilesWaiting),
+            serde_json::json!({"kind": "filesWaiting"})
+        );
+        // A drop's updates are unchanged; opened files say so.
+        assert_eq!(
+            json(DropUpdate::Checking {
+                count: 2,
+                opened: false
+            }),
+            serde_json::json!({"kind": "checking", "count": 2})
+        );
+        assert_eq!(
+            json(DropUpdate::Accepted {
+                names: vec!["ü 音.mp4".into()],
+                skipped: None,
+                generation: 3,
+                opened: true
+            }),
+            serde_json::json!({"kind": "accepted", "names": ["ü 音.mp4"], "skipped": null, "generation": 3, "opened": true})
+        );
+    }
+
+    #[test]
     fn rejected_offers_keep_the_selection_and_explain_why() {
         let selection = in_convert();
         let first = selection.begin().expect("begin").expect("in Convert");
@@ -2428,12 +2557,25 @@ mod tests {
             },
         });
         assert!(matches!(
-            drop_result(&selection, token, unsupported),
+            drop_result(&selection, token, unsupported, false),
             DropUpdate::Rejected { message }
                 if message == "No supported files were dropped. 1 item skipped: 1 folder."
         ));
+        // Files opened from a launch are told apart.
+        let folder = Ok(inputs::Accepted {
+            paths: Vec::new(),
+            skipped: inputs::Skipped {
+                folders: 1,
+                ..inputs::Skipped::default()
+            },
+        });
         assert!(matches!(
-            drop_result(&selection, token, Err(inputs::TOO_MANY_ITEMS)),
+            drop_result(&selection, token, folder, true),
+            DropUpdate::Rejected { message }
+                if message == "No supported files were opened. 1 item skipped: 1 folder."
+        ));
+        assert!(matches!(
+            drop_result(&selection, token, Err(inputs::TOO_MANY_ITEMS), false),
             DropUpdate::Rejected { message } if message == inputs::TOO_MANY_ITEMS
         ));
         assert_eq!(paths(&selection), [PathBuf::from("kept.wav")]);
