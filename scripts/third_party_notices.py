@@ -162,7 +162,10 @@ def notice_texts(owner: str, names: list[str], notices: Path) -> list[tuple[str,
         path = notices / name
         if not path.is_file():
             raise NoticeError(f'{owner}: notices/{name} is missing')
-        texts.append((f'notices/{name}', _read(path)))
+        text = _read(path)
+        if not text.strip():
+            raise NoticeError(f'{owner}: notices/{name} is empty')
+        texts.append((f'notices/{name}', text))
     return texts
 
 

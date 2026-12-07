@@ -156,6 +156,12 @@ class EngineTests(Fixture):
         self.config['engines'][0]['components'][1]['files'] = ['gone.txt']
         with self.assertRaisesRegex(NoticeError, 'lib 1.1: notices/gone.txt is missing'):
             self.load()
+        (self.notices / 'blank.txt').write_text(' \n\n', encoding='utf-8')
+        self.config['engines'][0]['components'][1]['files'] = ['blank.txt']
+        with self.assertRaisesRegex(NoticeError, 'lib 1.1: notices/blank.txt is empty'):
+            self.load()
+        with self.assertRaisesRegex(NoticeError, 'b 1.0.0: notices/blank.txt is empty'):
+            attach_texts([self.package('b', files={'LICENSE': MIT})], {'b 1.0.0': {'files': ['blank.txt']}}, self.notices)
         self.config['engines'][0]['components'][1]['files'] = []
         with self.assertRaisesRegex(NoticeError, 'lib 1.1 has no licence text'):
             self.load()
