@@ -73,26 +73,40 @@ configure=(
   --pkg-config=pkg-config --pkg-config-flags=--static
   --enable-static --disable-shared --disable-debug --disable-doc
   --disable-everything --disable-autodetect --disable-network --enable-w32threads
-  --disable-ffplay --disable-avdevice
+  --disable-ffplay --enable-indev=lavfi
   --enable-ffmpeg --enable-ffprobe --enable-libmp3lame
   --extra-cflags="-I$prefix/include" --extra-ldflags="-L$prefix/lib -static"
   --enable-protocol=file,pipe
-  --enable-demuxer=mov,wav,mp3,aac,concat,flac,matroska
-  --enable-muxer=mp4,ipod,mov,mp3,wav,null,s16le,flac,webm
-  --enable-decoder=aac,mp3,mp3float,alac,flac,opus,vorbis,h264,hevc,mpeg4,vp9,av1
-  --enable-decoder=pcm_s16le,pcm_s16be,pcm_s24le,pcm_s32le,pcm_f32le,pcm_f64le,pcm_u8,pcm_alaw,pcm_mulaw
+  --enable-demuxer=mov,wav,mp3,aac,ac3,eac3,concat,flac,matroska
+  --enable-muxer=mp4,ipod,mov,mp3,wav,null,pcm_s16le,flac,webm
+  --enable-decoder=aac,mp3,mp3float,alac,flac,opus,vorbis,ac3,eac3
+  --enable-decoder=h264,hevc,mpeg4,vp9,wrapped_avframe
+  --enable-decoder=pcm_u8,pcm_s16le,pcm_s16be,pcm_s24le,pcm_s24be,pcm_s32le,pcm_s32be
+  --enable-decoder=pcm_f32le,pcm_f32be,pcm_f64le,pcm_f64be,pcm_alaw,pcm_mulaw
   --enable-decoder=adpcm_ms,adpcm_ima_wav
-  --enable-parser=aac,mpegaudio,h264,hevc,mpeg4video,vp9,av1,opus,flac,vorbis
+  --enable-parser=aac,ac3,mpegaudio,h264,hevc,mpeg4video,vp9,av1,opus,flac,vorbis
   --enable-bsf=aac_adtstoasc,h264_mp4toannexb,hevc_mp4toannexb,extract_extradata,vp9_superframe
   --enable-encoder=libmp3lame,aac,pcm_s16le,flac,mpeg4
   --enable-filter=abuffer,abuffersink,buffer,buffersink,aresample,aformat,anull,null,format,scale
-  --enable-filter=atrim,trim,asetpts,setpts,acopy,copy
-  --enable-filter=sine,aevalsrc,anoisesrc,testsrc2
+  --enable-filter=atrim,trim,asetpts,setpts
+  --enable-filter=sine,aevalsrc,anoisesrc,testsrc,testsrc2,color
 )
 tar -xJf "$out/sources/ffmpeg-$FFMPEG_VERSION.tar.xz" -C "$work"
 (
   cd "$work/ffmpeg-$FFMPEG_VERSION"
   PKG_CONFIG_PATH="$prefix/lib/pkgconfig" ./configure "${configure[@]}"
+  # configure silently drops a component name it does not know, so check each one was enabled.
+  for option in "${configure[@]}"; do
+    [[ $option =~ ^--enable-(protocol|indev|demuxer|muxer|decoder|encoder|parser|bsf|filter)=(.*)$ ]] || continue
+    kind=${BASH_REMATCH[1]^^}
+    IFS=, read -ra names <<<"${BASH_REMATCH[2]}"
+    for component in "${names[@]}"; do
+      grep -qx "#define CONFIG_${component^^}_$kind 1" config_components.h || {
+        echo "configure did not enable the $component ${kind,,}" >&2
+        exit 1
+      }
+    done
+  done
   make -j"$jobs"
   mkdir -p "$work/$name/bin"
   for program in ffmpeg ffprobe; do
