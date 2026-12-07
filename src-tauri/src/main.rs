@@ -1435,6 +1435,7 @@ fn watch_input_drops(
     window: tauri::WebviewWindow,
     channel: Channel<DropUpdate>,
     selection: tauri::State<'_, InputSelection>,
+    launched: tauri::State<'_, launch::LaunchFiles>,
 ) -> Result<(), String> {
     if window.label() != MAIN_WINDOW {
         return Err("Dropping files is only available in the main window.".into());
@@ -1443,6 +1444,9 @@ fn watch_input_drops(
         .drop_updates
         .lock()
         .map_err(|_| "Dropping files could not be enabled.".to_string())? = Some(channel);
+    // A page that was told about launched files and then reloaded before taking them is
+    // told again.
+    launched.retell();
     Ok(())
 }
 
