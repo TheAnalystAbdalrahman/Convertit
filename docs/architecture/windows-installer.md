@@ -1,0 +1,53 @@
+# Windows installer
+
+- Status: in progress. This document covers PR 2 of the installer plan: the installer builds locally with qpdf. Shipping it needs the steps under "Before an installer is shared".
+- Tracking: #9 (qpdf in the installer), #28 (the offline beta installer), #10 (FFmpeg, not bundled yet)
+
+## Choices
+
+| Choice | Value | Why |
+|---|---|---|
+| Installer | NSIS, `installMode: currentUser` | Installs without administrator rights, into `%LOCALAPPDATA%\Convertit`, the per-user install folder the engine checks were written for. #28 asks for a non-admin user. |
+| WebView2 | Two installers, as docs/planning/01 plans: the standard one embeds Microsoft's bootstrapper (`embedBootstrapper`, 1.8 MB), and the offline one embeds Microsoft's offline installer (`offlineInstaller`) | Windows 11 ships with WebView2, and most Windows 10 PCs have it, so the standard installer installs nothing extra there. The bootstrapper downloads WebView2 only on a PC without it. #28 asks for an offline install with and without WebView2, which needs the offline installer. That installer is 281 MiB today, far more than the 127 MB Tauri's documentation gives, so it would make every download 290 MiB instead of 7. |
+| Engines | Plain resources, mapped into the folders the app looks in | qpdf goes to `pdf-engine\` next to `convertit.exe` (src-tauri/src/pdf_engine.rs). Sidecars (`externalBin`) would rename the executables and part them from their DLLs, which the app's checks refuse. |
+| Visual C++ runtime | Not bundled for the app | `convertit.exe` links the runtime statically (Tauri's default) and needs only the Universal CRT that ships with Windows 10 and 11. qpdf brings its own three runtime DLLs in `pdf-engine\`. |
+| Licence | Convertit's `LICENSE`, installed as `LICENSE.txt` | docs/licensing.md section 5. |
+| Signing | None yet | Signing is part of the 1.0 release (#34). Windows SmartScreen warns about an unsigned installer. |
+| Updates | None | Convertit makes no network requests. |
+
+The installer settings live in `src-tauri/tauri.installer.conf.json`, and the offline installer's one change in `src-tauri/tauri.installer-offline.conf.json`. They are merged into `tauri.conf.json` only when an installer is built. Everyday builds, tests and CI's release build do not need the engines to be present.
+
+## Building it
+
+From the repository root, in PowerShell:
+
+```powershell
+py -3 -I scripts/fetch_engines.py pdf
+npm run installer            # standard: 6.7 MiB with qpdf
+npm run installer:offline    # offline WebView2: 290 MiB
+```
+
+`fetch_engines.py` puts the verified qpdf in `src-tauri\engines\pdf-engine` (Git ignores it) and refuses to replace an existing folder. Delete that folder first to fetch it again. The build stops if the folder is missing. Both are written to `src-tauri\target\release\bundle\nsis\Convertit_<version>_x64-setup.exe`, so move the first one away before building the other. The first build downloads NSIS, Tauri's NSIS plugin and the WebView2 installer it embeds; Tauri checks the hashes of the first two.
+
+The app checks every qpdf file's size and SHA-256 against the lock before first use. A wrong or damaged file in the build is reported by the installed app as a damaged PDF engine, not used.
+
+## Installed layout
+
+As installed on 2026-12-07 by the standard installer, run with `/S` for a silent install:
+
+```
+%LOCALAPPDATA%\Convertit\
+  convertit.exe
+  LICENSE.txt
+  pdf-engine\
+    qpdf.exe  qpdf30.dll  msvcp140.dll  vcruntime140.dll  vcruntime140_1.dll
+  uninstall.exe
+```
+
+The installed app opened its window, and each qpdf file's SHA-256 matched the lock. `uninstall.exe /S` removed the folder and the uninstall entry under `HKCU`. The uninstaller's "Delete the application data" box, or `/DELETEAPPDATA` in a silent uninstall, also removes `%APPDATA%\app.convertit.desktop` and `%LOCALAPPDATA%\app.convertit.desktop`: Convertit's own data, such as Recent conversions and the rename journal. Without it, that data is kept for a later install.
+
+## Before an installer is shared
+
+- The third-party notices: the crates' and npm packages' licence texts, and qpdf's and its libraries' (docs/licensing.md sections 4 and 5).
+- CI builds the installer from a fresh fetch, installs it, checks the engines and archives the installer with its checksums (installer PR 3).
+- The offline clean-VM checklist in #28.
