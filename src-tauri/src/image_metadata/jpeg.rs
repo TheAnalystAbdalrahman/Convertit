@@ -397,10 +397,11 @@ fn embedded_location(bytes: &[u8], budget: &mut usize) -> bool {
             return true;
         };
         *budget = left;
-        // The name is followed by one more byte, normally zero, then the TIFF data, of
-        // at most the 64 KiB an APP1 segment holds.
+        // The name is followed by one more byte, normally zero, then the TIFF data. Its
+        // offsets may point anywhere in the bytes after it, as they do in an extra image
+        // after the end; reading stays bounded by the directories' entries.
         let start = (at + next + EXIF.len()).min(bytes.len());
-        let data = &bytes[start..bytes.len().min(start + 0xFFFF)];
+        let data = &bytes[start..];
         if tiff::read(data).is_ok_and(|facts| exif_location(data, &facts, THUMBNAILS_READ)) {
             return true;
         }
@@ -825,6 +826,14 @@ pub(crate) mod tests {
         assert!(!check(&EXIF.repeat(MAX_EMBEDDED_EXIF)));
         assert!(check(&EXIF.repeat(MAX_EMBEDDED_EXIF + 1)));
         assert!(check(&EXIF.repeat(1_000_000)));
+        // Offsets there may point past the 64 KiB an APP1 segment holds.
+        let mut writer = tiff::tests::Writer::new(false);
+        writer.raw(&vec![0; 0x10000 - 8]);
+        let gps = writer.ifd(&located(false), 0);
+        let pointer = writer.u32(gps);
+        let ifd0 = writer.ifd(&[(0x8825, 4, 1, pointer)], 0);
+        let far = writer.finish(ifd0);
+        assert!(check(&[EXIF, &far[..]].concat()));
     }
 
     #[test]
