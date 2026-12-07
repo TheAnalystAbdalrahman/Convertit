@@ -10,12 +10,14 @@
 //!   stdin: --encrypt / --user-password=… / --owner-password=… / --bits=256 / [refusals] / --
 //! qpdf --requires-password <temporary file>
 //! qpdf --password-file=- --show-encryption --show-npages <temporary file>
-//!   stdin: the password
+//! qpdf --password-file=- --check <temporary file>
+//!   stdin, for both: the password
 //! ```
 //!
 //! Nothing is rendered: qpdf encrypts every stream as it is, neither decoding nor
 //! recompressing it. Printing, copying and editing can each be refused; the owner password,
-//! which would lift those refusals, is random, used once and never kept. A password is one
+//! which would lift those refusals, is 256 bits from the operating system's cryptographic
+//! random number generator, used once and never kept. A password is one
 //! line of 1 to 127 bytes, the longest that qpdf both writes and reads back: it may hold
 //! spaces, anywhere, and any letters, but not line breaks or other control characters. The
 //! password is kept only in memory for the run: it is not recorded in job history, so a job
@@ -24,13 +26,14 @@
 //! A PDF that is already encrypted, even one that opens without a password, is refused:
 //! protecting it again would drop its owner's restrictions. The new PDF must need the
 //! password to open, open with it, hold the source's pages, use AES-256 for its streams,
-//! strings and embedded files, and allow what was chosen; it is published as
+//! strings and embedded files, allow what was chosen, and pass qpdf's check, which decodes
+//! every stream, so damaged content copied as it is never reaches a published file; it is
+//! published as
 //! `<stem> protected.pdf`, or the first free name after it. The source is only read.
 
 use std::ffi::OsString;
 use std::fmt;
 use std::fs;
-use std::hash::{BuildHasher, RandomState};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -187,11 +190,40 @@ fn protect_input(password: &Password, owner: &str, permissions: Permissions) -> 
     input.into_bytes()
 }
 
-/// A fresh owner password: 128 bits from SipHash under the standard library's randomly
-/// keyed `RandomState`, as hex. It is used once and never kept.
-fn owner_password() -> String {
-    let state = RandomState::new();
-    format!("{:016x}{:016x}", state.hash_one(1u8), state.hash_one(2u8))
+/// A fresh owner password: 32 bytes that `fill` draws, as hex, or `None` if it could not.
+/// It is used once and never kept.
+fn owner_password(fill: impl FnOnce(&mut [u8]) -> bool) -> Option<String> {
+    let mut bytes = [0u8; 32];
+    fill(&mut bytes).then(|| bytes.iter().map(|byte| format!("{byte:02x}")).collect())
+}
+
+/// Fills `bytes` from the operating system's cryptographic random number generator.
+#[cfg(windows)]
+fn system_random(bytes: &mut [u8]) -> bool {
+    use windows_sys::Win32::Security::Cryptography::{
+        BCRYPT_USE_SYSTEM_PREFERRED_RNG, BCryptGenRandom,
+    };
+    let Ok(len) = u32::try_from(bytes.len()) else {
+        return false;
+    };
+    // SAFETY: with a null algorithm handle, BCRYPT_USE_SYSTEM_PREFERRED_RNG draws from the
+    // system's preferred generator. `bytes` is valid for writes of `len` bytes.
+    let status = unsafe {
+        BCryptGenRandom(
+            std::ptr::null_mut(),
+            bytes.as_mut_ptr(),
+            len,
+            BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+        )
+    };
+    // NT_SUCCESS: a status that is not negative.
+    status >= 0
+}
+
+/// No cryptographic generator is wired up off Windows, where engines do not run either.
+#[cfg(not(windows))]
+fn system_random(_: &mut [u8]) -> bool {
+    false
 }
 
 /// What qpdf's `--show-encryption --show-npages` says about a PDF opened with its password.
@@ -269,7 +301,8 @@ fn is_encrypted(qpdf: &PdfEngine, path: &Path, cancel: &AtomicBool) -> Result<bo
 }
 
 /// Checks the new PDF at `path`: it needs `password` to open, opens with it, holds `pages`
-/// pages, uses AES-256 and allows what `permissions` allows. Says why it is not kept.
+/// pages, uses AES-256, allows what `permissions` allows and passes qpdf's check. Says why
+/// it is not kept. qpdf's reports hold the password, so none of them is ever repeated.
 fn check_protected(
     qpdf: &PdfEngine,
     path: &Path,
@@ -300,7 +333,7 @@ fn check_protected(
             "--password-file=-".into(),
             "--show-encryption".into(),
             "--show-npages".into(),
-            target,
+            target.clone(),
         ],
         &password.line(),
         &CHECK_LIMITS,
@@ -328,6 +361,22 @@ fn check_protected(
     );
     if allows != chosen {
         return Err("The new PDF does not allow what was chosen, so it was not kept.".into());
+    }
+    let checked = engine_process::run_engine_fed(
+        &qpdf.qpdf(),
+        &["--password-file=-".into(), "--check".into(), target],
+        &password.line(),
+        &CHECK_LIMITS,
+        &mut CancelWatch(cancel),
+    )
+    .map_err(not_checked)?;
+    // 3: no errors, only warnings, as for a file qpdf repaired as it read it. 2: errors, such
+    // as content that cannot be decoded.
+    if !matches!(checked.status.code(), Some(0 | 3)) {
+        return Err(
+            "The new PDF has damaged content, so it was not kept. The original may be damaged."
+                .into(),
+        );
     }
     Ok(())
 }
@@ -381,6 +430,13 @@ pub fn run(
         }
         Err(message) => return stop(message),
     }
+    // Drawn before anything is written, so a failure leaves nothing behind.
+    let Some(owner) = owner_password(system_random) else {
+        return stop(
+            "Convertit could not draw a random password from Windows, so nothing was written."
+                .into(),
+        );
+    };
     let Some(dir) = source.parent() else {
         return stop("The file has no folder.".into());
     };
@@ -409,7 +465,8 @@ pub fn run(
         Ok(args) => args,
         Err(error) => return convert_job::discard(reserved, cancel, error.to_string()),
     };
-    let input = protect_input(password, &owner_password(), permissions);
+    let input = protect_input(password, &owner, permissions);
+    drop(owner);
 
     // qpdf is about to write the new PDF.
     report(JobUpdate::Cutting);
@@ -560,7 +617,7 @@ mod tests {
                 r"C:\docs\report.tmp"
             ]
         );
-        let owner = owner_password();
+        let owner = owner_password(system_random).unwrap();
         let input = protect_input(&secret, &owner, ALL);
         for arg in &args {
             let arg = arg.to_string_lossy();
@@ -581,14 +638,26 @@ mod tests {
     }
 
     #[test]
-    fn each_owner_password_is_new() {
-        let first = owner_password();
-        let second = owner_password();
+    fn an_owner_password_is_32_random_bytes_from_the_system_or_none() {
+        let first = owner_password(system_random).unwrap();
+        let second = owner_password(system_random).unwrap();
         assert_ne!(first, second);
         for owner in [&first, &second] {
-            assert_eq!(owner.len(), 32);
+            assert_eq!(owner.len(), 64);
             assert!(owner.bytes().all(|b| b.is_ascii_hexdigit()));
         }
+        let counting = owner_password(|bytes| {
+            for (byte, n) in bytes.iter_mut().zip(0u8..) {
+                *byte = n;
+            }
+            true
+        });
+        assert_eq!(
+            counting.unwrap(),
+            "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
+        );
+        // A generator that fails gives no password at all, not a weak one.
+        assert_eq!(owner_password(|_| false), None);
     }
 
     #[test]
@@ -861,25 +930,95 @@ mod tests {
         assert_eq!(names_in(&temp.0), names);
     }
 
+    /// A page tree qpdf reads, around content that is not the Flate data it claims to be.
+    fn with_damaged_content() -> Vec<u8> {
+        let content = "this is not zlib data at all";
+        test_pdf::of_objects(&[
+            "<< /Type /Catalog /Pages 2 0 R >>".into(),
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".into(),
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Contents 4 0 R >>".into(),
+            format!(
+                "<< /Length {} /Filter /FlateDecode >>\nstream\n{content}\nendstream",
+                content.len()
+            ),
+        ])
+    }
+
+    #[test]
+    fn real_engine_keeps_no_protected_copy_of_damaged_content() {
+        let Some(engine) = test_pdf::engine() else {
+            return;
+        };
+        let temp = TempDir::new("protect-damaged");
+        let source = temp.0.join("damaged.pdf");
+        fs::write(&source, with_damaged_content()).unwrap();
+        // Its pages can be counted, so only the check finds the damage.
+        assert_eq!(pdf_info::page_count(&engine, &source).unwrap().pages, 1);
+        let names = names_in(&temp.0);
+        let secret = password("kept-out-of-messages");
+        let message = failed(protect(&engine, &source, Some(&secret), ALL));
+        assert_eq!(
+            message,
+            "The new PDF has damaged content, so it was not kept. The original may be damaged."
+        );
+        assert_eq!(names_in(&temp.0), names);
+    }
+
     #[test]
     fn real_engine_cancelled_protection_leaves_only_the_source() {
         let Some(engine) = test_pdf::engine() else {
             return;
         };
         let temp = TempDir::new("protect-cancel");
-        let source = temp.0.join("big.pdf");
-        fs::write(&source, test_pdf::build(20_000, true)).unwrap();
+        let big = temp.0.join("big.pdf");
+        fs::write(&big, test_pdf::build(20_000, true)).unwrap();
+        let small = temp.0.join("small.pdf");
+        fs::write(&small, test_pdf::sized(&[(201, 0)])).unwrap();
         let names = names_in(&temp.0);
+
+        // While qpdf encrypts, its password already given: cancelled from another thread a
+        // moment after it was started.
+        let cancel = AtomicBool::new(false);
+        let cutting = AtomicBool::new(false);
+        let end = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                while !cutting.load(Ordering::SeqCst) {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                std::thread::sleep(Duration::from_millis(200));
+                cancel.store(true, Ordering::SeqCst);
+            });
+            let end = run(
+                &engine,
+                &big,
+                ALL,
+                Some(&password("pw")),
+                &cancel,
+                &mut |_| Ok(()),
+                &mut |update| {
+                    if update == JobUpdate::Cutting {
+                        cutting.store(true, Ordering::SeqCst);
+                    }
+                },
+            );
+            // Lets the canceller end even if the run ended before encrypting.
+            cutting.store(true, Ordering::SeqCst);
+            end
+        });
+        assert_eq!(end, JobEnd::Cancelled { cleaned: true });
+        assert_eq!(names_in(&temp.0), names);
+
+        // Once the encrypted file is written and is about to be checked.
         let cancel = AtomicBool::new(false);
         let end = run(
             &engine,
-            &source,
+            &small,
             ALL,
             Some(&password("pw")),
             &cancel,
             &mut |_| Ok(()),
             &mut |update| {
-                if update == JobUpdate::Cutting {
+                if update == JobUpdate::Validating {
                     cancel.store(true, Ordering::SeqCst);
                 }
             },

@@ -1050,8 +1050,12 @@ mod tests {
 
     #[test]
     fn input_up_to_the_limit_is_given_whole_and_more_is_refused_before_anything_runs() {
+        // Whole lines of 100 bytes, then one shorter line, to exactly MAX_INPUT bytes.
         let line = "x".repeat(99) + "\n";
-        let input = line.repeat(MAX_INPUT / line.len());
+        let mut input = line.repeat(MAX_INPUT / line.len());
+        input += &"y".repeat(MAX_INPUT - input.len() - 1);
+        input.push('\n');
+        assert_eq!(input.len(), MAX_INPUT);
         let out = run_engine_fed(
             &findstr(),
             &args(&["^"]),
