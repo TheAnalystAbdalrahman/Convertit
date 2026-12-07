@@ -137,21 +137,22 @@ jobs:
         run: cargo test --manifest-path src-tauri/Cargo.toml --locked
 
       - name: Build the installer
-        # See docs/architecture/windows-installer.md. It bundles the qpdf fetched above and the
-        # notices written earlier, and stops if either is missing.
+        # See docs/architecture/windows-installer.md. It bundles the qpdf and FFmpeg fetched above
+        # and the notices written earlier, and stops if any is missing.
         run: |
           npm run installer -- -- --locked
           ls -l src-tauri/target/release/bundle/nsis/
 
       - name: Install, check and uninstall
         # PowerShell, because Git Bash would rewrite the installer's /S and /D= switches as paths.
-        # check_install.py compares the installed files with the lock and the notices, and runs
-        # the installed qpdf. The uninstaller hands over to a copy of itself and returns at
+        # check_install.py compares the installed files with the locks and the notices, and runs
+        # the installed qpdf and FFmpeg. The uninstaller hands over to a copy of itself and returns at
         # once, so the step waits for the folder to go.
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          # CONVERTIT_PDF_ENGINE_DIR is set, so the test that runs the pinned qpdf runs too.
+          # CONVERTIT_PDF_ENGINE_DIR and CONVERTIT_ENGINE_DIR are set, so the test that runs the
+          # pinned engines runs too.
           python -m unittest discover -s scripts -p 'test_check_install.py'
           if ($LASTEXITCODE -ne 0) { throw 'the check_install tests failed' }
           $setup = @(Get-ChildItem src-tauri/target/release/bundle/nsis/*-setup.exe)

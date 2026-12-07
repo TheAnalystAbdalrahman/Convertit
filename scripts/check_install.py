@@ -4,9 +4,12 @@
 Given the folder the installer wrote, it checks that:
 - convertit.exe and uninstall.exe are there;
 - LICENSE.txt is the repository's LICENSE, and THIRD-PARTY-NOTICES.txt is the generated notices file;
-- pdf-engine holds exactly the files the qpdf lock pins, each with the pinned size and SHA-256;
+- pdf-engine holds exactly the files the qpdf lock pins, and engine exactly the files the FFmpeg
+  lock pins, each with the pinned size and SHA-256;
 - the installed qpdf runs from there: it reports the pinned version and counts the pages of a
-  small PDF this script writes.
+  small PDF this script writes;
+- the installed FFmpeg runs from there: it makes two seconds of tone into an MP3, as Convertit's
+  MP3 preset does, and the installed FFprobe reads it back as MP3 audio of that length.
 
 Usage, from the repository root, after the installer has run:
     python scripts/check_install.py INSTALL_DIR [--notices FILE]
@@ -24,6 +27,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 PDF_LOCK = ROOT / 'scripts' / 'dev-pdf-engine-lock.json'
+MEDIA_LOCK = ROOT / 'scripts' / 'dev-media-engine-lock.json'
 DEFAULT_NOTICES = ROOT / 'src-tauri' / 'generated' / 'THIRD-PARTY-NOTICES.txt'
 TIMEOUT = 60
 
@@ -47,33 +51,25 @@ def sample_pdf(pages: int) -> bytes:
     return bytes(out)
 
 
-def check(install: Path, notices: Path, lock: dict) -> list[str]:
-    """The problems found; empty if the installation is as expected."""
+def check_files(install: Path, folder: str, lock: dict) -> list[str]:
+    """Problems with an engine folder: missing, extra or changed files."""
     problems = []
-    for name in ('convertit.exe', 'uninstall.exe'):
-        if not (install / name).is_file():
-            problems.append(f'{name} is missing')
-    for installed, expected in (('LICENSE.txt', ROOT / 'LICENSE'), ('THIRD-PARTY-NOTICES.txt', notices)):
-        path = install / installed
-        if not path.is_file():
-            problems.append(f'{installed} is missing')
-        elif path.read_bytes().replace(b'\r\n', b'\n') != expected.read_bytes().replace(b'\r\n', b'\n'):
-            problems.append(f'{installed} differs from {expected.relative_to(ROOT) if expected.is_relative_to(ROOT) else expected}')
-
-    engine = install / 'pdf-engine'
+    engine = install / folder
     pinned = {file['name']: file for file in lock['files']}
     present = {path.name for path in engine.iterdir()} if engine.is_dir() else set()
     for name in sorted(set(pinned) - present):
-        problems.append(f'pdf-engine/{name} is missing')
+        problems.append(f'{folder}/{name} is missing')
     for name in sorted(present - set(pinned)):
-        problems.append(f'pdf-engine/{name} is not in the lock')
+        problems.append(f'{folder}/{name} is not in the lock')
     for name in sorted(set(pinned) & present):
         data = (engine / name).read_bytes()
         if len(data) != pinned[name]['bytes'] or hashlib.sha256(data).hexdigest() != pinned[name]['sha256']:
-            problems.append(f'pdf-engine/{name} does not match the lock')
-    if problems:
-        return problems
+            problems.append(f'{folder}/{name} does not match the lock')
+    return problems
 
+
+def run_qpdf(engine: Path, lock: dict) -> list[str]:
+    problems = []
     qpdf = str(engine / 'qpdf.exe')
     version = subprocess.run([qpdf, '--version'], capture_output=True, text=True, timeout=TIMEOUT)
     first = version.stdout.splitlines()[0] if version.stdout else ''
@@ -88,18 +84,75 @@ def check(install: Path, notices: Path, lock: dict) -> list[str]:
     return problems
 
 
+def run_ffmpeg(engine: Path, lock: dict) -> list[str]:
+    problems = []
+    ffmpeg, ffprobe = str(engine / 'ffmpeg.exe'), str(engine / 'ffprobe.exe')
+    version = subprocess.run([ffmpeg, '-hide_banner', '-version'], capture_output=True, text=True, timeout=TIMEOUT)
+    first = version.stdout.splitlines()[0] if version.stdout else ''
+    if version.returncode != 0 or not first.startswith(f"ffmpeg version {lock['version'].split()[0]} "):
+        problems.append(f'ffmpeg -version printed {first!r} (exit {version.returncode})')
+    with tempfile.TemporaryDirectory() as folder:
+        mp3 = Path(folder) / 'tone ü.mp3'
+        made = subprocess.run(
+            [ffmpeg, '-hide_banner', '-loglevel', 'error', '-nostdin', '-f', 'lavfi',
+             '-i', 'sine=frequency=440:sample_rate=48000:duration=2', '-ac', '2',
+             '-c:a', 'libmp3lame', '-q:a', '2', '-f', 'mp3', str(mp3)],
+            capture_output=True, text=True, timeout=TIMEOUT,
+        )
+        if made.returncode != 0:
+            return problems + [f'ffmpeg could not make an MP3 (exit {made.returncode}): {made.stderr.strip()}']
+        probe = subprocess.run(
+            [ffprobe, '-v', 'error', '-protocol_whitelist', 'file', '-select_streams', 'a:0',
+             '-show_entries', 'stream=codec_name,channels:format=duration', '-of', 'json', str(mp3)],
+            capture_output=True, text=True, timeout=TIMEOUT,
+        )
+        try:
+            if probe.returncode != 0:
+                raise ValueError(probe.returncode)
+            info = json.loads(probe.stdout)
+            stream, duration = info['streams'][0], float(info['format']['duration'])
+        except (ValueError, KeyError, IndexError):
+            return problems + [f'ffprobe could not read the MP3 (exit {probe.returncode}): {probe.stderr.strip()}']
+        if (stream.get('codec_name'), stream.get('channels')) != ('mp3', 2) or not 1.9 <= duration <= 2.2:
+            problems.append(f'ffprobe read {stream.get("codec_name")}, {stream.get("channels")} channels, {duration} s; expected mp3, 2, 2 s')
+    return problems
+
+
+def check(install: Path, notices: Path, pdf_lock: dict, media_lock: dict) -> list[str]:
+    """The problems found; empty if the installation is as expected."""
+    problems = []
+    for name in ('convertit.exe', 'uninstall.exe'):
+        if not (install / name).is_file():
+            problems.append(f'{name} is missing')
+    for installed, expected in (('LICENSE.txt', ROOT / 'LICENSE'), ('THIRD-PARTY-NOTICES.txt', notices)):
+        path = install / installed
+        if not path.is_file():
+            problems.append(f'{installed} is missing')
+        elif path.read_bytes().replace(b'\r\n', b'\n') != expected.read_bytes().replace(b'\r\n', b'\n'):
+            problems.append(f'{installed} differs from {expected.relative_to(ROOT) if expected.is_relative_to(ROOT) else expected}')
+    problems += check_files(install, 'pdf-engine', pdf_lock)
+    problems += check_files(install, 'engine', media_lock)
+    if problems:
+        return problems
+    return run_qpdf(install / 'pdf-engine', pdf_lock) + run_ffmpeg(install / 'engine', media_lock)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument('install', type=Path, help='the folder the installer wrote')
     parser.add_argument('--notices', type=Path, default=DEFAULT_NOTICES, help='the generated notices file (default: %(default)s)')
     args = parser.parse_args(argv)
-    lock = json.loads(PDF_LOCK.read_text(encoding='utf-8'))
-    problems = check(args.install, args.notices, lock)
+    pdf_lock = json.loads(PDF_LOCK.read_text(encoding='utf-8'))
+    media_lock = json.loads(MEDIA_LOCK.read_text(encoding='utf-8'))
+    problems = check(args.install, args.notices, pdf_lock, media_lock)
     for problem in problems:
         print(f'error: {problem}', file=sys.stderr)
     if problems:
         return 1
-    print(f'{args.install}: installation matches; qpdf {lock["version"]} runs from pdf-engine')
+    print(
+        f'{args.install}: installation matches; qpdf {pdf_lock["version"]} runs from pdf-engine, and '
+        f'FFmpeg {media_lock["version"]} from engine made an MP3'
+    )
     return 0
 
 

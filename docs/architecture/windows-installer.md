@@ -1,16 +1,16 @@
 # Windows installer
 
-- Status: in progress. This document covers PR 2 of the installer plan: the installer builds locally with qpdf. Shipping it needs the steps under "Before an installer is shared".
-- Tracking: #9 (qpdf in the installer), #28 (the offline beta installer), #10 (FFmpeg, not bundled yet)
+- Status: in progress. This document covers PR 2 of the installer plan: the installer builds locally with qpdf and FFmpeg. Shipping it needs the steps under "Before an installer is shared".
+- Tracking: #9 (qpdf in the installer), #28 (the offline beta installer), #10 (FFmpeg in the installer)
 
 ## Choices
 
 | Choice | Value | Why |
 |---|---|---|
 | Installer | NSIS, `installMode: currentUser` | Installs without administrator rights, into `%LOCALAPPDATA%\Convertit`, the per-user install folder the engine checks were written for. #28 asks for a non-admin user. |
-| WebView2 | Two installers, as docs/planning/01 plans: the standard one embeds Microsoft's bootstrapper (`embedBootstrapper`, 1.8 MB), and the offline one embeds Microsoft's offline installer (`offlineInstaller`) | Windows 11 ships with WebView2, and most Windows 10 PCs have it, so the standard installer installs nothing extra there. The bootstrapper downloads WebView2 only on a PC without it. #28 asks for an offline install with and without WebView2, which needs the offline installer. That installer is 281 MiB today, far more than the 127 MB Tauri's documentation gives, so it would make every download 290 MiB instead of 7. |
-| Engines | Plain resources, mapped into the folders the app looks in | qpdf goes to `pdf-engine\` next to `convertit.exe` (src-tauri/src/pdf_engine.rs). Sidecars (`externalBin`) would rename the executables and part them from their DLLs, which the app's checks refuse. |
-| Visual C++ runtime | Not bundled for the app | `convertit.exe` links the runtime statically (Tauri's default) and needs only the Universal CRT that ships with Windows 10 and 11. qpdf brings its own three runtime DLLs in `pdf-engine\`. |
+| WebView2 | Two installers, as docs/planning/01 plans: the standard one embeds Microsoft's bootstrapper (`embedBootstrapper`, 1.8 MB), and the offline one embeds Microsoft's offline installer (`offlineInstaller`) | Windows 11 ships with WebView2, and most Windows 10 PCs have it, so the standard installer installs nothing extra there. The bootstrapper downloads WebView2 only on a PC without it. #28 asks for an offline install with and without WebView2, which needs the offline installer. That installer is 281 MiB today, far more than the 127 MB Tauri's documentation gives, so it would make every download about 297 MiB instead of 13. |
+| Engines | Plain resources, mapped into the folders the app looks in | qpdf goes to `pdf-engine\` next to `convertit.exe` (src-tauri/src/pdf_engine.rs), and FFmpeg to `engine\` (src-tauri/src/engine_locator.rs). Sidecars (`externalBin`) would rename the executables and part them from their DLLs, which the app's checks refuse. |
+| Visual C++ runtime | Not bundled for the app | `convertit.exe` links the runtime statically (Tauri's default) and needs only the Universal CRT that ships with Windows 10 and 11. qpdf brings its own three runtime DLLs in `pdf-engine\`. FFmpeg is linked statically and needs no DLLs. |
 | Licences | Convertit's `LICENSE` as `LICENSE.txt`, and `THIRD-PARTY-NOTICES.txt` | docs/licensing.md section 5. `scripts/third_party_notices.py` writes the notices file. |
 | Signing | None yet | Signing is part of the 1.0 release (#34). Windows SmartScreen warns about an unsigned installer. |
 | Updates | None | Convertit makes no network requests. |
@@ -22,15 +22,15 @@ The installer settings live in `src-tauri/tauri.installer.conf.json`, and the of
 From the repository root, in PowerShell:
 
 ```powershell
-py -3 -I scripts/fetch_engines.py pdf
+py -3 -I scripts/fetch_engines.py pdf media
 py -3 -I scripts/third_party_notices.py
-npm run installer            # standard: 6.7 MiB with qpdf
-npm run installer:offline    # offline WebView2: 290 MiB
+npm run installer            # standard: 13.3 MiB with qpdf and FFmpeg
+npm run installer:offline    # offline WebView2: about 297 MiB (290 MiB before FFmpeg)
 ```
 
-`fetch_engines.py` puts the verified qpdf in `src-tauri\engines\pdf-engine` (Git ignores it) and refuses to replace an existing folder. Delete that folder first to fetch it again. The notices script writes `src-tauri\generated\THIRD-PARTY-NOTICES.txt` (also ignored by Git); run it again after a dependency changes. The build stops if the engine folder or the notices file is missing. Both are written to `src-tauri\target\release\bundle\nsis\Convertit_<version>_x64-setup.exe`, so move the first one away before building the other. The first build downloads NSIS, Tauri's NSIS plugin and the WebView2 installer it embeds; Tauri checks the hashes of the first two.
+`fetch_engines.py` puts the verified qpdf in `src-tauri\engines\pdf-engine` and FFmpeg in `src-tauri\engines\engine` (Git ignores both), and refuses to replace an existing folder. Delete that folder first to fetch it again. The notices script writes `src-tauri\generated\THIRD-PARTY-NOTICES.txt` (also ignored by Git); run it again after a dependency changes. The build stops if an engine folder or the notices file is missing. Both are written to `src-tauri\target\release\bundle\nsis\Convertit_<version>_x64-setup.exe`, so move the first one away before building the other. The first build downloads NSIS, Tauri's NSIS plugin and the WebView2 installer it embeds; Tauri checks the hashes of the first two.
 
-The app checks every qpdf file's size and SHA-256 against the lock before first use. A wrong or damaged file in the build is reported by the installed app as a damaged PDF engine, not used.
+The app checks every engine file's size and SHA-256 against its lock before first use. A wrong or damaged file in the build is reported by the installed app as a damaged engine, not used.
 
 ## Installed layout
 
@@ -43,17 +43,19 @@ As installed on 2026-12-07 by the standard installer, run with `/S` for a silent
   THIRD-PARTY-NOTICES.txt
   pdf-engine\
     qpdf.exe  qpdf30.dll  msvcp140.dll  vcruntime140.dll  vcruntime140_1.dll
+  engine\
+    ffmpeg.exe  ffprobe.exe
   uninstall.exe
 ```
 
-The installed app opened its window, and each qpdf file's SHA-256 matched the lock. `uninstall.exe /S` removed the folder and the uninstall entry under `HKCU`. The uninstaller's "Delete the application data" box, or `/DELETEAPPDATA` in a silent uninstall, also removes `%APPDATA%\app.convertit.desktop` and `%LOCALAPPDATA%\app.convertit.desktop`: Convertit's own data, such as Recent conversions and the rename journal. Without it, that data is kept for a later install.
+The installed app opened its window, and each qpdf file's SHA-256 matched the lock. `engine\` was added later with FFmpeg; CI's install check below confirms it. `uninstall.exe /S` removed the folder and the uninstall entry under `HKCU`. The uninstaller's "Delete the application data" box, or `/DELETEAPPDATA` in a silent uninstall, also removes `%APPDATA%\app.convertit.desktop` and `%LOCALAPPDATA%\app.convertit.desktop`: Convertit's own data, such as Recent conversions and the rename journal. Without it, that data is kept for a later install.
 
 ## Checked in CI
 
-Every pull request and push to main builds the standard installer in `.github/workflows/windows.yml`, from a fresh, verified qpdf fetch and freshly written notices. The workflow then:
+Every pull request and push to main builds the standard installer in `.github/workflows/windows.yml`, from fresh, verified qpdf and FFmpeg fetches and freshly written notices. The workflow then:
 
 1. installs it silently with `/S /D=<folder>`;
-2. runs `scripts/check_install.py` on that folder. It checks that `convertit.exe` and `uninstall.exe` are there, `LICENSE.txt` and `THIRD-PARTY-NOTICES.txt` match the repository's, and `pdf-engine` holds exactly the pinned qpdf files with their sizes and SHA-256s. It then runs the installed qpdf: it must report the pinned version and count the pages of a small PDF the script writes;
+2. runs `scripts/check_install.py` on that folder. It checks that `convertit.exe` and `uninstall.exe` are there, `LICENSE.txt` and `THIRD-PARTY-NOTICES.txt` match the repository's, and `pdf-engine` and `engine` hold exactly the pinned qpdf and FFmpeg files with their sizes and SHA-256s. It then runs the installed engines: qpdf must report the pinned version and count the pages of a small PDF the script writes, and FFmpeg must report its version and make two seconds of tone into a stereo MP3 that the installed FFprobe reads back;
 3. uninstalls silently and waits until the folder is gone;
 4. uploads the installer and its `SHA256SUMS.txt` as the run's `convertit-installer-<commit>` artifact, kept for 14 days. These are unsigned test builds, not releases.
 
@@ -67,3 +69,4 @@ py -3 -I scripts/check_install.py "$env:LOCALAPPDATA\Convertit"
 
 - Confirm the Microsoft Visual C++ runtime terms that come with qpdf (docs/licensing.md section 4).
 - The offline clean-VM checklist in #28.
+- The rest of FFmpeg's release gate (docs/architecture/ffmpeg-packaging.md section 8): the network-off test in a clean VM and the codec patent review.
