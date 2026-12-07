@@ -1,7 +1,5 @@
 //! Removes metadata from a JPEG, keeping its image data byte for byte.
 
-use std::ops::Range;
-
 use super::{
     EXIF, Jpeg, Kind, MAX_EMBEDDED_EXIF, PHOTOSHOP, THUMBNAILS_READ, XMP, XMP_EXTENDED,
     embedded_location, exif_location, exif_or_damage_location, found, header_exif, parse,
@@ -123,7 +121,7 @@ fn exif_without_location(data: &[u8]) -> Action {
     }
     let mut cleared = data.to_vec();
     if tiff::remove_location(&mut cleared).is_ok()
-        && clear_thumbnail(&mut cleared, facts.thumbnail)
+        && clear_thumbnail(&mut cleared, facts.thumbnail.is_some())
         && !exif_or_damage_location(&cleared, THUMBNAILS_READ)
     {
         return Action::Exif(cleared);
@@ -131,12 +129,17 @@ fn exif_without_location(data: &[u8]) -> Action {
     tiff::orientation_only(facts.orientation).map_or(Action::Drop, Action::Exif)
 }
 
-/// Clears, in place, the GPS data of the EXIF in the `thumbnail` part of EXIF `data`.
-/// Returns whether it could.
-fn clear_thumbnail(data: &mut [u8], thumbnail: Option<Range<usize>>) -> bool {
-    let Some(thumbnail) = thumbnail.map(|range| &mut data[range]) else {
+/// Clears, in place, the GPS data of the EXIF in the thumbnail of EXIF `data`, if it
+/// has one. Returns whether it could: not when the thumbnail shares bytes with the
+/// directories around it, which clearing it would change.
+fn clear_thumbnail(data: &mut [u8], has_thumbnail: bool) -> bool {
+    if !has_thumbnail {
         return true;
+    }
+    let Some(range) = tiff::thumbnail_apart(data) else {
+        return false;
     };
+    let thumbnail = &mut data[range];
     let ranges: Vec<_> = header_exif(thumbnail).collect();
     ranges
         .into_iter()
@@ -285,6 +288,57 @@ mod tests {
         // EXIF that cannot be read goes whole.
         let out = removed(&with(&plain(), &[exif(b"not tiff")], &[]), Mode::Location);
         assert_eq!(out, plain());
+    }
+
+    #[test]
+    fn a_thumbnail_sharing_bytes_with_the_exif_around_it_is_not_cleared_in_place() {
+        // A thumbnail at 8..200 whose own GPS value, at 136..141, lies on the orientation
+        // in IFD0's table at 130..142: clearing it would turn the photo.
+        let entry = |tag: u16, kind: u16, count: u32, value: u32| {
+            [
+                &tag.to_le_bytes()[..],
+                &kind.to_le_bytes(),
+                &count.to_le_bytes(),
+                &value.to_le_bytes(),
+            ]
+            .concat()
+        };
+        let mut data = vec![0; 200];
+        for (at, bytes) in [
+            (0, b"II*\0".to_vec()),
+            (4, 128u32.to_le_bytes().to_vec()),
+            // The thumbnail: its start, its EXIF segment and its end.
+            (8, vec![0xFF, 0xD8, 0xFF, 0xE1, 0, 186]),
+            (14, EXIF.to_vec()),
+            (20, b"II*\0".to_vec()),
+            (24, 8u32.to_le_bytes().to_vec()),
+            (28, 1u16.to_le_bytes().to_vec()),
+            (30, entry(0x8825, 4, 1, 26)),
+            (46, 1u16.to_le_bytes().to_vec()),
+            (48, entry(0x001B, 7, 5, 116)),
+            (198, vec![0xFF, 0xD9]),
+            // IFD0, with the orientation, and IFD1, which says where the thumbnail is.
+            (128, 1u16.to_le_bytes().to_vec()),
+            (130, entry(0x0112, 3, 1, 6)),
+            (142, 146u32.to_le_bytes().to_vec()),
+            (146, 2u16.to_le_bytes().to_vec()),
+            (148, entry(0x0201, 4, 1, 8)),
+            (160, entry(0x0202, 4, 1, 192)),
+        ] {
+            data[at..at + bytes.len()].copy_from_slice(&bytes);
+        }
+        let facts = tiff::read(&data).unwrap();
+        assert_eq!(
+            (facts.orientation, facts.thumbnail),
+            (Some(6), Some(8..200))
+        );
+        assert!(
+            inspect(&with(&plain(), &[exif(&data)], &[]))
+                .unwrap()
+                .location
+        );
+        let out = removed(&with(&plain(), &[exif(&data)], &[]), Mode::Location);
+        assert_eq!(exif_parts(&out), [tiff::orientation_only(Some(6)).unwrap()]);
     }
 
     #[test]
