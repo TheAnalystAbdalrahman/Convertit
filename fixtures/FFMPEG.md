@@ -59,6 +59,17 @@ The script:
 
 Exit code 0 means all 9 files were verified. Any failure prints `error: ...` and exits nonzero. If a failure happens after the output directory was created, the message says the directory is incomplete; leave its contents for inspection and retry with a new `--out` path.
 
+## In one step
+
+`scripts/fetch_engines.py` does steps 1 and 2 in one go, and CI uses it. It downloads the asset named in the lock from GitHub over HTTPS, refuses anything larger than the pinned size, and then runs the same checks as `prepare_dev_media_engine.py`. With `--from`, it reads the archive from a folder you already downloaded it to instead. It never replaces an existing folder.
+
+```powershell
+py -3 -I scripts/fetch_engines.py media --out (Join-Path $work "engines")
+Assert-NativeExit
+```
+
+The engine lands in `engines\engine`, the folder name the app looks for next to `convertit.exe`. Without `--out`, it goes to `src-tauri\engines`, which Git ignores. This FFmpeg build is not cleared for bundling: see #10.
+
 ## 3. Optional manual checks
 
 ```powershell
