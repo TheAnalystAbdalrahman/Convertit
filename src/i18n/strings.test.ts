@@ -106,6 +106,27 @@ export function writtenText(source: string, lang: 'ts' | 'tsx'): string[] {
         }
         return;
       }
+      // Only some parts of an expression are shown: not a condition, the left of && (whose
+      // falsy value React leaves out), what is compared or tested, or a typeof.
+      case 'ConditionalExpression':
+        visit(current.test, current, 'test', false);
+        visit(current.consequent, current, 'consequent', shown);
+        visit(current.alternate, current, 'alternate', shown);
+        return;
+      case 'LogicalExpression':
+        visit(current.left, current, 'left', shown && current.operator !== '&&');
+        visit(current.right, current, 'right', shown);
+        return;
+      case 'BinaryExpression': {
+        // Text joined with +, as in 'Total: ' + count, is shown; 'pdf' in detail is a test.
+        const joined = shown && current.operator === '+';
+        visit(current.left, current, 'left', joined);
+        visit(current.right, current, 'right', joined);
+        return;
+      }
+      case 'UnaryExpression':
+        visit(current.argument, current, 'argument', false);
+        return;
       case 'CallExpression': {
         // A catalogue key, as in t('history.title').
         const callee = current.callee as Node;
@@ -163,6 +184,8 @@ test('the finder catches written text and lets keys, classes and catalogue looku
     const counts = <b>{ok ? 'OK' : '3 files'}{\`\${count} files\`}</b>;
     const quiet = <Panel variant="primary" id={\`\${id}-title\`}>{format(size, 'short')}</Panel>;
     const tip = <i title={busy ? 'wait' : ''} />;
+    const tested = <p>{detail && 'pdf' in detail && <span />}{'pages' in plan ? <b /> : null}{!('mp3' in x) && <i />}</p>;
+    const either = <p>{name || 'untitled'}{'total ' + count}{kind === 'pdf' ? 'pages' : ''}</p>;
   `;
   const lines = writtenText(sample, 'tsx').map((entry) => entry.replace(/^\d+: /, ''));
   assert.deepEqual(lines, [
@@ -179,6 +202,9 @@ test('the finder catches written text and lets keys, classes and catalogue looku
     '3 files',
     '${} files',
     'wait',
+    'untitled',
+    'total ',
+    'pages',
   ]);
 });
 
