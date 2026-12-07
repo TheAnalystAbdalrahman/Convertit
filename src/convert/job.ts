@@ -32,10 +32,15 @@ export interface PdfPagesPreset {
   pdfPages: { first: number; last: number | null };
 }
 
+/** A change to a PDF's chosen pages: for now, a clockwise turn in degrees. */
+export interface PdfEditPreset {
+  pdfEdit: { rotate: 90 | 180 | 270 };
+}
+
 /** What a recorded job did: a conversion's preset, `'merge'` for files joined into one, a
- * part cut out of a file, pages copied out of a PDF, or `'pdfOptimize'` for a PDF made
- * smaller. */
-export type JobPreset = Preset | 'merge' | CutPreset | PdfPagesPreset | 'pdfOptimize';
+ * part cut out of a file, pages copied out of a PDF, `'pdfOptimize'` for a PDF made
+ * smaller, or a change to a PDF's pages. */
+export type JobPreset = Preset | 'merge' | CutPreset | PdfPagesPreset | 'pdfOptimize' | PdfEditPreset;
 
 export function isCutPreset(preset: JobPreset): preset is CutPreset {
   return typeof preset === 'object' && 'part' in preset;
@@ -43,6 +48,10 @@ export function isCutPreset(preset: JobPreset): preset is CutPreset {
 
 export function isPdfPagesPreset(preset: JobPreset): preset is PdfPagesPreset {
   return typeof preset === 'object' && 'pdfPages' in preset;
+}
+
+export function isPdfEditPreset(preset: JobPreset): preset is PdfEditPreset {
+  return typeof preset === 'object' && 'pdfEdit' in preset;
 }
 
 /** A time as people read it, as Rust writes it: `0:05`, `1:02:03` or `1:05.25`. */
@@ -87,11 +96,12 @@ export const QUALITIES: { value: ImageQuality; label: string; hint: string }[] =
   { value: 'small', label: 'Small size', hint: 'Smallest files; detail may soften.' },
 ];
 
-/** Such as "MP3", "WebP, small size", "Merge", "Split 0:02.5 to 0:04.5, fast" or
- * "Pages 1-3". */
+/** Such as "MP3", "WebP, small size", "Merge", "Split 0:02.5 to 0:04.5, fast",
+ * "Pages 1-3" or "Rotate pages 90°". */
 export function presetLabel(preset: JobPreset): string {
   if (preset === 'merge') return 'Merge';
   if (preset === 'pdfOptimize') return 'Optimize PDF';
+  if (isPdfEditPreset(preset)) return `Rotate pages ${preset.pdfEdit.rotate}°`;
   if (isPdfPagesPreset(preset)) {
     const { first, last } = preset.pdfPages;
     if (last === null) return `Pages ${first} to the end`;

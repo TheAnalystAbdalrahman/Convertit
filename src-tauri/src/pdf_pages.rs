@@ -98,6 +98,33 @@ impl PageSelection {
             .sum()
     }
 
+    /// Every page the selection picks, each once, as ascending ranges: `5,3-1,2` gives
+    /// `1-3,5`. For changes such as rotation, where picking a page twice must not change it
+    /// twice.
+    pub fn distinct(&self) -> Self {
+        let mut spans: Vec<(u32, u32)> = self
+            .0
+            .iter()
+            .map(|range| {
+                let (a, b) = (*range.start(), *range.end());
+                (a.min(b), a.max(b))
+            })
+            .collect();
+        spans.sort_unstable();
+        let mut merged: Vec<RangeInclusive<u32>> = Vec::new();
+        for (first, last) in spans {
+            match merged.last_mut() {
+                Some(previous) if first <= previous.end().saturating_add(1) => {
+                    if last > *previous.end() {
+                        *previous = *previous.start()..=last;
+                    }
+                }
+                _ => merged.push(first..=last),
+            }
+        }
+        Self(merged)
+    }
+
     /// The selection in qpdf's page-range syntax, such as `1-3,5,9-7`.
     pub fn to_qpdf(&self) -> String {
         self.0
@@ -127,6 +154,16 @@ mod tests {
         assert_eq!(PageSelection::parse("  ", 1).unwrap().to_qpdf(), "1");
         assert_eq!(PageSelection::all(20_000).count(), 20_000);
         assert_eq!(PageSelection::parse("2-2", 3).unwrap().to_qpdf(), "2");
+    }
+
+    #[test]
+    fn distinct_pages_are_each_picked_once_in_order() {
+        let distinct = |text: &str| PageSelection::parse(text, 20).unwrap().distinct();
+        assert_eq!(distinct("5,3-1,2").to_qpdf(), "1-3,5");
+        assert_eq!(distinct("9-7,4,4,6,1-2,3").to_qpdf(), "1-4,6-9");
+        assert_eq!(distinct("2-2,2").to_qpdf(), "2");
+        assert_eq!(distinct("").to_qpdf(), "1-20");
+        assert_eq!(distinct("20-1,1-20").count(), 20);
     }
 
     #[test]

@@ -25,6 +25,7 @@ mod media_probe;
 mod media_split;
 mod output_file;
 mod output_path;
+mod pdf_edit;
 mod pdf_engine;
 mod pdf_info;
 mod pdf_merge;
@@ -826,6 +827,24 @@ fn run_preset(
                 cleaned: true,
             },
         },
+        job_store::JobPreset::PdfEdit(preset) => match pdf_engine() {
+            Ok(qpdf) => {
+                let typed = pages.first().map_or("", String::as_str);
+                pdf_edit::run(
+                    &qpdf,
+                    source,
+                    preset.pdf_edit,
+                    typed,
+                    cancel,
+                    reserved,
+                    report,
+                )
+            }
+            Err(message) => convert_job::JobEnd::Failed {
+                message,
+                cleaned: true,
+            },
+        },
         job_store::JobPreset::Merge(_) if inputs::has_pdf_extension(source) => {
             let sources: Vec<PathBuf> = std::iter::once(source.to_path_buf())
                 .chain(also.iter().cloned())
@@ -1129,6 +1148,9 @@ fn batch_sources(
     ) {
         return Err("Files are split from the Split page, not converted as a batch.".into());
     }
+    if matches!(preset, job_store::JobPreset::PdfEdit(_)) {
+        return Err("PDF pages are changed from the Pages page, not converted as a batch.".into());
+    }
     if items.is_empty() {
         return Err("Choose at least one file to convert.".into());
     }
@@ -1236,6 +1258,9 @@ fn record_start(history: &job_history::JobHistory, plan: Plan) -> Result<Started
                 let id = match preset {
                     job_store::JobPreset::Merge(_) => {
                         store.queue_merge(fingerprint, joined, pages.clone())?
+                    }
+                    job_store::JobPreset::PdfEdit(_) => {
+                        store.queue_pages(fingerprint, pages.clone(), preset)?
                     }
                     _ => store.queue(fingerprint, preset, track)?,
                 };
@@ -1554,6 +1579,7 @@ fn main() -> Result<(), tauri::Error> {
             start_batch,
             start_split,
             start_pdf_split,
+            pdf_edit::start_pdf_edit,
             cancel_batch_item,
             show_batch_output,
             cancel_conversion,
@@ -2074,6 +2100,14 @@ mod tests {
             batch_sources(&selection, generation, &items(&[0]), pages)
                 .unwrap_err()
                 .contains("Split page")
+        );
+        let rotate = job_store::JobPreset::PdfEdit(job_store::PdfEditPreset {
+            pdf_edit: pdf_edit::PageEdit::Rotate(pdf_edit::Turn::Quarter),
+        });
+        assert!(
+            batch_sources(&selection, generation, &items(&[0]), rotate)
+                .unwrap_err()
+                .contains("Pages page")
         );
     }
 
