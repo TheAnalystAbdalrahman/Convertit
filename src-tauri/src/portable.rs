@@ -9,6 +9,10 @@
 //! and is removed when the merge ends, so only a crash mid-merge leaves one behind. And a
 //! portable copy shares the single-instance lock with an installed one: started while the
 //! installed copy runs, it hands its files to that copy and closes.
+//!
+//! The engines are found as in an installed copy, in `engine` and `pdf-engine` beside the
+//! exe, and checked the same way. A copy on a network share finds none, because Convertit
+//! runs engines only from local drives.
 
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
@@ -92,6 +96,24 @@ pub fn unwritable_message(dir: &Path, error: &io::Error) -> String {
          you can write to, such as your Documents folder or a USB stick that is not \
          write-protected, and start it from there.",
         dir.display()
+    )
+}
+
+/// What Convertit says when the WebView2 Runtime, which draws its window, is missing.
+/// Windows 11 includes it, and the installer adds it where it is missing; a portable copy
+/// cannot.
+pub fn missing_webview_message(portable: bool) -> String {
+    let fix = if portable {
+        "Install the WebView2 Runtime from Microsoft, or install Convertit with its \
+         installer, which adds it for you. Then start Convertit again."
+    } else {
+        "Install the WebView2 Runtime from Microsoft, or run Convertit's installer again, \
+         which adds it for you. Then start Convertit again."
+    };
+    format!(
+        "Convertit needs Microsoft's WebView2 Runtime to show its window, and it was not \
+         found on this PC for your account.\n\n{fix}\n\nThe runtime is at \
+         https://developer.microsoft.com/microsoft-edge/webview2/"
     )
 }
 
@@ -197,6 +219,36 @@ mod tests {
         assert!(message.contains("Copy the Convertit folder"), "{message}");
         let denied = io::Error::from(io::ErrorKind::PermissionDenied);
         assert!(unwritable_message(&blocked, &denied).contains("read-only"));
+    }
+
+    #[test]
+    fn a_missing_webview_says_how_to_get_it() {
+        let portable = missing_webview_message(true);
+        assert!(portable.contains("WebView2 Runtime"), "{portable}");
+        assert!(portable.contains("install Convertit with its installer"));
+        let installed = missing_webview_message(false);
+        assert!(
+            installed.contains("run Convertit's installer again"),
+            "{installed}"
+        );
+        for message in [portable, installed] {
+            assert!(message.contains("https://developer.microsoft.com/microsoft-edge/webview2/"));
+        }
+    }
+
+    #[test]
+    fn a_portable_folder_finds_its_engines_beside_the_exe() {
+        use crate::{engine_locator, pdf_engine};
+        // On a USB stick, with a space and non-Latin characters in the path.
+        let exe_dir = PathBuf::from(r"E:\Tools\Ü 音 Convertit");
+        let media = engine_locator::candidate_dirs(|| Some(exe_dir.clone()), None).unwrap();
+        assert_eq!(media[0].dir, exe_dir.join("engine"));
+        let pdf = pdf_engine::candidate_dirs(|| Some(exe_dir.clone()), None).unwrap();
+        assert_eq!(pdf[0].dir, exe_dir.join("pdf-engine"));
+        // A network share is not a local drive.
+        let share = PathBuf::from(r"\\server\share\Convertit");
+        assert!(engine_locator::candidate_dirs(|| Some(share.clone()), None).is_err());
+        assert!(pdf_engine::candidate_dirs(|| Some(share), None).is_err());
     }
 
     #[test]
