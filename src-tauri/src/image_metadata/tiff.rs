@@ -17,12 +17,15 @@ const GPS_IFD: u16 = 0x8825;
 // Tags in the EXIF directory.
 const DATE_TAKEN: u16 = 0x9003;
 const DATE_DIGITIZED: u16 = 0x9004;
+const INTEROP_IFD: u16 = 0xA005;
 // Tags in IFD1.
 const THUMBNAIL_OFFSET: u16 = 0x0201;
 const THUMBNAIL_LENGTH: u16 = 0x0202;
 /// GPSVersionID, the one GPS tag that says nothing about a place. Some phones write it,
 /// alone, when they had no position.
 const GPS_VERSION: u16 = 0x0000;
+/// The byte order mark, the TIFF magic number and the offset of IFD0.
+const HEADER: Range<usize> = 0..8;
 /// The most characters of a camera name or date kept for display.
 const MAX_TEXT: usize = 64;
 
@@ -360,17 +363,23 @@ impl<'a> Tiff<'a> {
         (end > start && end <= self.data.len()).then_some(start..end)
     }
 
-    /// What removing location must leave as it is, apart from IFD0's own table: the tables
-    /// of the first EXIF directory and of IFD1, the values stored outside the entries of
-    /// all three, and the thumbnail. Values of four bytes or fewer lie in their tables.
+    /// What removing location must leave as it is, apart from IFD0's own table: the header,
+    /// which says where IFD0 is; the tables of the first EXIF directory, of the
+    /// interoperability directory it points to and of IFD1; the values stored outside the
+    /// entries of all four; and the thumbnail. Values of four bytes or fewer lie in their
+    /// tables.
     fn kept(&self, ifd0: &IfdAt) -> Vec<Range<usize>> {
         let exif = self
             .entries(ifd0)
             .find(|entry| entry.tag == EXIF_IFD)
             .and_then(|entry| self.pointed(entry));
+        let interop = exif
+            .and_then(|exif| self.entries(&exif).find(|entry| entry.tag == INTEROP_IFD))
+            .and_then(|entry| self.pointed(entry));
         let ifd1 = self.ifd1(ifd0);
-        let mut kept: Vec<_> = [exif, ifd1].iter().flatten().map(IfdAt::span).collect();
-        for ifd in [Some(*ifd0), exif, ifd1].into_iter().flatten() {
+        let mut kept = Vec::from([HEADER]);
+        kept.extend([exif, interop, ifd1].iter().flatten().map(IfdAt::span));
+        for ifd in [Some(*ifd0), exif, interop, ifd1].into_iter().flatten() {
             kept.extend(
                 self.entries(&ifd)
                     .filter(|entry| entry.tag != GPS_IFD)
@@ -701,6 +710,48 @@ mod tests {
         assert!(facts.location);
         assert_eq!(&data[facts.thumbnail.unwrap()], b"\xFF\xD8\xFF\xD9");
         let before = data.clone();
+        assert_eq!(remove_location(&mut data), Err(Damaged));
+        assert_eq!(data, before);
+    }
+
+    #[test]
+    fn gps_values_that_overlap_the_header_are_not_cleared() {
+        let mut writer = Writer::new(false);
+        // An empty directory clearing could make the header point to instead of IFD0.
+        assert_eq!(writer.ifd(&[], 0), 8);
+        // A five-byte value from offset 5, across the header's offset of IFD0.
+        let gps = writer.ifd(&[(0x0001, 2, 5, writer.u32(5))], 0);
+        let fields = [
+            (MAKE, 2, 4, b"Cam\0".to_vec()),
+            (GPS_IFD, 4, 1, writer.u32(gps)),
+        ];
+        // IFD0 at 0x108: clearing its offset's upper bytes would leave 8.
+        let padding = 0x108 - writer.data.len();
+        writer.raw(&vec![0; padding]);
+        let ifd0 = writer.ifd(&fields, 0);
+        assert_eq!(ifd0, 0x108);
+        let mut data = writer.finish(ifd0);
+        assert_eq!(read(&data).unwrap().camera.as_deref(), Some("Cam"));
+        let before = data.clone();
+        assert_eq!(remove_location(&mut data), Err(Damaged));
+        assert_eq!(data, before);
+    }
+
+    #[test]
+    fn gps_values_that_overlap_the_interoperability_directory_are_not_cleared() {
+        let mut writer = Writer::new(true);
+        let interop = writer.ifd(&[(0x0001, 2, 4, b"R98\0".to_vec())], 0);
+        let exif = writer.ifd(&[(INTEROP_IFD, 4, 1, writer.u32(interop))], 0);
+        // An 18-byte value covering the whole interoperability directory.
+        let gps = writer.ifd(&[(0x001B, 7, 18, writer.u32(interop))], 0);
+        let fields = [
+            (EXIF_IFD, 4, 1, writer.u32(exif)),
+            (GPS_IFD, 4, 1, writer.u32(gps)),
+        ];
+        let ifd0 = writer.ifd(&fields, 0);
+        let mut data = writer.finish(ifd0);
+        let before = data.clone();
+        assert!(read(&data).unwrap().location);
         assert_eq!(remove_location(&mut data), Err(Damaged));
         assert_eq!(data, before);
     }
