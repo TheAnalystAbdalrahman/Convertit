@@ -725,7 +725,7 @@ fn ffprobe_reads_the_edit_back() {
 
 #[test]
 fn an_edit_arrives_from_the_page_as_changes_by_field() {
-    let edit: TagEdit = serde_json::from_str(
+    let edit: TagEdit<u64> = serde_json::from_str(
         r#"{"title":{"change":"set","value":"Song"},"albumArtist":{"change":"clear"},"track":{"change":"set","value":4},"year":{"change":"keep"}}"#,
     )
     .unwrap();
@@ -739,7 +739,9 @@ fn an_edit_arrives_from_the_page_as_changes_by_field() {
         }
     );
     // A misspelt field is an error, not a field quietly kept.
-    assert!(serde_json::from_str::<TagEdit>(r#"{"album_artist":{"change":"clear"}}"#).is_err());
+    assert!(
+        serde_json::from_str::<TagEdit<u64>>(r#"{"album_artist":{"change":"clear"}}"#).is_err()
+    );
 }
 
 /// The Ogg pages of `bytes`: where each starts and ends.
@@ -966,7 +968,7 @@ fn image_file(dir: &TempDir, name: &str, width: u32, height: u32) -> PathBuf {
 
 fn cover(path: &Path) -> TagEdit {
     TagEdit {
-        cover: Change::Set(path.to_owned()),
+        cover: Change::Set(load_cover(path).unwrap()),
         ..TagEdit::default()
     }
 }
@@ -1161,7 +1163,6 @@ fn vorbis_images_keep_what_they_declare() {
 fn a_cover_that_is_not_a_jpeg_or_png_of_10_mb_or_less_is_refused() {
     let dir = TempDir::new("tags-bad-cover");
     let path = copy(&dir, "v24.mp3", "song.mp3");
-    let bytes = fs::read(&path).unwrap();
     let gif = dir.0.join("cover.gif");
     fs::write(&gif, b"GIF89a\x04\x00\x04\x00\x00\x00\x00;").unwrap();
     let webp = dir.0.join("cover.webp");
@@ -1187,9 +1188,8 @@ fn a_cover_that_is_not_a_jpeg_or_png_of_10_mb_or_less_is_refused() {
         (cut, "The cover image could not be read."),
         (huge, "The cover image is over 10 MB."),
     ] {
-        let error = edit(&path, AudioFormat::Mp3, &cover(&image)).unwrap_err();
+        let error = load_cover(&image).unwrap_err();
         assert_eq!(error, WriteError::Value(message), "{}", image.display());
-        assert_eq!(fs::read(&path).unwrap(), bytes, "{}", image.display());
     }
     // Exactly 10 MB is allowed.
     head.truncate(usize::try_from(COVER_LIMIT).unwrap());
@@ -1222,12 +1222,51 @@ fn a_cover_that_makes_the_tags_too_large_is_refused() {
 }
 
 #[test]
-fn a_cover_arrives_from_the_page_as_a_path() {
-    let edit: TagEdit =
-        serde_json::from_str(r#"{"cover":{"change":"set","value":"C:/Music/front.png"}}"#).unwrap();
-    assert_eq!(edit.cover, Change::Set(PathBuf::from("C:/Music/front.png")));
-    let edit: TagEdit = serde_json::from_str(r#"{"cover":{"change":"clear"}}"#).unwrap();
-    assert_eq!(edit.cover, Change::Clear);
+fn the_page_names_a_cover_and_never_sends_its_path() {
+    let named: TagEdit<u64> =
+        serde_json::from_str(r#"{"cover":{"change":"set","value":7}}"#).unwrap();
+    assert_eq!(named.cover, Change::Set(7));
+    let path = r#"{"cover":{"change":"set","value":"C:/Music/front.png"}}"#;
+    assert!(serde_json::from_str::<TagEdit<u64>>(path).is_err());
+    let cleared: TagEdit<u64> = serde_json::from_str(r#"{"cover":{"change":"clear"}}"#).unwrap();
+    assert_eq!(cleared.cover, Change::Clear);
+
+    let dir = TempDir::new("tags-cover-named");
+    let png = image_file(&dir, "front.png", 20, 10);
+    let mut loads = 0;
+    let loaded = named
+        .with_cover(|id| {
+            loads += 1;
+            assert_eq!(id, 7);
+            load_cover(&png)
+        })
+        .unwrap();
+    assert_eq!(loads, 1);
+    let Change::Set(image) = &loaded.cover else {
+        panic!("the cover was dropped");
+    };
+    assert_eq!((image.width(), image.height()), (20, 10));
+    assert_eq!(image.bytes(), fs::read(&png).unwrap());
+    let refused = TagEdit::<u64> {
+        cover: Change::Set(1),
+        ..TagEdit::default()
+    }
+    .with_cover(|_| Err::<CoverImage, _>(WriteError::Value("gone")));
+    assert_eq!(refused, Err(WriteError::Value("gone")));
+    let untouched = cleared
+        .with_cover(|_| -> Result<CoverImage, WriteError> { panic!("nothing to load") })
+        .unwrap();
+    assert_eq!(untouched.cover, Change::Clear);
+}
+
+/// A cover's width and height are as it is shown, after a JPEG's orientation.
+#[test]
+fn a_loaded_cover_has_its_shown_size() {
+    let dir = TempDir::new("tags-cover-size");
+    let jpeg = image_file(&dir, "front.jpg", 12, 30);
+    let image = load_cover(&jpeg).unwrap();
+    assert_eq!((image.width(), image.height()), (12, 30));
+    assert_eq!(image.bytes(), fs::read(&jpeg).unwrap());
 }
 
 /// FFprobe, an independent reader, sees the new cover as the file's attached picture. Runs
@@ -1364,7 +1403,6 @@ fn noisy(width: u32, height: u32) -> image::RgbImage {
 fn a_cover_whose_pixels_do_not_decode_is_refused() {
     let dir = TempDir::new("tags-broken-cover");
     let path = copy(&dir, "v24.mp3", "song.mp3");
-    let bytes = fs::read(&path).unwrap();
     let whole_jpeg = dir.0.join("whole.jpg");
     noisy(64, 64).save(&whole_jpeg).unwrap();
     let jpeg = fs::read(&whole_jpeg).unwrap();
@@ -1391,14 +1429,13 @@ fn a_cover_whose_pixels_do_not_decode_is_refused() {
             "{}: headers read",
             image.display()
         );
-        let error = edit(&path, AudioFormat::Mp3, &cover(image)).unwrap_err();
+        let error = load_cover(image).unwrap_err();
         assert_eq!(
             error,
             WriteError::Value("The cover image could not be read."),
             "{}",
             image.display()
         );
-        assert_eq!(fs::read(&path).unwrap(), bytes, "{}", image.display());
     }
     edit(&path, AudioFormat::Mp3, &cover(&whole_jpeg)).unwrap();
     edit(&path, AudioFormat::Mp3, &cover(&whole_png)).unwrap();
@@ -1407,19 +1444,16 @@ fn a_cover_whose_pixels_do_not_decode_is_refused() {
 #[test]
 fn a_cover_of_more_than_100_megapixels_is_refused() {
     let dir = TempDir::new("tags-huge-cover");
-    let path = copy(&dir, "v24.mp3", "song.mp3");
-    let bytes = fs::read(&path).unwrap();
     let image = dir.0.join("huge.png");
     image::GrayImage::new(10_001, 10_000).save(&image).unwrap();
     assert!(fs::metadata(&image).unwrap().len() < COVER_LIMIT);
-    let error = edit(&path, AudioFormat::Mp3, &cover(&image)).unwrap_err();
+    let error = load_cover(&image).unwrap_err();
     assert_eq!(
         error,
         WriteError::Value(
             "The cover image has too many pixels: it must be at most 100 megapixels."
         )
     );
-    assert_eq!(fs::read(&path).unwrap(), bytes);
 }
 
 /// `jpeg`, a baseline JPEG, with its frame marked as extended sequential instead: the same
