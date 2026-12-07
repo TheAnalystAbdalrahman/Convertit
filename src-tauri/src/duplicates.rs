@@ -482,19 +482,22 @@ fn unchanged(file: &Found) -> bool {
         .is_ok_and(|meta| meta.len() == file.size && meta.modified().ok() == file.modified)
 }
 
-/// Whether `path`, or a folder between it and `root`, is now marked as a system file or
-/// folder.
-fn system_on_the_way(root: &Path, path: &Path) -> bool {
-    let depth = root.components().count();
-    path.ancestors()
-        .take_while(|above| above.components().count() >= depth)
-        .any(|above| fs::symlink_metadata(above).is_ok_and(|meta| attributes(&meta) & SYSTEM != 0))
+/// Whether `path`, or any folder above it, is now a system file or folder, as
+/// [`scannable`] judges a chosen folder. A drive's root folder is marked as system; it
+/// doesn't count.
+fn now_system(path: &Path) -> bool {
+    in_windows_folder(path)
+        || path
+            .ancestors()
+            .filter(|above| above.parent().is_some())
+            .any(|above| {
+                fs::symlink_metadata(above).is_ok_and(|meta| attributes(&meta) & SYSTEM != 0)
+            })
 }
 
 /// Groups `found` by size, then by SHA-256, reading only files that share a size with
 /// another. `None` if cancelled.
 fn compare(
-    roots: &[PathBuf],
     found: Vec<Found>,
     cancelled: &dyn Fn() -> bool,
     send: &mut dyn FnMut(ScanUpdate),
@@ -551,8 +554,15 @@ fn compare(
         // of another since the check above still counts once.
         let mut read = HashSet::new();
         for file in set {
+            if cancelled() {
+                return None;
+            }
+            if last.elapsed() >= PROGRESS_EVERY {
+                last = Instant::now();
+                send(ScanUpdate::Progress { done_bytes: done });
+            }
             // Marked as system since it was listed: left alone, unread.
-            if system_on_the_way(&roots[file.root], &file.path) {
+            if now_system(&file.path) {
                 skipped.system += 1;
                 done += size;
                 continue;
@@ -662,7 +672,7 @@ fn scan(roots: &[PathBuf], cancelled: &dyn Fn() -> bool, send: &mut dyn FnMut(Sc
         &mut |files| send(ScanUpdate::Listing { files }),
         &mut skipped,
     );
-    let groups = found.and_then(|found| compare(roots, found, cancelled, send, &mut skipped));
+    let groups = found.and_then(|found| compare(found, cancelled, send, &mut skipped));
     send(match groups {
         Some(groups) => ScanUpdate::Done {
             groups: groups.iter().map(|group| view(roots, group)).collect(),
@@ -990,14 +1000,7 @@ mod tests {
         assert_eq!(found.len(), 2);
         // Longer now, so its listed size no longer holds.
         fs::write(&changing, "hello again").unwrap();
-        let groups = compare(
-            std::slice::from_ref(&tmp.0),
-            found,
-            &|| false,
-            &mut |_| {},
-            &mut skipped,
-        )
-        .unwrap();
+        let groups = compare(found, &|| false, &mut |_| {}, &mut skipped).unwrap();
         assert!(groups.is_empty());
         assert_eq!(skipped.changed, 1);
     }
@@ -1083,7 +1086,6 @@ mod tests {
         asked.set(0);
         let mut updates = Vec::new();
         let compared = compare(
-            std::slice::from_ref(&tmp.0),
             found,
             &cancelled,
             &mut |update| updates.push(update),
@@ -1176,7 +1178,6 @@ mod tests {
         )
         .unwrap();
         let groups = compare(
-            std::slice::from_ref(&tmp.0),
             found,
             &|| false,
             &mut |update| {
@@ -1213,7 +1214,6 @@ mod tests {
                 tmp.0.join(r"sub\y.txt")
             };
             let groups = compare(
-                std::slice::from_ref(&tmp.0),
                 found,
                 &|| false,
                 &mut |update| {
@@ -1259,5 +1259,71 @@ mod tests {
             updates.push(update)
         });
         assert!(matches!(updates.as_slice(), [ScanUpdate::Cancelled]));
+    }
+
+    /// A folder above the chosen one marked as system after listing: nothing below it is read.
+    #[test]
+    fn a_folder_above_the_chosen_one_marked_as_system_after_listing_is_respected() {
+        let tmp = TempDir::new("system-above");
+        let chosen = tmp.0.join("chosen");
+        tmp.file(r"chosen\x.txt", "hello");
+        tmp.file(r"chosen\y.txt", "hello");
+        let mut skipped = Skipped::default();
+        let found = list(
+            std::slice::from_ref(&chosen),
+            &|| false,
+            &mut |_| {},
+            &mut skipped,
+        )
+        .unwrap();
+        let groups = compare(
+            found,
+            &|| false,
+            &mut |update| {
+                if let ScanUpdate::Comparing { .. } = update {
+                    set_attributes(&tmp.0, SYSTEM);
+                }
+            },
+            &mut skipped,
+        )
+        .unwrap();
+        assert!(groups.is_empty(), "{groups:?}");
+        assert_eq!(skipped.system, 2);
+    }
+
+    /// Stop is noticed before each file is compared, even files left out unread.
+    #[test]
+    fn stop_is_noticed_between_files_left_out_unread() {
+        for leave_out in ["system", "delete"] {
+            let tmp = TempDir::new("stop-unread");
+            let files: Vec<_> = (0..20)
+                .map(|n| tmp.file(&format!(r"sub\{n}.txt"), "hello"))
+                .collect();
+            let mut skipped = Skipped::default();
+            let found = list(
+                std::slice::from_ref(&tmp.0),
+                &|| false,
+                &mut |_| {},
+                &mut skipped,
+            )
+            .unwrap();
+            let stop = std::cell::Cell::new(false);
+            let compared = compare(
+                found,
+                &|| stop.get(),
+                &mut |update| {
+                    if let ScanUpdate::Comparing { .. } = update {
+                        if leave_out == "system" {
+                            set_attributes(&tmp.0.join("sub"), SYSTEM);
+                        } else {
+                            files.iter().for_each(|file| fs::remove_file(file).unwrap());
+                        }
+                        stop.set(true);
+                    }
+                },
+                &mut skipped,
+            );
+            assert!(compared.is_none(), "{leave_out}");
+        }
     }
 }
