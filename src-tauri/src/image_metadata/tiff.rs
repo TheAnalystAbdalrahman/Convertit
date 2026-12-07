@@ -97,23 +97,7 @@ pub fn read(data: &[u8]) -> Result<ExifFacts, Damaged> {
         (Some(make), Some(model)) => Some(format!("{make} {model}")),
         (make, model) => model.or(make),
     };
-    if let Some(ifd1) = tiff.next(&ifd0).and_then(|at| tiff.ifd(at)) {
-        let (mut offset, mut length) = (None, None);
-        for entry in tiff.entries(&ifd1) {
-            match entry.tag {
-                THUMBNAIL_OFFSET => offset = tiff.number(entry),
-                THUMBNAIL_LENGTH => length = tiff.number(entry),
-                _ => {}
-            }
-        }
-        if let (Some(offset), Some(length)) = (offset, length) {
-            let start = offset as usize;
-            facts.thumbnail = start
-                .checked_add(length as usize)
-                .filter(|&end| end > start && end <= data.len())
-                .map(|end| start..end);
-        }
-    }
+    facts.thumbnail = tiff.ifd1(&ifd0).and_then(|ifd1| tiff.thumbnail(&ifd1));
     Ok(facts)
 }
 
@@ -124,8 +108,9 @@ pub fn read(data: &[u8]) -> Result<ExifFacts, Damaged> {
 ///
 /// Fails and changes nothing when the GPS directory cannot be read whole, since part of
 /// it could then remain; when IFD0 points to more than one, since clearing one could hide
-/// another; when it overlaps IFD0, which clearing it would damage; or when the result
-/// still says where the photo was taken.
+/// another; when it overlaps anything else that is read, such as IFD0, the camera name or
+/// the thumbnail, which clearing it would damage; or when the result still says where the
+/// photo was taken.
 pub fn remove_location(data: &mut [u8]) -> Result<bool, Damaged> {
     let tiff = Tiff::new(data)?;
     let ifd0 = tiff.first().ok_or(Damaged)?;
@@ -146,11 +131,7 @@ pub fn remove_location(data: &mut [u8]) -> Result<bool, Damaged> {
         .map(|entry| tiff.value(entry).ok_or(Damaged))
         .collect::<Result<Vec<_>, _>>()?;
     cleared.push(gps.span());
-    let table = ifd0.span();
-    if cleared
-        .iter()
-        .any(|range| range.start < table.end && table.start < range.end)
-    {
+    if overlaps(&cleared, &tiff.kept(&ifd0)) {
         return Err(Damaged);
     }
     let big_endian = tiff.big_endian;
@@ -193,6 +174,32 @@ pub fn orientation_only(orientation: Option<u16>) -> Option<Vec<u8>> {
     data.extend_from_slice(&[0, 0]);
     data.extend_from_slice(&0u32.to_be_bytes()); // No next directory.
     Some(data)
+}
+
+/// Whether a range in `a` and one in `b` share a byte. Sorting first keeps this quick
+/// for the most entries directories can hold.
+fn overlaps(a: &[Range<usize>], b: &[Range<usize>]) -> bool {
+    let mut all: Vec<(usize, usize, bool)> = a
+        .iter()
+        .map(|range| (range.start, range.end, true))
+        .chain(b.iter().map(|range| (range.start, range.end, false)))
+        .filter(|(start, end, _)| start < end)
+        .collect();
+    all.sort_unstable();
+    // How far the ranges of each list seen so far reach.
+    let (mut a_end, mut b_end) = (0, 0);
+    for (start, end, in_a) in all {
+        let (reach, other) = if in_a {
+            (&mut a_end, b_end)
+        } else {
+            (&mut b_end, a_end)
+        };
+        if start < other {
+            return true;
+        }
+        *reach = (*reach).max(end);
+    }
+    false
 }
 
 #[derive(Clone, Copy)]
@@ -314,13 +321,55 @@ impl<'a> Tiff<'a> {
         self.ifd(self.number(entry)? as usize)
     }
 
+    fn ifd1(&self, ifd0: &IfdAt) -> Option<IfdAt> {
+        self.next(ifd0).and_then(|at| self.ifd(at))
+    }
+
+    /// Where IFD1 says its JPEG thumbnail is, when that lies within the data.
+    fn thumbnail(&self, ifd1: &IfdAt) -> Option<Range<usize>> {
+        let (mut offset, mut length) = (None, None);
+        for entry in self.entries(ifd1) {
+            match entry.tag {
+                THUMBNAIL_OFFSET => offset = self.number(entry),
+                THUMBNAIL_LENGTH => length = self.number(entry),
+                _ => {}
+            }
+        }
+        let start = offset? as usize;
+        let end = start.checked_add(length? as usize)?;
+        (end > start && end <= self.data.len()).then_some(start..end)
+    }
+
+    /// What removing location must leave as it is: the tables of IFD0, of the first EXIF
+    /// directory and of IFD1, the values in or behind their entries, and the thumbnail.
+    fn kept(&self, ifd0: &IfdAt) -> Vec<Range<usize>> {
+        let exif = self
+            .entries(ifd0)
+            .find(|entry| entry.tag == EXIF_IFD)
+            .and_then(|entry| self.pointed(entry));
+        let ifd1 = self.ifd1(ifd0);
+        let mut kept = Vec::new();
+        for ifd in [Some(*ifd0), exif, ifd1].into_iter().flatten() {
+            kept.push(ifd.span());
+            kept.extend(
+                self.entries(&ifd)
+                    .filter(|entry| entry.tag != GPS_IFD)
+                    .filter_map(|entry| self.value(entry)),
+            );
+        }
+        kept.extend(ifd1.and_then(|ifd1| self.thumbnail(&ifd1)));
+        kept
+    }
+
     /// An ASCII value up to its first NUL, without control characters, at most
-    /// [`MAX_TEXT`] characters long and trimmed; None when that leaves nothing.
+    /// [`MAX_TEXT`] characters long and trimmed; None when that leaves nothing. Only the
+    /// bytes those characters can take are looked at, however long the value claims to be.
     fn text(&self, entry: Entry) -> Option<String> {
         if entry.kind != 2 {
             return None;
         }
         let bytes = &self.data[self.value(entry)?];
+        let bytes = &bytes[..bytes.len().min(MAX_TEXT * 4)];
         let end = bytes
             .iter()
             .position(|&byte| byte == 0)
@@ -583,6 +632,55 @@ mod tests {
         let before = data.clone();
         assert_eq!(remove_location(&mut data), Err(Damaged));
         assert_eq!(data, before);
+    }
+
+    #[test]
+    fn gps_values_that_overlap_the_thumbnail_are_not_cleared() {
+        let mut writer = Writer::new(false);
+        let at = writer.raw(THUMBNAIL);
+        let len = THUMBNAIL.len() as u32;
+        // A four-byte value is taken as the offset of the longer value.
+        let gps = writer.ifd(&[(0x001B, 7, len, writer.u32(at))], 0);
+        let fields = [
+            (THUMBNAIL_OFFSET, 4, 1, writer.u32(at)),
+            (THUMBNAIL_LENGTH, 4, 1, writer.u32(len)),
+        ];
+        let ifd1 = writer.ifd(&fields, 0);
+        let ifd0 = writer.ifd(&[(GPS_IFD, 4, 1, writer.u32(gps))], ifd1);
+        let mut data = writer.finish(ifd0);
+        let facts = read(&data).unwrap();
+        assert!(facts.location);
+        assert_eq!(&data[facts.thumbnail.unwrap()], THUMBNAIL);
+        let before = data.clone();
+        assert_eq!(remove_location(&mut data), Err(Damaged));
+        assert_eq!(data, before);
+    }
+
+    #[test]
+    #[allow(clippy::single_range_in_vec_init)] // Lists of one range are meant.
+    fn ranges_overlap_only_when_they_share_a_byte() {
+        let a = [0..4, 10..20];
+        assert!(!overlaps(&a, &[4..10, 20..30, 15..15]));
+        assert!(overlaps(&a, &[19..21]));
+        assert!(overlaps(&a, &[12..13]));
+        assert!(overlaps(&[12..13], &a));
+        assert!(overlaps(&a, &[10..11]));
+        assert!(overlaps(&[0..100], &[50..51]));
+        assert!(!overlaps(&[], &a));
+    }
+
+    #[test]
+    fn long_repeated_text_is_looked_at_only_in_part() {
+        // IFD0 at its largest, every entry naming the camera with the same 1 MiB value
+        // that never ends: reading each whole would take tens of gigabytes of work.
+        let mut writer = Writer::new(true);
+        let count = usize::from(u16::MAX);
+        let text = 8 + 2 + 12 * count as u32 + 4;
+        let fields = vec![(MAKE, 2, 1 << 20, writer.u32(text)); count];
+        let ifd0 = writer.ifd(&fields, 0);
+        assert_eq!(writer.raw(&vec![b'A'; 1 << 20]), text);
+        let data = writer.finish(ifd0);
+        assert_eq!(read(&data).unwrap().camera, Some("A".repeat(MAX_TEXT)));
     }
 
     #[test]
