@@ -23,8 +23,9 @@
 //! start to end: lofty copies the audio pages after the tags only as far as it can read
 //! them, and numbers them as one stream.
 //!
-//! The cover is a JPEG or PNG file of up to [`COVER_LIMIT`], decoded whole by the image
-//! converter's decoder before anything is written. Setting it replaces the image the reader shows as the cover: every front cover,
+//! The cover is a JPEG or PNG file of up to [`COVER_LIMIT`], read once by [`load_cover`] and
+//! decoded whole by the image converter's decoder, so a batch sets the same checked image in
+//! every file. Setting it replaces the image the reader shows as the cover: every front cover,
 //! or the first image when none is marked as the front, as in M4A, whose images have no type.
 //! Other images, such as a back cover beside a front one, are kept. Removing the cover
 //! removes every image, because a reader shows any image left as the cover. In an MP3's APE
@@ -34,7 +35,7 @@
 
 use std::fs::{File, OpenOptions};
 use std::io::{BufReader, Read, Seek, SeekFrom, Write};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use lofty::ape::{ApeItem, ApeTag};
 use lofty::config::{ParseOptions, WriteOptions};
@@ -83,10 +84,12 @@ pub enum Change<T> {
 }
 
 /// The changes to make to one file. A field left out is kept, so one edit can set the album
-/// of many files and leave each one's title alone.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+/// of many files and leave each one's title alone. `C` is the cover: a loaded [`CoverImage`]
+/// when the edit is made, and what the page names it by when the edit arrives from there,
+/// since the page never sends a path.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(default, deny_unknown_fields, rename_all = "camelCase")]
-pub struct TagEdit {
+pub struct TagEdit<C = CoverImage> {
     pub title: Change<String>,
     pub artist: Change<String>,
     pub album: Change<String>,
@@ -98,8 +101,66 @@ pub struct TagEdit {
     /// year is the same.
     pub year: Change<u16>,
     pub genre: Change<String>,
-    /// The front cover: the path of a JPEG or PNG image to set it to.
-    pub cover: Change<PathBuf>,
+    /// The front cover.
+    pub cover: Change<C>,
+}
+
+impl<C> Default for TagEdit<C> {
+    fn default() -> Self {
+        Self {
+            title: Change::Keep,
+            artist: Change::Keep,
+            album: Change::Keep,
+            album_artist: Change::Keep,
+            track: Change::Keep,
+            year: Change::Keep,
+            genre: Change::Keep,
+            cover: Change::Keep,
+        }
+    }
+}
+
+impl<C> TagEdit<C> {
+    /// This edit with the cover `load` gives for the one it names, if it sets one.
+    pub fn with_cover<D, E>(self, load: impl FnOnce(C) -> Result<D, E>) -> Result<TagEdit<D>, E> {
+        Ok(TagEdit {
+            title: self.title,
+            artist: self.artist,
+            album: self.album,
+            album_artist: self.album_artist,
+            track: self.track,
+            year: self.year,
+            genre: self.genre,
+            cover: match self.cover {
+                Change::Keep => Change::Keep,
+                Change::Clear => Change::Clear,
+                Change::Set(cover) => Change::Set(load(cover)?),
+            },
+        })
+    }
+}
+
+/// A cover image read and checked by [`load_cover`], ready to set in any number of files.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CoverImage {
+    picture: Picture,
+    width: u32,
+    height: u32,
+}
+
+impl CoverImage {
+    /// The image file's own bytes.
+    pub fn bytes(&self) -> &[u8] {
+        self.picture.data()
+    }
+
+    pub fn width(&self) -> u32 {
+        self.width
+    }
+
+    pub fn height(&self) -> u32 {
+        self.height
+    }
 }
 
 /// Why an edit could not be made.
@@ -148,7 +209,7 @@ impl WriteError {
     }
 }
 
-impl TagEdit {
+impl<C: Clone> TagEdit<C> {
     /// Checks the values before anything is written.
     pub fn check(&self) -> Result<(), WriteError> {
         for field in self.texts() {
@@ -236,7 +297,7 @@ pub fn edit(copy: &Path, format: AudioFormat, edit: &TagEdit) -> Result<(), Writ
     let cover = match &edit.cover {
         Change::Keep => Change::Keep,
         Change::Clear => Change::Clear,
-        Change::Set(path) => Change::Set(load_cover(path)?),
+        Change::Set(image) => Change::Set(image.picture.clone()),
     };
     let mut file = OpenOptions::new()
         .read(true)
@@ -346,8 +407,9 @@ pub fn edit(copy: &Path, format: AudioFormat, edit: &TagEdit) -> Result<(), Writ
     }
 }
 
-/// The JPEG or PNG image at `path`, as a front cover.
-fn load_cover(path: &Path) -> Result<Picture, WriteError> {
+/// Reads and checks the JPEG or PNG image at `path`, to set as the front cover. Its width and
+/// height are as it is shown, after its orientation.
+pub fn load_cover(path: &Path) -> Result<CoverImage, WriteError> {
     let unreadable = || WriteError::Value("The cover image could not be read.");
     let file = File::open(path).map_err(|_| unreadable())?;
     let metadata = file.metadata().map_err(|_| unreadable())?;
@@ -373,19 +435,23 @@ fn load_cover(path: &Path) -> Result<Picture, WriteError> {
     };
     // Decoded whole by the converter's decoder, which refuses an image whose pixels do not
     // all decode, such as a JPEG cut short, which the JPEG decoder would fill in.
-    match image_convert::decode(&data) {
-        Ok(_) => {}
+    let decoded = match image_convert::decode(&data) {
+        Ok(decoded) => decoded,
         Err(ImageError::TooLarge { .. }) => {
             return Err(WriteError::Value(
                 "The cover image has too many pixels: it must be at most 100 megapixels.",
             ));
         }
         Err(_) => return Err(unreadable()),
-    }
-    Ok(Picture::unchecked(data)
-        .pic_type(PictureType::CoverFront)
-        .mime_type(mime)
-        .build())
+    };
+    Ok(CoverImage {
+        width: decoded.image.width(),
+        height: decoded.image.height(),
+        picture: Picture::unchecked(data)
+            .pic_type(PictureType::CoverFront)
+            .mime_type(mime)
+            .build(),
+    })
 }
 
 /// Vorbis comments with `edit` and `cover` made. Their images are kept out of lofty's
