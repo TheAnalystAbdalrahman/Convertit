@@ -19,7 +19,14 @@ class FakeRegistry:
         return key in self.keys
 
     def read(self, key, value):
-        return self.values.get((key, value))
+        data = self.values.get((key, value))
+        return data if isinstance(data, str) else None
+
+    def raw(self, key, value):
+        data = self.values.get((key, value))
+        if data is None:
+            return None
+        return {int: 'dword', str: 'string', bytes: 'binary'}[type(data)], data
 
 
 def installed(*types, exe=EXE):
@@ -68,6 +75,27 @@ class CheckExplorerMenuTest(unittest.TestCase):
                 menu.check(['mp4', 'wav'], registry, None),
                 ['.mp4: the menu entry was left behind'],
             )
+
+    def test_planted_values_must_be_kept_as_they_were(self):
+        kept = {(key, value): data for key, value, _, data in menu.KEEPERS}
+        self.assertEqual(menu.check_kept(FakeRegistry(kept)), [])
+        dword_key, _, _, number = menu.KEEPERS[0]
+        changed = dict(kept)
+        changed[(dword_key, '')] = str(number)
+        del changed[menu.KEEPERS[2][:2]]
+        problems = menu.check_kept(FakeRegistry(changed))
+        self.assertEqual(
+            problems,
+            [f'{dword_key}: the default value was not kept', f'{menu.KEEPERS[2][0]}: Kept was not kept'],
+        )
+
+    def test_the_planted_values_are_ones_the_old_check_lost(self):
+        # A default value that is not a string, or too long for NSIS, as well as a named one.
+        self.assertEqual(
+            [(value, kind) for _, value, kind, _ in menu.KEEPERS],
+            [('', 'dword'), ('', 'string'), ('Kept', 'binary')],
+        )
+        self.assertGreater(len(menu.KEEPERS[1][3]), 8192)
 
 
 if __name__ == '__main__':

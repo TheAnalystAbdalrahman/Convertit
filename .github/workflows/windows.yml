@@ -147,7 +147,8 @@ jobs:
         # PowerShell, because Git Bash would rewrite the installer's /S and /D= switches as paths.
         # check_install.py compares the installed files with the locks and the notices, and runs
         # the installed qpdf and FFmpeg; check_explorer_menu.py checks File Explorer's menu entry
-        # after the install and after the uninstall.
+        # after the install and after the uninstall, and that the uninstall keeps the values it
+        # planted, which are not Convertit's, in the keys the menu entry shares.
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -160,6 +161,8 @@ jobs:
           $setup = @(Get-ChildItem src-tauri/target/release/bundle/nsis/*-setup.exe)
           if ($setup.Count -ne 1) { throw "expected one installer, found $($setup.Count)" }
           $dir = Join-Path $env:RUNNER_TEMP 'convertit-install'
+          python -I scripts/check_explorer_menu.py --plant
+          if ($LASTEXITCODE -ne 0) { throw 'the values the uninstaller must keep could not be planted' }
           $install = Start-Process -FilePath $setup[0].FullName -ArgumentList '/S', "/D=$dir" -Wait -PassThru
           if ($install.ExitCode -ne 0) { throw "the installer exited with $($install.ExitCode)" }
           python -I scripts/check_install.py $dir
@@ -176,8 +179,8 @@ jobs:
           for ($i = 0; $i -lt 20 -and (Test-Path $dir); $i++) { Start-Sleep -Milliseconds 500 }
           if (Test-Path $dir) { Get-ChildItem -Recurse $dir; throw 'the uninstaller left files behind' }
           Write-Output 'uninstalled; the folder is gone'
-          python -I scripts/check_explorer_menu.py --absent
-          if ($LASTEXITCODE -ne 0) { throw 'the uninstaller left the File Explorer menu entry' }
+          python -I scripts/check_explorer_menu.py --absent --planted
+          if ($LASTEXITCODE -ne 0) { throw 'the uninstaller left the File Explorer menu entry, or removed what is not its own' }
 
       - name: Make, check and run the portable zip
         # See docs/architecture/windows-installer.md. make_portable.py lays the zip out as the
