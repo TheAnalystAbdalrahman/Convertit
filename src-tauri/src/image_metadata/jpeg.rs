@@ -251,7 +251,7 @@ fn thumbnail_location(bytes: &[u8], depth: u32) -> bool {
 
 /// Where the EXIF data of the APP1 segments before the first scan of JPEG `bytes` is.
 /// Reading stops, without failing, at the first segment that cannot be read, as a small
-/// thumbnail may be cut short.
+/// thumbnail may be cut short; an EXIF segment cut short is given up to the end.
 pub(crate) fn header_exif(bytes: &[u8]) -> impl Iterator<Item = Range<usize>> + '_ {
     let mut at = if bytes.starts_with(&[0xFF, 0xD8]) {
         2
@@ -278,7 +278,14 @@ pub(crate) fn header_exif(bytes: &[u8]) -> impl Iterator<Item = Range<usize>> + 
                 return None;
             }
             let body = at + 4..at + 2 + length;
-            let segment = bytes.get(body.clone())?;
+            let Some(segment) = bytes.get(body.clone()) else {
+                // A segment cut short ends the reading, but EXIF it starts is given as far
+                // as it goes: what is left of it may still say where.
+                at = bytes.len();
+                let rest = &bytes[body.start.min(bytes.len())..];
+                return (marker == 0xE1 && rest.starts_with(EXIF))
+                    .then(|| body.start + EXIF.len()..bytes.len());
+            };
             at = body.end;
             if marker == 0xE1 && segment.starts_with(EXIF) {
                 return Some(body.start + EXIF.len()..body.end);
@@ -675,6 +682,10 @@ pub(crate) mod tests {
             }
             assert!(!check(&thumbnail(&phone(big_endian, None, None))));
             assert!(check(&thumbnail(b"not tiff")));
+            // EXIF cut short in the thumbnail counts too, read or not.
+            assert!(check(b"\xFF\xD8\xFF\xE1\x00\x20Exif\0\0broken"));
+            let plain_thumb = thumbnail(&phone(big_endian, None, None));
+            assert!(check(&plain_thumb[..16]));
             // EXIF in a thumbnail's own thumbnail is not read, and counts.
             let inner = thumbnail(&phone(big_endian, None, None));
             assert!(check(&thumbnail(&phone(big_endian, None, Some(&inner)))));
