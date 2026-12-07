@@ -231,15 +231,25 @@ fn split_nul(data: &[u8]) -> Option<(&[u8], &[u8])> {
     Some((&data[..nul], &data[nul + 1..]))
 }
 
-/// Zlib `data` inflated, if it can be within `budget` bytes, which it then uses up.
+/// Zlib `data` inflated, if it can be within `budget` bytes. Every byte inflated uses up
+/// the budget, whether or not the data can be read whole, and passing it uses up all of
+/// it, so that no number of chunks can inflate more.
 fn inflate(data: &[u8], budget: &mut usize) -> Option<Vec<u8>> {
     let mut out = Vec::new();
-    ZlibDecoder::new(data)
+    let mut decoder = ZlibDecoder::new(data);
+    let read = decoder
+        .by_ref()
         .take(*budget as u64 + 1)
-        .read_to_end(&mut out)
-        .ok()?;
-    *budget = budget.checked_sub(out.len())?;
-    Some(out)
+        .read_to_end(&mut out);
+    // What the decoder inflated, also when it failed before handing it over.
+    let inflated =
+        usize::try_from(decoder.total_out()).map_or(usize::MAX, |total| total.max(out.len()));
+    let Some(left) = budget.checked_sub(inflated) else {
+        *budget = 0;
+        return None;
+    };
+    *budget = left;
+    read.ok().map(|_| out)
 }
 
 /// The bytes of an ImageMagick raw profile `text`: after a line with its name and one with
@@ -469,6 +479,14 @@ pub(crate) mod tests {
         let mut budget = 19;
         assert!(inflate(&data, &mut budget).is_some());
         assert_eq!(inflate(&data, &mut budget), None);
+        assert_eq!(budget, 0);
+        // Bytes inflated from data that cannot be read whole use it up too.
+        let mut broken = compressed(&[0; 10]);
+        let last = broken.len() - 1;
+        broken[last] ^= 0xFF; // The checksum.
+        let mut budget = 20;
+        assert_eq!(inflate(&broken, &mut budget), None);
+        assert_eq!(budget, 10);
         // In a file, text past the budget counts as a location.
         let zeros = vec![0; MAX_INFLATED];
         assert!(location(&[
