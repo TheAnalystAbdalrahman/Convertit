@@ -180,7 +180,8 @@ pub(crate) fn says_where(bytes: &[u8], chunk: &Chunk, budget: &mut Budget) -> bo
     let Some((keyword, text)) = text(&chunk.name, data, &mut budget.inflated) else {
         return true;
     };
-    if mentions_location(keyword) {
+    // The text itself, even under a raw profile's keyword, may name a place.
+    if mentions_location(keyword) || mentions_location(&text) {
         return true;
     }
     let Some(profile) = keyword.strip_prefix(RAW_PROFILE) else {
@@ -208,17 +209,21 @@ fn text<'a>(
     let (keyword, rest) = split_nul(data)?;
     let text = match name {
         b"tEXt" => Cow::Borrowed(rest),
-        // A compression method, then the compressed text.
-        b"zTXt" => Cow::Owned(inflate(rest.get(1..)?, inflated)?),
-        // Whether it is compressed, the method, a language and a translated keyword.
+        // A compression method, which must be zlib's, 0, then the compressed text.
+        b"zTXt" => match rest.split_first()? {
+            (&0, compressed) => Cow::Owned(inflate(compressed, inflated)?),
+            _ => return None,
+        },
+        // Whether it is compressed, the method, a language and a translated keyword. Only
+        // zlib, method 0, is defined.
         _ => {
-            let (&compressed, rest) = rest.split_first()?;
-            let (_, rest) = split_nul(rest.get(1..)?)?;
+            let (&[compressed, method], rest) = rest.split_first_chunk()?;
             let (_, rest) = split_nul(rest)?;
-            if compressed == 0 {
-                Cow::Borrowed(rest)
-            } else {
-                Cow::Owned(inflate(rest, inflated)?)
+            let (_, rest) = split_nul(rest)?;
+            match (compressed, method) {
+                (0, _) => Cow::Borrowed(rest),
+                (1, 0) => Cow::Owned(inflate(rest, inflated)?),
+                _ => return None,
             }
         }
     };
@@ -463,8 +468,34 @@ pub(crate) mod tests {
             chunk(b"zTXt", b"Comment\0"),
             chunk(b"iTXt", b"Comment\0\x01\0en\0\0not zlib"),
             chunk(b"iTXt", b"Comment\0\0\0no language end"),
+            // Compression other than zlib, method 0, is not defined.
+            chunk(
+                b"zTXt",
+                &[&b"Comment\0\x01"[..], &compressed(b"a comment")].concat(),
+            ),
+            chunk(
+                b"iTXt",
+                &[&b"Comment\0\x02\0en\0\0"[..], &compressed(b"a comment")].concat(),
+            ),
+            chunk(
+                b"iTXt",
+                &[&b"Comment\0\x01\x01en\0\0"[..], &compressed(b"a comment")].concat(),
+            ),
         ] {
             assert!(location(std::slice::from_ref(&broken)), "{broken:?}");
+        }
+        // The same chunks with zlib are read.
+        for readable in [
+            chunk(
+                b"zTXt",
+                &[&b"Comment\0\0"[..], &compressed(b"a comment")].concat(),
+            ),
+            chunk(
+                b"iTXt",
+                &[&b"Comment\0\x01\0en\0\0"[..], &compressed(b"a comment")].concat(),
+            ),
+        ] {
+            assert!(!location(std::slice::from_ref(&readable)), "{readable:?}");
         }
     }
 
@@ -513,6 +544,11 @@ pub(crate) mod tests {
             assert_eq!(super::raw_profile(&profile), data);
             assert_eq!(location(&[ztxt(&keyword, &profile)]), located, "{name}");
             assert_eq!(location(&[text(&keyword, &profile)]), located, "{name}");
+        }
+        // Text that is not hexadecimal under a raw profile's keyword is still read.
+        for name in ["xmp", "exif"] {
+            let keyword = [RAW_PROFILE, name.as_bytes()].concat();
+            assert!(location(&[text(&keyword, PLACE.as_bytes())]), "{name}");
         }
     }
 
