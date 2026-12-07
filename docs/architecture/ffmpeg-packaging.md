@@ -1,11 +1,11 @@
 # FFmpeg packaging decision (Windows x64)
 
-- Status: Proposed. A dev-feasibility candidate is selected. The redistributable binary is **not decided**.
+- Status: Decided 2026-12-07 (section 4): Convertit builds its own minimal LGPL FFmpeg from source. Sections 1 to 3 describe the development engine it replaces.
 - Tracking: GitHub issue #10
-- Date: 2026-12-04
-- Scope: how Convertit obtains, pins, bundles and invokes `ffmpeg`/`ffprobe` as Tauri sidecars on Windows x64. This document makes no legal determination.
+- Date: 2026-12-04, decided 2026-12-07
+- Scope: how Convertit obtains, pins, bundles and invokes `ffmpeg`/`ffprobe` on Windows x64. This document makes no legal determination.
 
-## 1. Candidate archive (observed)
+## 1. Development candidate archive (observed)
 
 | Field | Value |
 |---|---|
@@ -44,57 +44,75 @@ The source was recorded as preserved (`source_preserved: true`, source hash unch
 
 ## 4. Decision
 
-**Near term (dev feasibility only):** use the exact archive in section 1, pinned by tag, asset name, size and SHA-256. Its advantages are a known version and immediate availability. Its drawbacks are that it is broad, about 162 MB installed, and network-capable.
+Decided on 2026-12-07 by the project owner: **Convertit ships its own minimal LGPL build of FFmpeg, compiled from source in CI.** The FFmpeg-Builds archive in sections 1 to 3 stays as the development engine only until that build replaces it.
 
-**Planning alternative:** a project-built, minimal LGPL build:
-- `--disable-network`, or `--disable-protocols --enable-protocol=file,pipe`
-- only the demuxers, muxers, decoders and encoders that Convertit needs
-- no `avdevice` and no hardware or network libraries
+| Choice | Decided |
+|---|---|
+| Source | FFmpeg 9.1 release tarball `ffmpeg-9.1.tar.xz` from https://ffmpeg.org/releases/, pinned by SHA-256 and checked against its `.asc` signature from the FFmpeg release key. |
+| MP3 encoder | LAME 3.100 (`lame-3.100.tar.gz`), pinned by SHA-256. |
+| Licence | LGPL-2.1-or-later. Not `--enable-gpl`, `--enable-version3` or `--enable-nonfree`; LAME is LGPL-2.0-or-later. |
+| Scope | Audio, as Convertit does today: the formats in section 5. Video encoders are added when #23 starts, after its own licensing and patent review. |
+| Network | None: `--disable-network`, and only the `file` and `pipe` protocols. |
+| Linking | Static `ffmpeg.exe` and `ffprobe.exe`, with no DLLs. FFmpeg and LAME are LGPL, and their complete corresponding source and build recipe are offered (section 6), so anyone can rebuild and relink them. The MinGW runtime is linked in too, under its own permissive terms, and so is libgcc, which is GPL-3.0 with the GCC Runtime Library Exception (section 7). |
+| Toolchain | Cross-compiled on GitHub's `ubuntu-24.04` runner with the distribution's mingw-w64 GCC (`x86_64-w64-mingw32-`). The package versions are recorded with each build. |
 
-Tradeoff: the minimal build is smaller, has less attack surface, and comes with our own reproducible recipe and source set. The cost is that we must maintain the build pipeline and Windows CI for it.
+Why: the prebuilt archive is about 162 MB installed and includes network, device and GPU code that Convertit never uses. It ships only FFmpeg's own `LICENSE.txt`, and its sources and notices would have to be collected by hand for about 30 libraries. A build from source is much smaller, holds no network code, and needs the sources and notices of only FFmpeg, LAME and the MinGW runtime. The cost is a build pipeline, which runs only when the engine changes.
 
-## 5. Gate before any redistributable binary (not yet met)
+## 5. What the build includes
 
-None of the following is satisfied by the `lgpl` label in the asset name or by the buildconf alone. Running FFmpeg as a separate process does not settle the legal obligations either.
+FFmpeg is configured with `--disable-everything`, then only these are enabled:
 
-1. Collect the corresponding sources for FFmpeg and every linked dependency at the exact revisions shipped, and arrange to offer them.
-2. Include complete license and notice texts for every dependency, beyond the single `LICENSE.txt`.
-3. Document provenance: a build recipe or reproducible build tied to the shipped hashes.
-4. Complete a redistribution review against https://www.ffmpeg.org/legal.html. Patents and codec licensing require a **separate** review.
-5. Run network-off tests on the release artifact in a clean Windows VM.
+| Kind | Enabled (configure names) | Why |
+|---|---|---|
+| Programs | `ffmpeg`, `ffprobe` (not `ffplay`) | Converting, cutting and joining; reading files' details. |
+| Protocols | `file`, `pipe` | Local files only. |
+| Input devices | `lavfi` only, so `avdevice` stays | The tests make their fixtures with `-f lavfi`. No capture device is built. |
+| Demuxers | `mov` (MP4, M4A), `wav`, `mp3`, `aac`, `ac3`, `eac3`, `concat`, `flac`, `matroska` (WebM) | Inputs, checking outputs, Merge's file list, test fixtures. |
+| Muxers | `mp4`, `ipod`, `mov`, `mp3`, `wav`, `null`, `pcm_s16le` (`-f s16le`), `flac`, `webm` | Outputs and checks; `flac` and `webm` for test fixtures. |
+| Audio decoders | `aac`, `mp3`, `mp3float`, `alac`, `flac`, `opus`, `vorbis`, `ac3`, `eac3`, and `pcm_u8`, `pcm_s16le`, `pcm_s16be`, `pcm_s24le`, `pcm_s24be`, `pcm_s32le`, `pcm_s32be`, `pcm_f32le`, `pcm_f32be`, `pcm_f64le`, `pcm_f64be`, `pcm_alaw`, `pcm_mulaw`, `adpcm_ms`, `adpcm_ima_wav` | Every audio codec Merge accepts (`JOINABLE_AUDIO` in `media_join.rs`), plus what WAV files commonly hold. Convert and accurate cuts decode them. |
+| Video decoders | `h264`, `hevc`, `mpeg4`, `vp9`, `wrapped_avframe` | Reading video tracks' details, and lavfi's frames in tests. Video is copied, never re-encoded. FFmpeg's own `av1` decoder needs a hardware accelerator, so AV1 tracks are read through the `av1` parser and container only. |
+| Parsers | `aac`, `ac3` (also E-AC-3), `mpegaudio`, `h264`, `hevc`, `mpeg4video`, `vp9`, `av1`, `opus`, `flac`, `vorbis` | Stream details and copying. |
+| Bitstream filters | `aac_adtstoasc`, `h264_mp4toannexb`, `hevc_mp4toannexb`, `extract_extradata`, `vp9_superframe` | Stream copy between containers. |
+| Encoders | `libmp3lame`, `aac`, `pcm_s16le`, `flac`, `mpeg4` | MP3 and M4A outputs; `flac` and `mpeg4` only make test fixtures. |
+| Filters | `aresample`, `aformat`, `anull`, `null`, `format`, `scale`, `atrim`, `trim`, `asetpts`, `setpts`, and the sources `sine`, `aevalsrc`, `anoisesrc`, `testsrc`, `testsrc2`, `color` | Conversions and cuts FFmpeg sets up itself; the sources make test fixtures. The buffer sources and sinks every filter graph uses are always built, so they are not named. |
 
-## 6. Artifact manifest (next work)
+Two tests encode transparent VP9 with `libvpx-vp9`, to check that WebM's `alpha_mode` tag is read. That encoder would add libvpx, with its own source and notices, only for a test. Instead, those two clips become small committed fixtures, made by a script with the development engine, and the test reads them; the shipped engine only decodes VP9.
 
-Create `src-tauri/ffmpeg-manifest.json` with these fields:
-- `tag`, `asset`, `archive_sha256`, `archive_bytes` (the values from section 1)
-- `files[]`: `{name, bundled_name, sha256, bytes}` for all 9 files. Keep distribution pins separate from any development engine manifest.
-- `notices[]`: the license and notice files that ship with the build
+One cutting test also makes an H.264 clip with B-frames, using `h264_nvenc`. It already skips that clip when the engine cannot encode it, which with the shipped engine is always, so the test would pass while checking only MPEG-4 cuts. That clip becomes a committed fixture too, made once with an engine that can encode it; until it is, the test run records the skip.
 
-The build and the app both **fail closed** on any mismatch in hash, size or file set.
+This list is the starting point. The PR that switches Convertit to the build runs every FFmpeg test against it, and anything they need that is missing is added there, with the reason. Encoders and filters that only make test fixtures add little size and are kept, so the tests run on the engine that ships.
 
-## 7. Sidecar packaging steps (next work)
+## 6. Build, publication and source offer
 
-These steps follow https://v2.tauri.app/develop/sidecar/.
+- `scripts/build_ffmpeg.sh` downloads the two tarballs, checks their SHA-256 (and FFmpeg's signature), and builds LAME, then FFmpeg, with the configuration above.
+- A GitHub Actions workflow builds and tests it on pull requests that change the recipe. A manual run (`workflow_dispatch`) from `main` also publishes it; only that publishing job is given `contents: write`, the rest stay read-only. It publishes a prerelease in this repository, tagged `engine-ffmpeg-<version>-<n>`, holding:
+  - `convertit-ffmpeg-<version>-<n>-win64.zip` (`ffmpeg.exe`, `ffprobe.exe`) and its SHA-256;
+  - the exact source tarballs used, the build script, and the configure line and toolchain versions, as the LGPL source offer;
+  - the licence texts (section 7).
+- `scripts/dev-media-engine-lock.json` then pins that release asset, as it pins the FFmpeg-Builds archive today, and `scripts/fetch_engines.py media` fetches and verifies it.
 
-1. Download the asset into a new, empty directory. Verify its byte size and SHA-256 against the manifest, and abort on mismatch.
-2. Extract only the 9 expected engine files. Compare each against its pinned size and SHA-256 before use.
-3. Rename the executables to `src-tauri/binaries/ffmpeg-x86_64-pc-windows-msvc.exe` and `src-tauri/binaries/ffprobe-x86_64-pc-windows-msvc.exe`. Register them in `tauri.conf.json` as `bundle.externalBin: ["binaries/ffmpeg", "binaries/ffprobe"]`. The suffix follows Tauri's target-triple naming for the app. The binaries themselves are MinGW-built.
-4. Bundle the 7 DLLs so that they resolve from the **installed sidecar's directory**. Verify that location in the actual MSI/NSIS install layout, not only in dev mode. Add a CI check that fails if any DLL is missing or misplaced.
-5. Verify the sidecars and DLLs before their first use. Run the verification outside the UI thread and refuse conversion on mismatch.
-6. Spawn the sidecars from Rust only. Frontend capabilities grant **no** shell permissions (no execute, spawn or open).
-7. The frontend calls narrow typed commands. Rust validates the paths and builds the argument vectors. Pass validated native paths as individual argument values. Do not interpolate them into shell command strings.
-8. Until the minimal build lands, use allowlisted demuxers and scope an explicit local protocol allowlist to engine inputs. Reject URLs.
-9. Ship `LICENSE.txt` and the full notice set with the app.
+## 7. Notices the installer ships
 
-## 8. Observed vs next work
+Through `notices/engines.json`, as for qpdf:
+- FFmpeg: its LGPL-2.1 text (`COPYING.LGPLv2.1`) and copyright notice, plus the notices of any code inside FFmpeg that is under other terms. FFmpeg's `LICENSE.md` lists such code. For example, its IDCT, used by the MPEG-4 decoder and encoder, is derived from the Independent JPEG Group's code, which asks for the statement that the software "is based in part on the work of the Independent JPEG Group". The build PR checks every entry in `LICENSE.md` against the objects the configuration compiles, and records which notices apply.
+- LAME: its `COPYING` (LGPL-2.0) and the copyright notice in its `README`.
+- The mingw-w64 runtime and winpthreads, linked in statically: their licence texts, from the toolchain packages.
+- libgcc: GPL-3.0 with the GCC Runtime Library Exception, which allows it to be linked into programs under other licences.
+- Where the corresponding source is: the release in section 6.
 
-- **Observed:** archive identity, hash and size; installed size; version and buildconf; the license-file scan; the local MP4 to MP3/M4A test with networking available.
-- **Next work:** the source and notice set; provenance; redistribution and patent reviews; the manifest with per-file hashes; DLL install-layout verification; offline clean-VM test of the release; prototype of the minimal build.
+## 8. Before a release includes it
+
+1. The build exists, and `dev-media-engine-lock.json` pins it.
+2. Every FFmpeg test passes against it in CI (section 5).
+3. The installer bundles it in `engine\`, and CI's install check runs a real conversion with the installed engine.
+4. The notices in section 7 are in `THIRD-PARTY-NOTICES.txt`.
+5. A network-off test on the release artifact in a clean Windows VM (#28).
+6. A codec patent review, kept separate, of every codec the engine ships, not only those Convertit's features use: the AAC encoder and decoder, the H.264, HEVC, MPEG-4 Part 2 and VP9 decoders, the MPEG-4 encoder kept for tests, AC-3 and E-AC-3, and the rest of section 5. FFmpeg's legal page notes that some of these may be patented in some countries; this document does not say whether a licence is needed. #23 then reviews only what it adds.
 
 ## Sources
 
 - https://www.ffmpeg.org/download.html
 - https://www.ffmpeg.org/legal.html
+- https://lame.sourceforge.io/
 - https://github.com/FFmpeg-Builds/FFmpeg-Builds
 - https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/tag/autobuild-2026-12-04-12-45
-- https://v2.tauri.app/develop/sidecar/

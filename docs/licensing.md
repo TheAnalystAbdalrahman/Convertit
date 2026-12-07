@@ -76,12 +76,9 @@ The engines are separate programs that ship beside `convertit.exe`. They are not
 
 ### FFmpeg and FFprobe (#10)
 
-The redistributable build is **not decided**. The development candidate, an LGPL build with `--enable-version3`, is described in [ffmpeg-packaging.md](architecture/ffmpeg-packaging.md). That document's §5 lists the gate a build must pass before any release can include it:
+Decided on 2026-12-07: Convertit ships its own minimal LGPL-2.1-or-later build of FFmpeg 9.1 with LAME 3.100, compiled from source with no network code. It is not built with `--enable-gpl`, `--enable-version3` or `--enable-nonfree`. [ffmpeg-packaging.md](architecture/ffmpeg-packaging.md) has the details: section 5 lists what the build includes, and section 8 what must be true before a release includes it. Until then, development uses the FFmpeg-Builds archive described there, which is not redistributed.
 
-- the corresponding sources for FFmpeg and every linked library, at the exact revisions shipped, offered to users;
-- complete licence and notice texts for every linked library, not only FFmpeg's own `LICENSE.txt`;
-- a reviewed build configuration: no `--enable-gpl` or `--enable-nonfree` unless the app's licensing is reconsidered;
-- a redistribution review against FFmpeg's legal guidance, plus a separate review of codec patents.
+Each build is published as a prerelease in this repository, with the exact sources, the build script and the configure line. That is the LGPL source offer. The installer will ship the licence texts of FFmpeg, LAME, and the MinGW runtime linked into the executables.
 
 ### PDF engine: qpdf (#9)
 
