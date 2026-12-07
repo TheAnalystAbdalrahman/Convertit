@@ -3,8 +3,8 @@
 //! Windows and Unix line endings, a UTF-8 byte order mark, blank lines and `#` comments are
 //! accepted. Hashes are compared without regard to case.
 
-use std::fs;
-use std::path::{Path, PathBuf};
+use std::io::Read;
+use std::path::{Component, Path, PathBuf};
 
 /// The largest checksum file read, so a wrong choice of file is refused quickly.
 pub const MAX_LIST_BYTES: u64 = 4 << 20;
@@ -49,7 +49,7 @@ fn unescape(name: &str) -> Option<String> {
 
 fn parse_line(line: &str) -> Option<Entry> {
     if let Some(rest) = line.strip_prefix("SHA256 (") {
-        let (name, sha256) = rest.rsplit_once(") = ")?;
+        let (name, sha256) = rest.trim_end().rsplit_once(") = ")?;
         let sha256 = sha256.trim();
         return (is_sha256(sha256) && !name.is_empty()).then(|| Entry {
             sha256: sha256.to_ascii_lowercase(),
@@ -83,9 +83,10 @@ pub fn parse(text: &str) -> Parsed {
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let mut parsed = Parsed::default();
     for line in text.lines() {
-        // `lines` leaves the `\r` of a Windows line ending in place.
-        let line = line.trim();
-        if line.is_empty() || line.starts_with('#') {
+        // `lines` leaves the `\r` of a Windows line ending in place. Spaces before the hash
+        // go, but a name keeps every character it has.
+        let line = line.strip_suffix('\r').unwrap_or(line).trim_start();
+        if line.trim_end().is_empty() || line.starts_with('#') {
             continue;
         }
         match parse_line(line) {
@@ -97,15 +98,24 @@ pub fn parse(text: &str) -> Parsed {
 }
 
 /// Where a listed name points: relative names are relative to the checksum file's folder,
-/// with `/` or `\` between folders.
+/// with `/` or `\` between folders. `.` and `..` are resolved by name, as Windows does, so
+/// the result is a plain path that the local-drive policy can check.
 pub fn resolve(folder: &Path, name: &str) -> PathBuf {
-    let name = name.replace('/', "\\");
-    let path = Path::new(&name);
-    if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        folder.join(path)
+    let joined = folder.join(name.replace('/', "\\"));
+    let mut plain = PathBuf::new();
+    for part in joined.components() {
+        match part {
+            Component::CurDir => {}
+            // Never above the root: `C:\..` is `C:\`.
+            Component::ParentDir => {
+                if matches!(plain.components().next_back(), Some(Component::Normal(_))) {
+                    plain.pop();
+                }
+            }
+            other => plain.push(other),
+        }
     }
+    plain
 }
 
 /// What a page may show for a listed name: as written when relative, the file name alone
@@ -123,16 +133,15 @@ pub fn display_name(name: &str) -> String {
     }
 }
 
-/// Reads and parses the checksum file at `path`, which has already passed the local-file
-/// policy and the OneDrive check.
-pub fn read(path: &Path) -> Result<Parsed, String> {
-    let size = fs::symlink_metadata(path)
-        .map_err(|_| "The checksum file could not be read.")?
-        .len();
-    if size > MAX_LIST_BYTES {
+/// Reads and parses an opened checksum file, at most [`MAX_LIST_BYTES`] of it.
+pub fn read(file: impl Read) -> Result<Parsed, String> {
+    let mut bytes = Vec::new();
+    file.take(MAX_LIST_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| "The checksum file could not be read.")?;
+    if bytes.len() as u64 > MAX_LIST_BYTES {
         return Err("This file is too large to be a checksum file.".into());
     }
-    let bytes = fs::read(path).map_err(|_| "The checksum file could not be read.")?;
     let text = String::from_utf8(bytes)
         .map_err(|_| "This is not a checksum file: it is not plain UTF-8 text.")?;
     Ok(parse(&text))
@@ -185,6 +194,22 @@ mod tests {
     }
 
     #[test]
+    fn a_name_keeps_characters_at_its_end() {
+        let text = format!("{ABC}  report\u{a0}\r\n{ABC}  tab\t\n");
+        assert_eq!(
+            parse(&text).entries,
+            [entry(ABC, "report\u{a0}"), entry(ABC, "tab\t")]
+        );
+    }
+
+    #[test]
+    fn a_file_larger_than_a_checksum_file_is_refused() {
+        let big = vec![b'#'; MAX_LIST_BYTES as usize + 1];
+        assert!(read(&big[..]).unwrap_err().contains("too large"));
+        assert_eq!(read(&big[1..]).unwrap(), Parsed::default());
+    }
+
+    #[test]
     fn escaped_names_and_unreadable_lines() {
         let text = format!(
             "\\{ABC}  back\\\\slash\\nline\nMD5 (a) = 0cc175b9c0f1b6a831c399e269772661\n{}  short\n{ABC}\n{ABC}x  name\n\\{ABC}  bad\\q\n",
@@ -208,6 +233,19 @@ mod tests {
             PathBuf::from(r"D:\other\b.iso")
         );
         assert_eq!(resolve(folder, "C:/x/c.iso"), PathBuf::from(r"C:\x\c.iso"));
+        assert_eq!(
+            resolve(Path::new(r"C:\Downloads\sums"), r"..\image.iso"),
+            PathBuf::from(r"C:\Downloads\image.iso")
+        );
+        assert_eq!(
+            resolve(folder, "./a/../../../b.iso"),
+            PathBuf::from(r"C:\b.iso")
+        );
+        // Kept as written, for the local-drive policy to refuse without touching the network.
+        assert_eq!(
+            resolve(folder, r"\\server\share\d.iso"),
+            PathBuf::from(r"\\server\share\d.iso")
+        );
         assert_eq!(display_name("sub/a.iso"), "sub/a.iso");
         assert_eq!(display_name(r"D:\other\b.iso"), "b.iso");
         assert_eq!(display_name("/home/me/c.iso"), "c.iso");

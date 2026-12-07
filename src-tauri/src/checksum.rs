@@ -56,7 +56,7 @@ impl HashError {
             }
             Self::NotAFile => "This is no longer a plain file, so it was skipped.",
             Self::Linked => {
-                "This file is now reached through a link or is no longer on a local drive, so it was skipped."
+                "This file is reached through a link or is not on a local drive, so it was skipped."
             }
             Self::InUse => "Another program is changing this file. Close it and try again.",
             Self::Changed => "The file changed while it was read. Try again once it has settled.",
@@ -410,14 +410,23 @@ fn list_from(list: &Path) -> Result<Listed, String> {
         Err(HashError::Linked) => return Err(NOT_LOCAL_LIST.into()),
         Err(error) => return Err(error.message().into()),
     }
-    let meta = fs::symlink_metadata(list).map_err(|_| HashError::Unreadable.message())?;
-    if online_only(&meta) {
-        return Err(
-            "This checksum file is only in OneDrive online. Make it available offline, then open it again."
-                .into(),
-        );
+    let online = "This checksum file is only in OneDrive online. Make it available offline, then open it again.";
+    let before = fs::symlink_metadata(list).map_err(|_| HashError::Unreadable.message())?;
+    if online_only(&before) {
+        return Err(online.into());
     }
-    let parsed = checksum_list::read(list)?;
+    // Opened like a file being hashed: never through a link, and nobody writes it meanwhile.
+    let file = open_plain(list).map_err(|error| error.message())?;
+    let opened = file
+        .metadata()
+        .map_err(|_| HashError::Unreadable.message())?;
+    if !opened.is_file() {
+        return Err(NOT_LOCAL_LIST.into());
+    }
+    if online_only(&opened) {
+        return Err(online.into());
+    }
+    let parsed = checksum_list::read(file)?;
     if parsed.entries.is_empty() {
         return Err("No SHA-256 checksums were found in this file.".into());
     }
@@ -477,7 +486,13 @@ pub async fn compute_checksums(
 fn hash_all(paths: &[PathBuf], cancelled: &dyn Fn() -> bool, send: &mut dyn FnMut(ChecksumUpdate)) {
     let sizes: Vec<u64> = paths
         .iter()
-        .map(|path| fs::symlink_metadata(path).map_or(0, |meta| meta.len()))
+        // Checked first, so a network path a checksum file lists is never touched.
+        .map(|path| {
+            still_local(path)
+                .ok()
+                .and_then(|()| fs::symlink_metadata(path).ok())
+                .map_or(0, |meta| meta.len())
+        })
         .collect();
     let total_bytes = sizes.iter().sum();
     send(ChecksumUpdate::Started {
@@ -726,6 +741,23 @@ not a line
         assert_eq!(unreadable, 1);
         assert_eq!(hash(&paths[0]).unwrap(), abc);
         assert_eq!(hash(&paths[1]), Err(HashError::Missing));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_listed_network_path_is_skipped_without_being_read() {
+        let mut updates = Vec::new();
+        hash_all(
+            &[PathBuf::from(r"\\convertit-test-no-such-host\share\a.iso")],
+            &|| false,
+            &mut |update| updates.push(format!("{update:?}")),
+        );
+        assert!(updates[0].contains("total_bytes: 0"), "{updates:?}");
+        assert!(
+            updates
+                .iter()
+                .any(|update| update.contains("not on a local drive"))
+        );
     }
 
     #[test]
