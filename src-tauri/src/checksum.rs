@@ -664,6 +664,14 @@ fn export_held(
         .filter_map(|(path, hash)| Some((path.as_path(), hash.as_deref()?)))
         .collect();
     let text = checksum_list::list_text(folder, files.iter().copied());
+    // Every list saved here must open again with Open checksum file.
+    if text.len() as u64 > checksum_list::MAX_LIST_BYTES {
+        return Err(
+            "This list would be too large to open again. Save it in the folder that \
+                    holds the files, so it can name them more briefly."
+                .into(),
+        );
+    }
     let failed = |error: PublishError| format!("The checksum list could not be saved. {error}");
     let mut reserved = ReservedOutput::create(folder).map_err(failed)?;
     reserved.keep().map_err(failed)?;
@@ -1033,6 +1041,30 @@ not a line
         assert!(tmp.0.join("folder").is_dir());
 
         assert!(export_to(&tmp.0.join("gone").join("list.txt"), &paths, &hashes).is_err());
+    }
+
+    /// A list too large for Open checksum file is not saved: long full names add up.
+    #[test]
+    fn a_list_too_large_to_open_again_is_not_saved() {
+        let tmp = TempDir::new("export-large");
+        fs::create_dir(tmp.0.join("out")).unwrap();
+        // About 4,300 characters, in folders of 215.
+        let long: PathBuf = (0..20)
+            .map(|n| format!("{n:02}{}", "d".repeat(213)))
+            .collect();
+        fs::create_dir_all(tmp.0.join(&long)).unwrap();
+        let paths: Vec<PathBuf> = (0..1000)
+            .map(|n| tmp.0.join(&long).join(format!("{n}.bin")))
+            .collect();
+        let hashes = vec![Some("ab".repeat(32)); paths.len()];
+        let refused = export_to(&tmp.0.join("out").join("list.txt"), &paths, &hashes);
+        assert!(refused.unwrap_err().contains("too large to open again"));
+        assert_eq!(fs::read_dir(tmp.0.join("out")).unwrap().count(), 0);
+        // Named from their own folder, the same files fit.
+        let (count, list) = export_to(&tmp.0.join(&long).join("list.txt"), &paths, &hashes)
+            .unwrap_or_else(|error| panic!("{error}"));
+        assert_eq!(count, 1000);
+        assert_eq!(list_from(&list).unwrap().2.len(), 1000);
     }
 
     /// A chosen file moved to the list's name at the last moment keeps it, and its contents.
