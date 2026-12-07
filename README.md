@@ -16,7 +16,7 @@ Convert · Compress · Merge · Split · Rename
 
 ## Why
 
-Converting, shrinking and renaming files shouldn't need a subscription, an account or an upload to someone else's server. Convertit is a free desktop app being built to do this everyday file work on your own computer. Today you can turn the audio in MP4, M4A and WAV files into MP3 or M4A (keeping the original audio in M4A needs an AAC track), convert and shrink JPEG, PNG and WebP images, many files at a time, join MP4 and M4A files, or WAV files, into one in the order you choose, cut parts out of them by time, merge, split and slim down PDFs, and rename many files at once with undo. Video is still being built. It is the first in a series of free, open-source apps built to replace software people are used to paying for every month.
+Converting, shrinking and renaming files shouldn't need a subscription, an account or an upload to someone else's server. Convertit is a free desktop app being built to do this everyday file work on your own computer. Today you can save the audio of MP4, M4A and WAV files as MP3, M4A, WAV or FLAC, or keep it as it is where the format allows, convert and shrink JPEG, PNG and WebP images, many files at a time, join MP4 and M4A files, or WAV files, into one in the order you choose, cut parts out of them by time, merge, split and slim down PDFs, and rename many files at once with undo. Video is still being built. It is the first in a series of free, open-source apps built to replace software people are used to paying for every month.
 
 ## Principles
 
@@ -29,7 +29,7 @@ Converting, shrinking and renaming files shouldn't need a subscription, an accou
 
 **Version 0.1.0 · in development.** The desktop app opens with its Convert, Compress, Merge, Split and Rename sections.
 
-- **Convert.** Choose or drop MP4, M4A or WAV files and see each one's length and tracks. Convert them all at once into MP3, a smaller MP3, M4A at 128 kbit/s, or M4A with the original AAC audio.
+- **Convert.** Choose or drop MP4, M4A or WAV files and see each one's length and tracks. Convert them all at once into MP3, a smaller MP3, M4A at 128 kbit/s, 16-bit WAV or FLAC, or choose Keep original. Keep original copies the audio as it is, without re-encoding: AAC and ALAC into M4A, MP3 into MP3, FLAC into FLAC, and 8-bit or little-endian PCM, A-law, μ-law and WAV's ADPCM into WAV. Audio no such file can hold, such as AC-3, Opus or big-endian PCM, is converted instead (other PCM to FLAC, the rest to MP3), and the result says so.
 - **Images.** Choose or drop JPEG, PNG or WebP images and see each one's type and size. Convert them to JPEG, PNG or WebP at high quality, balanced or small size. The picture is turned the way it is meant to be shown. Location and other photo details are removed, and transparent areas become white in JPEG. A few run at a time, and each file shows its own progress, result, Cancel and Show in folder. Files that cannot be converted are skipped, with the reason shown.
 
 Audio and images both run in the same list. A mixed selection converts the files that match the chosen format and skips the others, with the reason shown.
@@ -53,7 +53,8 @@ Compress takes only PDFs so far. To save space with audio or images, use the sma
 | Choose MP4, M4A and WAV files and JPEG, PNG and WebP images in Convert (up to 1,000 at once) | ✅ Available |
 | Drag and drop files into Convert, Compress, Merge and Split | ✅ Available |
 | See details of each chosen MP4, M4A or WAV file (length, audio and video tracks) | ✅ Available |
-| Turn the audio in MP4, M4A and WAV files into MP3, or copy AAC audio into M4A | ✅ Available |
+| Save the audio of MP4, M4A and WAV files as MP3, M4A, WAV or FLAC | ✅ Available |
+| Keep original: copy the audio as it is, or convert it with a note when it can't be kept | ✅ Available |
 | Convert many files at once, a few at a time, with a result for each | ✅ Available |
 | Progress, Cancel and Show in folder for each file, and Cancel all | ✅ Available |
 | A smaller MP3 and a fixed 128 kbit/s M4A, with a note when a result is larger than its original | ✅ Available |
@@ -104,6 +105,7 @@ Compress takes only PDFs so far. To save space with audio or images, use the sma
 - Every change to `main` is built and checked on Windows automatically.
 - A per-user Windows installer is built and test-installed for every pull request and every push to `main`. It includes the PDF engine, Convertit's licence and the notices of everything it ships.
 - Convertit builds its own small FFmpeg from source, with only what it uses and no network code, and publishes it with its source. The installer puts it in the `engine` folder, where Convertit looks for it, and its check makes an MP3 with the installed copy. The audio and video tests run against it in CI.
+- Convert adds WAV and FLAC. Keep original replaces the M4A copy of AAC audio: it copies AAC, ALAC, MP3, FLAC and WAV-style PCM audio as it is into a file of its own type, and converts anything else, saying so.
 
 ## Download
 
