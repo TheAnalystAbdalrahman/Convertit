@@ -11,6 +11,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "apply_renames",
             "undo_renames",
             "choose_checksum_files",
+            "open_checksum_list",
             "compute_checksums",
             "cancel_checksums",
             "inspect_inputs",

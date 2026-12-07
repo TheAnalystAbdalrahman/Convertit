@@ -19,7 +19,7 @@ use tauri::Manager;
 use tauri::ipc::Channel;
 use tauri_plugin_dialog::DialogExt;
 
-use crate::inputs;
+use crate::{checksum_list, inputs};
 
 const MAIN_WINDOW: &str = "main";
 /// Bytes read at a time. Cancellation is checked between chunks.
@@ -40,6 +40,8 @@ pub enum HashError {
     Linked,
     /// Another program has the file open for writing.
     InUse,
+    /// Nothing is at the path, as when a checksum file lists a file that is not there.
+    Missing,
     /// The file's size or modification time changed while it was read.
     Changed,
     Unreadable,
@@ -58,6 +60,7 @@ impl HashError {
             }
             Self::InUse => "Another program is changing this file. Close it and try again.",
             Self::Changed => "The file changed while it was read. Try again once it has settled.",
+            Self::Missing => "This file was not found.",
             Self::Unreadable => "The file could not be read.",
         }
     }
@@ -120,6 +123,8 @@ fn still_local(path: &Path) -> Result<(), HashError> {
         Err(HashError::Linked)
     } else if skipped.folders > 0 {
         Err(HashError::NotAFile)
+    } else if fs::symlink_metadata(path).is_err_and(|error| error.kind() == ErrorKind::NotFound) {
+        Err(HashError::Missing)
     } else {
         Err(HashError::Unreadable)
     }
@@ -199,6 +204,20 @@ pub struct ChecksumState {
 }
 
 impl ChecksumState {
+    /// Replaces the selection and returns its new version, unless a calculation is running.
+    fn replace(&self, paths: Vec<PathBuf>) -> Result<u64, String> {
+        let mut selection = self
+            .selection
+            .lock()
+            .map_err(|_| "The selection could not be updated.")?;
+        if self.running.load(Ordering::Acquire) {
+            return Err(RUNNING.into());
+        }
+        let version = selection.1.wrapping_add(1);
+        *selection = (paths, version);
+        Ok(version)
+    }
+
     /// Whether the page asked to stop `run`. Zero is never a run.
     fn stopped(&self, run: u64) -> bool {
         run != 0 && self.cancel_run.load(Ordering::Acquire) == run
@@ -222,12 +241,24 @@ fn claim(flag: &AtomicBool) -> Option<Flag<'_>> {
 
 /// The file dialog's result.
 #[derive(serde::Serialize)]
-#[serde(tag = "kind", rename_all = "camelCase")]
+#[serde(
+    tag = "kind",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
 pub enum ChecksumPick {
     Chosen {
         names: Vec<String>,
         skipped: Option<String>,
         /// Sent back to calculate exactly these files.
+        version: u64,
+    },
+    /// The files a checksum file lists, each with the SHA-256 it should have.
+    Listed {
+        names: Vec<String>,
+        expected: Vec<String>,
+        /// Lines of the checksum file that are not SHA-256 entries.
+        unreadable_lines: usize,
         version: u64,
     },
     Cancelled,
@@ -309,20 +340,98 @@ pub async fn choose_checksum_files(
         ));
     }
     let names = inputs::display_names(&accepted.paths);
-    let mut selection = state
-        .selection
-        .lock()
-        .map_err(|_| "The selection could not be updated.")?;
-    if state.running.load(Ordering::Acquire) {
-        return Err(RUNNING.into());
-    }
-    let version = selection.1.wrapping_add(1);
-    *selection = (accepted.paths, version);
+    let version = state.replace(accepted.paths)?;
     Ok(ChecksumPick::Chosen {
         names,
         skipped,
         version,
     })
+}
+
+/// Opens a checksum file and replaces the Checksums selection with the files it lists, so
+/// Calculate checks each against its listed SHA-256.
+#[tauri::command]
+pub async fn open_checksum_list(
+    window: tauri::WebviewWindow,
+    state: tauri::State<'_, ChecksumState>,
+) -> Result<ChecksumPick, String> {
+    if window.label() != MAIN_WINDOW {
+        return Err("Checksums are only available in the main window.".into());
+    }
+    if state.running.load(Ordering::Acquire) {
+        return Err(RUNNING.into());
+    }
+    let _picking = claim(&state.picking).ok_or("The file dialog is already open.")?;
+    let parent = window.clone();
+    let listed = tauri::async_runtime::spawn_blocking(move || {
+        let picked = parent
+            .dialog()
+            .file()
+            .set_parent(&parent)
+            .set_title("Open a checksum file")
+            .add_filter(
+                "Checksum files (SHA256, TXT)",
+                &["sha256", "sha256sum", "txt"],
+            )
+            .add_filter("All files", &["*"])
+            .blocking_pick_file()?;
+        Some(
+            picked
+                .into_path()
+                .map_err(|_| NOT_LOCAL_LIST.to_string())
+                .and_then(|path| list_from(&path)),
+        )
+    })
+    .await
+    .map_err(|_| "The file dialog could not be opened.".to_string())?;
+    let Some(listed) = listed else {
+        return Ok(ChecksumPick::Cancelled);
+    };
+    let (paths, names, expected, unreadable_lines) = listed?;
+    let version = state.replace(paths)?;
+    Ok(ChecksumPick::Listed {
+        names,
+        expected,
+        unreadable_lines,
+        version,
+    })
+}
+
+const NOT_LOCAL_LIST: &str = "Open a checksum file on a local drive.";
+
+/// A listed file's path, the name the page shows, and its expected SHA-256.
+type Listed = (Vec<PathBuf>, Vec<String>, Vec<String>, usize);
+
+/// Reads the checksum file at `list`, under the same rules as chosen files: local, not
+/// through a link, and not only online in OneDrive.
+fn list_from(list: &Path) -> Result<Listed, String> {
+    match still_local(list) {
+        Ok(()) => {}
+        Err(HashError::Linked) => return Err(NOT_LOCAL_LIST.into()),
+        Err(error) => return Err(error.message().into()),
+    }
+    let meta = fs::symlink_metadata(list).map_err(|_| HashError::Unreadable.message())?;
+    if online_only(&meta) {
+        return Err(
+            "This checksum file is only in OneDrive online. Make it available offline, then open it again."
+                .into(),
+        );
+    }
+    let parsed = checksum_list::read(list)?;
+    if parsed.entries.is_empty() {
+        return Err("No SHA-256 checksums were found in this file.".into());
+    }
+    if parsed.entries.len() > inputs::MAX_OFFERED_ITEMS {
+        return Err("This checksum file lists more than 1,000 files.".into());
+    }
+    let folder = list.parent().unwrap_or(list);
+    let mut listed = (Vec::new(), Vec::new(), Vec::new(), parsed.unreadable);
+    for entry in parsed.entries {
+        listed.0.push(checksum_list::resolve(folder, &entry.name));
+        listed.1.push(checksum_list::display_name(&entry.name));
+        listed.2.push(entry.sha256);
+    }
+    Ok(listed)
 }
 
 /// Calculates the SHA-256 of each file in selection `version`, one at a time, off the event
@@ -522,7 +631,7 @@ mod tests {
     fn folders_missing_files_and_links_have_no_checksum() {
         let tmp = TempDir::new("kinds");
         assert_eq!(hash(&tmp.0), Err(HashError::NotAFile));
-        assert_eq!(hash(&tmp.0.join("gone")), Err(HashError::Unreadable));
+        assert_eq!(hash(&tmp.0.join("gone")), Err(HashError::Missing));
         let target = tmp.file("target.txt", b"abc");
         let link = tmp.0.join("link.txt");
         #[cfg(windows)]
@@ -581,7 +690,7 @@ mod tests {
         assert_eq!(updates.len(), 4, "{updates:?}");
         assert!(updates[0].contains("count: 2, total_bytes: 3"));
         assert!(updates[1].contains("index: 0") && updates[1].contains("ba7816bf"));
-        assert!(updates[2].contains("index: 1") && updates[2].contains("could not be read"));
+        assert!(updates[2].contains("index: 1") && updates[2].contains("was not found"));
         assert_eq!(updates[3], "Done");
 
         let mut updates = Vec::new();
@@ -589,6 +698,62 @@ mod tests {
             updates.push(format!("{update:?}"))
         });
         assert_eq!(updates.last().map(String::as_str), Some("Cancelled"));
+    }
+
+    #[test]
+    fn a_checksum_file_lists_files_next_to_it_and_missing_ones_are_reported() {
+        let tmp = TempDir::new("list");
+        tmp.file("abc.txt", b"abc");
+        let abc = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+        let list = tmp.file(
+            "SHA256SUMS",
+            format!(
+                "{}  abc.txt
+{abc} *sub/gone.txt
+not a line
+",
+                abc.to_uppercase()
+            )
+            .as_bytes(),
+        );
+        let (paths, names, expected, unreadable) = list_from(&list).unwrap();
+        assert_eq!(
+            paths,
+            [tmp.0.join("abc.txt"), tmp.0.join("sub").join("gone.txt")]
+        );
+        assert_eq!(names, ["abc.txt", "sub/gone.txt"]);
+        assert_eq!(expected, [abc, abc]);
+        assert_eq!(unreadable, 1);
+        assert_eq!(hash(&paths[0]).unwrap(), abc);
+        assert_eq!(hash(&paths[1]), Err(HashError::Missing));
+    }
+
+    #[test]
+    fn files_that_are_not_checksum_files_are_refused() {
+        let tmp = TempDir::new("notlist");
+        let text = tmp.file(
+            "notes.txt",
+            b"just some notes
+",
+        );
+        assert_eq!(
+            list_from(&text).unwrap_err(),
+            "No SHA-256 checksums were found in this file."
+        );
+        let binary = tmp.file("photo.jpg", &[0xff, 0xd8, 0xff, 0xe0, 0x80]);
+        assert!(
+            list_from(&binary)
+                .unwrap_err()
+                .contains("not plain UTF-8 text")
+        );
+        assert_eq!(
+            list_from(&tmp.0).unwrap_err(),
+            HashError::NotAFile.message()
+        );
+        assert_eq!(
+            list_from(&tmp.0.join("gone.sha256")).unwrap_err(),
+            HashError::Missing.message()
+        );
     }
 
     #[test]
