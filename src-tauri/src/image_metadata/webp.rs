@@ -1,4 +1,4 @@
-//! Reads what a WebP's metadata says.
+//! Reads what a WebP's metadata says, and removes it ([`remove::remove`]).
 //!
 //! A WebP is a RIFF file: a header with its size, then chunks, each with a four-character
 //! name, a size and data padded to an even length. [`parse`] splits a file into them and
@@ -10,6 +10,8 @@ use std::ops::Range;
 use super::jpeg::{self, MAX_EMBEDDED_EXIF};
 use super::png::exif_data;
 use super::{Found, Unreadable};
+
+pub mod remove;
 
 /// What a chunk holds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -46,6 +48,11 @@ pub(crate) struct Webp {
     pub chunks: Vec<Chunk>,
     pub trailing: Range<usize>,
 }
+
+/// The flag in VP8X that says the file holds EXIF.
+pub(crate) const EXIF_FLAG: u8 = 0x08;
+/// The flag in VP8X that says the file holds XMP.
+pub(crate) const XMP_FLAG: u8 = 0x04;
 
 /// The size of the header at the start of an ANMF chunk's data, before its frame's chunks.
 pub(crate) const FRAME_HEADER: usize = 16;
@@ -227,8 +234,6 @@ pub(crate) mod tests {
 
     pub(crate) const PLACE: &str = "<exif:GPSLatitude>41,12.34N</exif:GPSLatitude>";
     pub(crate) const ICC_FLAG: u8 = 0x20;
-    pub(crate) const EXIF_FLAG: u8 = 0x08;
-    pub(crate) const XMP_FLAG: u8 = 0x04;
     pub(crate) const ANIMATION_FLAG: u8 = 0x02;
 
     /// A small lossless WebP as an encoder writes it: one VP8L chunk, nothing personal.
