@@ -27,7 +27,8 @@ pub enum Preset {
     M4aSmall,
     /// Uncompressed 16-bit WAV, at the source's sample rate and channels.
     Wav,
-    /// Lossless FLAC, at the source's sample rate and channels.
+    /// FLAC, at the source's sample rate and channels. Lossless up to 24 bits a sample;
+    /// deeper samples (32-bit or floating point) are stored at 24 bits.
     Flac,
 }
 
@@ -174,7 +175,9 @@ pub fn encode_args(preset: Preset) -> &'static [&'static str] {
         Preset::M4aCopy => &["-c:a", "copy", "-f", "ipod"],
         Preset::Mp3Small => &["-c:a", "libmp3lame", "-q:a", "6", "-f", "mp3"],
         Preset::M4aSmall => &["-c:a", "aac", "-b:a", "128k", "-f", "ipod"],
-        Preset::Wav => &["-c:a", "pcm_s16le", "-f", "wav"],
+        // RF64 once the file passes 4 GiB, where a plain RIFF header can no longer hold
+        // its size; smaller files stay ordinary WAV.
+        Preset::Wav => &["-c:a", "pcm_s16le", "-rf64", "auto", "-f", "wav"],
         Preset::Flac => &["-c:a", "flac", "-f", "flac"],
     }
 }
@@ -508,7 +511,10 @@ mod tests {
         );
         assert_eq!(Preset::M4aSmall.extension(), "m4a");
         // WAV and FLAC keep the source's rate and channels; WAV is always 16-bit.
-        assert_eq!(codec(Preset::Wav), ["-c:a", "pcm_s16le", "-f", "wav"]);
+        assert_eq!(
+            codec(Preset::Wav),
+            ["-c:a", "pcm_s16le", "-rf64", "auto", "-f", "wav"]
+        );
         assert_eq!(codec(Preset::Flac), ["-c:a", "flac", "-f", "flac"]);
         assert_eq!(Preset::Wav.extension(), "wav");
         assert_eq!(Preset::Flac.extension(), "flac");

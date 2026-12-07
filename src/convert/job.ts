@@ -83,7 +83,7 @@ export const PRESETS: { value: AudioPreset; label: string; hint: string }[] = [
     hint: 'Re-encoded to AAC at a fixed 128 kbit/s.',
   },
   { value: 'wav', label: 'WAV', hint: 'Uncompressed 16-bit audio for editing. Large files.' },
-  { value: 'flac', label: 'FLAC', hint: 'Lossless: keeps the sound exactly as decoded. Larger than MP3 or M4A.' },
+  { value: 'flac', label: 'FLAC', hint: 'Lossless up to 24-bit audio; deeper audio is kept at 24 bits. Larger than MP3 or M4A.' },
 ];
 
 export const IMAGE_FORMATS: { value: ImageFormat; label: string; hint: string }[] = [
