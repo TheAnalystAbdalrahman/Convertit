@@ -3,13 +3,15 @@
 //! Chosen paths stay in Rust; the page gets names, progress and hex digests. Files are read
 //! as a stream, so a large file never sits in memory, and a run can be stopped between
 //! chunks. Links are never followed, and OneDrive files that are only online are skipped
-//! before they are opened, so a checksum never downloads them.
+//! before they are opened, so a checksum never downloads them. While a file is read, other
+//! programs may read it but not write, rename or delete it, so a checksum is never taken of
+//! a mix of two versions.
 
 use std::fs::{self, File, Metadata};
 use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use sha2::{Digest, Sha256};
@@ -34,6 +36,10 @@ pub enum HashError {
     OnlineOnly,
     /// A link, folder or anything else that is not a plain file.
     NotAFile,
+    /// Now reached through a linked folder, or no longer on a local drive.
+    Linked,
+    /// Another program has the file open for writing.
+    InUse,
     /// The file's size or modification time changed while it was read.
     Changed,
     Unreadable,
@@ -47,6 +53,10 @@ impl HashError {
                 "This file is only in OneDrive online. It was skipped so it isn't downloaded."
             }
             Self::NotAFile => "This is no longer a plain file, so it was skipped.",
+            Self::Linked => {
+                "This file is now reached through a link or is no longer on a local drive, so it was skipped."
+            }
+            Self::InUse => "Another program is changing this file. Close it and try again.",
             Self::Changed => "The file changed while it was read. Try again once it has settled.",
             Self::Unreadable => "The file could not be read.",
         }
@@ -72,17 +82,47 @@ fn online_only(_meta: &Metadata) -> bool {
     false
 }
 
-/// Opens `path` itself, never a link's target, for reading.
-fn open_plain(path: &Path) -> std::io::Result<File> {
+/// Opens `path` itself, never a link's target, for reading. Others may keep reading it,
+/// but nobody can write, rename or delete it until the handle closes; a file another program
+/// already has open for writing fails with [`HashError::InUse`].
+fn open_plain(path: &Path) -> Result<File, HashError> {
     let mut options = fs::OpenOptions::new();
     options.read(true);
     #[cfg(windows)]
     {
         use std::os::windows::fs::OpenOptionsExt;
-        // FILE_FLAG_OPEN_REPARSE_POINT: a link opened here is the link, which is rejected below.
-        options.custom_flags(0x0020_0000);
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ,
+        };
+        // A link opened here is the link itself, which is rejected below.
+        options
+            .share_mode(FILE_SHARE_READ)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
     }
-    options.open(path)
+    // ERROR_SHARING_VIOLATION
+    options
+        .open(path)
+        .map_err(|error| match error.raw_os_error() {
+            Some(32) => HashError::InUse,
+            _ => HashError::Unreadable,
+        })
+}
+
+/// Checks the path again as the picker did: on a local drive, below no linked folder. A
+/// folder may have been swapped for a junction since the files were chosen.
+fn still_local(path: &Path) -> Result<(), HashError> {
+    let checked =
+        inputs::classify_any_file(&[path.to_path_buf()]).map_err(|_| HashError::Unreadable)?;
+    let skipped = &checked.skipped;
+    if !checked.paths.is_empty() {
+        Ok(())
+    } else if skipped.links > 0 || skipped.not_local > 0 {
+        Err(HashError::Linked)
+    } else if skipped.folders > 0 {
+        Err(HashError::NotAFile)
+    } else {
+        Err(HashError::Unreadable)
+    }
 }
 
 fn same_version(before: &Metadata, after: &Metadata) -> bool {
@@ -90,12 +130,13 @@ fn same_version(before: &Metadata, after: &Metadata) -> bool {
 }
 
 /// The SHA-256 of `path` as lowercase hex, read in chunks. `progress` gets the bytes read
-/// so far after each chunk. Checks `cancel` before every chunk.
+/// so far after each chunk. Asks `cancelled` before every chunk.
 pub fn sha256_file(
     path: &Path,
-    cancel: &AtomicBool,
+    cancelled: &dyn Fn() -> bool,
     progress: &mut dyn FnMut(u64),
 ) -> Result<String, HashError> {
+    still_local(path)?;
     let before = fs::symlink_metadata(path).map_err(|_| HashError::Unreadable)?;
     if !before.is_file() {
         return Err(HashError::NotAFile);
@@ -103,7 +144,7 @@ pub fn sha256_file(
     if online_only(&before) {
         return Err(HashError::OnlineOnly);
     }
-    let mut file = open_plain(path).map_err(|_| HashError::Unreadable)?;
+    let mut file = open_plain(path)?;
     // The handle's own view, in case the path was replaced after the first look.
     let opened = file.metadata().map_err(|_| HashError::Unreadable)?;
     if !opened.is_file() {
@@ -119,7 +160,7 @@ pub fn sha256_file(
     let mut buffer = vec![0; CHUNK];
     let mut read = 0u64;
     loop {
-        if cancel.load(Ordering::Relaxed) {
+        if cancelled() {
             return Err(HashError::Cancelled);
         }
         let count = match file.read(&mut buffer) {
@@ -149,8 +190,19 @@ pub struct ChecksumState {
     /// The paths and their version, bumped whenever they change.
     selection: Mutex<(Vec<PathBuf>, u64)>,
     picking: AtomicBool,
+    /// Set, and read, only while `selection` is locked, so a new choice of files never
+    /// overlaps a calculation of the old one.
     running: AtomicBool,
-    cancel: AtomicBool,
+    /// The page's ID of the run to stop. The page sends it with the calculation, so a Stop
+    /// that arrives before the calculation has started still stops it.
+    cancel_run: AtomicU64,
+}
+
+impl ChecksumState {
+    /// Whether the page asked to stop `run`. Zero is never a run.
+    fn stopped(&self, run: u64) -> bool {
+        run != 0 && self.cancel_run.load(Ordering::Acquire) == run
+    }
 }
 
 /// Clears a flag however the command ends.
@@ -256,14 +308,14 @@ pub async fn choose_checksum_files(
             |summary| format!("No files could be checked. {summary}."),
         ));
     }
-    if state.running.load(Ordering::Acquire) {
-        return Err(RUNNING.into());
-    }
     let names = inputs::display_names(&accepted.paths);
     let mut selection = state
         .selection
         .lock()
         .map_err(|_| "The selection could not be updated.")?;
+    if state.running.load(Ordering::Acquire) {
+        return Err(RUNNING.into());
+    }
     let version = selection.1.wrapping_add(1);
     *selection = (accepted.paths, version);
     Ok(ChecksumPick::Chosen {
@@ -274,11 +326,13 @@ pub async fn choose_checksum_files(
 }
 
 /// Calculates the SHA-256 of each file in selection `version`, one at a time, off the event
-/// loop. Results go to `channel` as they arrive; [`cancel_checksums`] stops the run.
+/// loop. Results go to `channel` as they arrive; [`cancel_checksums`] with the same nonzero
+/// `run` stops it.
 #[tauri::command]
 pub async fn compute_checksums(
     window: tauri::WebviewWindow,
     version: u64,
+    run: u64,
     channel: Channel<ChecksumUpdate>,
 ) -> Result<(), String> {
     if window.label() != MAIN_WINDOW {
@@ -287,9 +341,7 @@ pub async fn compute_checksums(
     let app = window.app_handle().clone();
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<ChecksumState>();
-        let _running = claim(&state.running).ok_or(RUNNING)?;
-        state.cancel.store(false, Ordering::Release);
-        let paths = {
+        let (paths, _running) = {
             let selection = state
                 .selection
                 .lock()
@@ -297,9 +349,11 @@ pub async fn compute_checksums(
             if selection.1 != version {
                 return Err("The chosen files changed. Calculate again.");
             }
-            selection.0.clone()
+            let running = claim(&state.running).ok_or(RUNNING)?;
+            (selection.0.clone(), running)
         };
-        run(&paths, &state.cancel, &mut |update| {
+        let cancelled = || state.stopped(run);
+        hash_all(&paths, &cancelled, &mut |update| {
             let _ = channel.send(update);
         });
         Ok(())
@@ -309,13 +363,14 @@ pub async fn compute_checksums(
     .map_err(str::to_string)
 }
 
-/// Hashes `paths` in order and reports each step to `send`.
-fn run(paths: &[PathBuf], cancel: &AtomicBool, send: &mut dyn FnMut(ChecksumUpdate)) {
-    let total_bytes = paths
+/// Hashes `paths` in order and reports each step to `send`. Progress counts each file at
+/// the size it had when the run started, so it never moves back or passes the total.
+fn hash_all(paths: &[PathBuf], cancelled: &dyn Fn() -> bool, send: &mut dyn FnMut(ChecksumUpdate)) {
+    let sizes: Vec<u64> = paths
         .iter()
-        .filter_map(|path| fs::symlink_metadata(path).ok())
-        .map(|meta| meta.len())
-        .sum();
+        .map(|path| fs::symlink_metadata(path).map_or(0, |meta| meta.len()))
+        .collect();
+    let total_bytes = sizes.iter().sum();
     send(ChecksumUpdate::Started {
         count: paths.len(),
         total_bytes,
@@ -323,12 +378,12 @@ fn run(paths: &[PathBuf], cancel: &AtomicBool, send: &mut dyn FnMut(ChecksumUpda
     let mut done = 0u64;
     let mut last = Instant::now();
     for (index, path) in paths.iter().enumerate() {
-        let result = sha256_file(path, cancel, &mut |read| {
+        let result = sha256_file(path, cancelled, &mut |read| {
             if last.elapsed() >= PROGRESS_EVERY {
                 last = Instant::now();
                 send(ChecksumUpdate::Progress {
                     index,
-                    done_bytes: done + read,
+                    done_bytes: done + read.min(sizes[index]),
                 });
             }
         });
@@ -336,7 +391,7 @@ fn run(paths: &[PathBuf], cancel: &AtomicBool, send: &mut dyn FnMut(ChecksumUpda
             send(ChecksumUpdate::Cancelled);
             return;
         }
-        done += fs::symlink_metadata(path).map_or(0, |meta| meta.len());
+        done += sizes[index];
         let (sha256, error) = match result {
             Ok(digest) => (Some(digest), None),
             Err(error) => (None, Some(error.message().to_string())),
@@ -350,10 +405,10 @@ fn run(paths: &[PathBuf], cancel: &AtomicBool, send: &mut dyn FnMut(ChecksumUpda
     send(ChecksumUpdate::Done);
 }
 
-/// Stops a running calculation after its current chunk.
+/// Stops calculation `run` after its current chunk, or as soon as it starts.
 #[tauri::command]
-pub fn cancel_checksums(state: tauri::State<'_, ChecksumState>) {
-    state.cancel.store(true, Ordering::Release);
+pub fn cancel_checksums(run: u64, state: tauri::State<'_, ChecksumState>) {
+    state.cancel_run.store(run, Ordering::Release);
 }
 
 #[cfg(test)]
@@ -391,7 +446,7 @@ mod tests {
     }
 
     fn hash(path: &Path) -> Result<String, HashError> {
-        sha256_file(path, &AtomicBool::new(false), &mut |_| {})
+        sha256_file(path, &|| false, &mut |_| {})
     }
 
     #[test]
@@ -413,7 +468,7 @@ mod tests {
         let content: Vec<u8> = (0..CHUNK * 3 + 17).map(|n| (n % 251) as u8).collect();
         let path = tmp.file("big.bin", &content);
         let mut seen = Vec::new();
-        let digest = sha256_file(&path, &AtomicBool::new(false), &mut |read| seen.push(read));
+        let digest = sha256_file(&path, &|| false, &mut |read| seen.push(read));
         assert_eq!(digest.unwrap(), hex(&Sha256::digest(&content)));
         assert_eq!(seen.len(), 4);
         assert!(seen.windows(2).all(|pair| pair[0] < pair[1]));
@@ -426,7 +481,7 @@ mod tests {
         let path = tmp.file("big.bin", &vec![7; CHUNK * 3]);
         let cancel = AtomicBool::new(false);
         let mut chunks = 0;
-        let result = sha256_file(&path, &cancel, &mut |_| {
+        let result = sha256_file(&path, &|| cancel.load(Ordering::Relaxed), &mut |_| {
             chunks += 1;
             cancel.store(true, Ordering::Relaxed);
         });
@@ -434,19 +489,24 @@ mod tests {
         assert_eq!(chunks, 1);
     }
 
+    #[cfg(windows)]
     #[test]
-    fn a_file_that_grows_while_read_is_reported() {
-        let tmp = TempDir::new("grow");
+    fn nobody_can_write_while_a_file_is_read_and_open_writers_are_reported() {
+        let tmp = TempDir::new("share");
         let path = tmp.file("log.txt", &vec![1; CHUNK * 2]);
-        let mut appended = false;
-        let result = sha256_file(&path, &AtomicBool::new(false), &mut |_| {
-            if !appended {
-                appended = true;
-                let mut file = fs::OpenOptions::new().append(true).open(&path).unwrap();
-                std::io::Write::write_all(&mut file, b"more").unwrap();
+        let mut tried = false;
+        let digest = sha256_file(&path, &|| false, &mut |_| {
+            if !tried {
+                tried = true;
+                let writer = fs::OpenOptions::new().append(true).open(&path);
+                assert!(writer.is_err(), "a writer opened during the read");
+                assert!(fs::rename(&path, tmp.0.join("moved.txt")).is_err());
             }
         });
-        assert_eq!(result, Err(HashError::Changed));
+        assert_eq!(digest.unwrap(), hex(&Sha256::digest(vec![1; CHUNK * 2])));
+
+        let _writer = fs::OpenOptions::new().append(true).open(&path).unwrap();
+        assert_eq!(hash(&path), Err(HashError::InUse));
     }
 
     #[test]
@@ -462,8 +522,28 @@ mod tests {
         let linked = std::os::unix::fs::symlink(&target, &link);
         // Creating links may need Developer Mode on Windows; skip that part without it.
         if linked.is_ok() {
-            assert_eq!(hash(&link), Err(HashError::NotAFile));
+            assert_eq!(hash(&link), Err(HashError::Linked));
         }
+    }
+
+    /// A folder swapped for a junction after the files were chosen is not followed.
+    #[cfg(windows)]
+    #[test]
+    fn a_folder_replaced_by_a_junction_is_not_followed() {
+        let tmp = TempDir::new("junction");
+        let elsewhere = tmp.0.join("elsewhere");
+        fs::create_dir(&elsewhere).unwrap();
+        fs::write(elsewhere.join("file.bin"), b"abc").unwrap();
+        let chosen = tmp.0.join("chosen").join("file.bin");
+        // Junctions need no special rights, unlike symbolic links.
+        let made = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(tmp.0.join("chosen"))
+            .arg(&elsewhere)
+            .output()
+            .unwrap();
+        assert!(made.status.success(), "mklink /J failed");
+        assert_eq!(hash(&chosen), Err(HashError::Linked));
     }
 
     #[test]
@@ -482,11 +562,9 @@ mod tests {
         let one = tmp.file("one.txt", b"abc");
         let missing = tmp.0.join("missing.txt");
         let mut updates = Vec::new();
-        run(
-            &[one.clone(), missing],
-            &AtomicBool::new(false),
-            &mut |update| updates.push(format!("{update:?}")),
-        );
+        hash_all(&[one.clone(), missing], &|| false, &mut |update| {
+            updates.push(format!("{update:?}"))
+        });
         assert_eq!(updates.len(), 4);
         assert!(updates[0].contains("count: 2, total_bytes: 3"));
         assert!(updates[1].contains("index: 0") && updates[1].contains("ba7816bf"));
@@ -494,9 +572,18 @@ mod tests {
         assert_eq!(updates[3], "Done");
 
         let mut updates = Vec::new();
-        run(&[one], &AtomicBool::new(true), &mut |update| {
+        hash_all(&[one], &|| true, &mut |update| {
             updates.push(format!("{update:?}"))
         });
         assert_eq!(updates.last().map(String::as_str), Some("Cancelled"));
+    }
+
+    #[test]
+    fn a_stop_for_another_run_is_ignored_and_a_stop_before_the_start_counts() {
+        let state = ChecksumState::default();
+        state.cancel_run.store(7, Ordering::Release);
+        assert!(state.stopped(7));
+        assert!(!state.stopped(8));
+        assert!(!state.stopped(0));
     }
 }
