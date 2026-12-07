@@ -1,5 +1,5 @@
 import { Channel, invoke, isTauri } from '@tauri-apps/api/core';
-import { StrictMode, useCallback, useEffect, useRef, useState } from 'react';
+import { StrictMode, useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { flushSync } from 'react-dom';
 import { createRoot } from 'react-dom/client';
 import { ChecksumsPanel } from './checksums/ChecksumsPanel';
@@ -21,7 +21,17 @@ import { PagesPanel } from './pages/PagesPanel';
 import { SplitPanel } from './split/SplitPanel';
 import { TagsPanel } from './tags/TagsPanel';
 import { StatusLine } from './StatusLine';
-import { type Message, say, useI18n } from './i18n/i18n';
+import {
+  I18nProvider,
+  languageName,
+  type Locale,
+  LOCALES,
+  type Message,
+  pickLocale,
+  say,
+  textDirection,
+  useI18n,
+} from './i18n/i18n';
 import './styles.css';
 
 interface AppInfo {
@@ -352,7 +362,7 @@ function InputPicker({
   );
 }
 
-function App() {
+function App({ locale, onLocale }: { locale: Locale; onLocale: (locale: Locale) => void }) {
   const { t } = useI18n();
   const desktop = isTauri();
   const [checking, setChecking] = useState(false);
@@ -503,6 +513,16 @@ function App() {
             {t('shell.checkConnection')}
           </button>
         </section>
+        <label className="field language">
+          <span>{t('shell.language')}</span>
+          <select value={locale} onChange={(event) => onLocale(event.target.value as Locale)}>
+            {LOCALES.map((option) => (
+              <option key={option} value={option} lang={option}>
+                {languageName(option)}
+              </option>
+            ))}
+          </select>
+        </label>
       </header>
 
       {/* A landmark, so screen reader users can jump to the tools. */}
@@ -565,8 +585,45 @@ for (const type of ['dragover', 'drop'] as const) {
 const root = document.getElementById('root');
 if (!root) throw new Error('Missing app root');
 
+/** Where the chosen language is kept, in the WebView's own storage. */
+const LANGUAGE_KEY = 'convertit.language';
+
+/** The language chosen before, else the first of Windows' languages Convertit has. */
+function startingLocale(): Locale {
+  let saved: string | null = null;
+  try {
+    saved = localStorage.getItem(LANGUAGE_KEY);
+  } catch {
+    // No storage: use Windows' languages.
+  }
+  return LOCALES.find((locale) => locale === saved) ?? pickLocale(navigator.languages);
+}
+
+/** The app in the chosen language, which can change at any time without a restart. */
+function Root() {
+  const [locale, setLocale] = useState<Locale>(startingLocale);
+  // Before paint, so the page never shows one language laid out the other way.
+  useLayoutEffect(() => {
+    document.documentElement.lang = locale;
+    document.documentElement.dir = textDirection(locale);
+  }, [locale]);
+  const choose = useCallback((next: Locale) => {
+    setLocale(next);
+    try {
+      localStorage.setItem(LANGUAGE_KEY, next);
+    } catch {
+      // Not kept for next time, but this session still changes.
+    }
+  }, []);
+  return (
+    <I18nProvider locale={locale}>
+      <App locale={locale} onLocale={choose} />
+    </I18nProvider>
+  );
+}
+
 createRoot(root).render(
   <StrictMode>
-    <App />
+    <Root />
   </StrictMode>,
 );

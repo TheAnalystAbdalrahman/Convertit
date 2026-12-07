@@ -733,6 +733,9 @@ export const en = {
     saveFailed: 'The tagged copies could not be saved.',
   },
   shell: {
+    language: 'Language',
+    /** This language's name, in this language. */
+    languageName: 'English',
     tools: 'Tools',
     tool: {
       convert: 'Convert',

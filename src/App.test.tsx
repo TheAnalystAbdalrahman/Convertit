@@ -30,5 +30,33 @@ test('the whole window, in each tool, has nothing axe-core finds wrong, landmark
     assert.equal(tool.getAttribute('aria-pressed'), 'true');
     assert.deepEqual(await axeProblems(document.body, { window: true }), [], tool.textContent!);
   }
-  // One axe pass per tool over the whole window takes several seconds when every test file runs at once.
-}, 20_000);
+  assert.strictEqual(document.documentElement.lang, 'en');
+  assert.strictEqual(document.documentElement.dir, 'ltr');
+
+  // Arabic, chosen while the app runs: the page turns right to left, and axe still finds nothing.
+  const language = document.querySelector<HTMLSelectElement>('.language select')!;
+  await act(async () => {
+    language.value = 'ar';
+    language.dispatchEvent(new Event('change', { bubbles: true }));
+  });
+  assert.strictEqual(document.documentElement.lang, 'ar');
+  assert.strictEqual(document.documentElement.dir, 'rtl');
+  assert.strictEqual(localStorage.getItem('convertit.language'), 'ar');
+  assert.deepEqual(
+    tools.map((tool) => tool.textContent),
+    ['تحويل', 'ضغط', 'دمج', 'تقسيم', 'الصفحات', 'البيانات الوصفية', 'إعادة تسمية', 'قيم التحقق', 'الوسوم', 'النسخ المكررة'],
+  );
+  for (const tool of tools) {
+    await act(async () => tool.click());
+    assert.deepEqual(await axeProblems(document.body, { window: true }), [], `ar: ${tool.textContent}`);
+  }
+  // Each language is offered in its own name.
+  assert.deepEqual(
+    [...language.options].map((option) => [option.value, option.lang, option.textContent]),
+    [
+      ['en', 'en', 'English'],
+      ['ar', 'ar', 'العربية'],
+    ],
+  );
+  // Two axe passes per tool over the whole window take several seconds when every test file runs at once.
+}, 40_000);

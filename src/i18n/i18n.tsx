@@ -5,6 +5,7 @@
  * the build first.
  */
 import { createContext, useContext, useMemo, type ReactNode } from 'react';
+import { ar } from './ar';
 import { en } from './en';
 
 /** A message's forms by `Intl.PluralRules` category. */
@@ -64,9 +65,22 @@ export interface I18n {
 }
 
 /** The languages Convertit has catalogues for, the first being the default. */
-const CATALOGUES = { en } as const satisfies Record<string, Catalogue>;
+const CATALOGUES = { en, ar } as const satisfies Record<string, Catalogue>;
 export type Locale = keyof typeof CATALOGUES;
 export const LOCALES = Object.keys(CATALOGUES) as Locale[];
+
+/** The languages written right to left. */
+const RIGHT_TO_LEFT: ReadonlySet<Locale> = new Set(['ar']);
+
+/** Which way `locale` is written, for the page's `dir`. */
+export function textDirection(locale: Locale): 'ltr' | 'rtl' {
+  return RIGHT_TO_LEFT.has(locale) ? 'rtl' : 'ltr';
+}
+
+/** `locale`'s name in its own language, such as العربية, so a reader finds their own. */
+export function languageName(locale: Locale): string {
+  return CATALOGUES[locale].shell.languageName;
+}
 
 /** The first of `wanted`, such as `navigator.languages`, that Convertit has, else English. */
 export function pickLocale(wanted: readonly string[]): Locale {
