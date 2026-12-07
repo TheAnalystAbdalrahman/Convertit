@@ -46,6 +46,8 @@ beforeEach(() => {
           unreadableLines: 2,
           version: 4,
         };
+      case 'export_checksums':
+        return { kind: 'saved', count: 2, name: 'SHA256SUMS.txt' };
       case 'compute_checksums':
         return new Promise<void>((resolve) => {
           finishRun = resolve;
@@ -173,6 +175,34 @@ test('a checksum file lists the files to check, and each is compared with its ow
   // Choosing files again goes back to comparing with the pasted checksum.
   await click('Choose files');
   assert.isFalse(input().disabled);
+});
+
+test('the checksums found can be saved as a checksum list once the run is over', async () => {
+  await chooseAndCalculate();
+  emit({ kind: 'started', count: 3, totalBytes: 3 }, { kind: 'file', index: 0, sha256: ABC, error: null });
+  assert.isUndefined(button('Save checksum list'));
+  emit(
+    { kind: 'file', index: 1, sha256: EMPTY, error: null },
+    { kind: 'file', index: 2, sha256: null, error: 'The file could not be read.' },
+    { kind: 'done' },
+  );
+  await act(async () => finishRun());
+
+  await click('Save checksum list');
+  assert.deepEqual(invoke.mock.calls.at(-1), ['export_checksums', { version: 3 }]);
+  assert.include(statuses(), 'Saved the checksums of 2 files in SHA256SUMS.txt.');
+
+  invoke.mockResolvedValueOnce({ kind: 'cancelled' });
+  await click('Save checksum list');
+  assert.include(statuses(), 'Dialog cancelled. Nothing was saved.');
+
+  invoke.mockRejectedValueOnce("Choose another name: the checksum list can't replace a file being checked.");
+  await click('Save checksum list');
+  assert.include(statuses(), "Choose another name: the checksum list can't replace a file being checked.");
+
+  // A new calculation clears the old message.
+  await click('Calculate checksums');
+  assert.notInclude(statuses(), "Choose another name: the checksum list can't replace a file being checked.");
 });
 
 test('Stop asks Rust to stop this run, and says how far it got', async () => {

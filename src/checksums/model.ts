@@ -9,6 +9,9 @@ export type ChecksumUpdate =
   | { kind: 'done' }
   | { kind: 'cancelled' };
 
+/** What Save checksum list did. */
+export type ExportOutcome = { kind: 'saved'; count: number; name: string } | { kind: 'cancelled' };
+
 export type ChecksumPick =
   | { kind: 'chosen'; names: string[]; skipped: string | null; version: number }
   /** The files a checksum file lists, each with the SHA-256 it should have. */

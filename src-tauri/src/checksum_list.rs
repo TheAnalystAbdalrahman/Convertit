@@ -149,6 +149,36 @@ pub fn read(file: impl Read) -> Result<Parsed, String> {
     Ok(parse(&text))
 }
 
+/// How a checksum file names `path`: relative to `folder` when inside it, else in full,
+/// with `/` between folders either way.
+fn listed_name(folder: &Path, path: &Path) -> String {
+    let shown = path.strip_prefix(folder).unwrap_or(path);
+    shown.to_string_lossy().replace('\\', "/")
+}
+
+/// The text of a checksum file saved in `folder`, in the `sha256sum` form that [`parse`]
+/// and other tools read: `<hash>  name`, one file per line.
+pub fn list_text<'a>(
+    folder: &Path,
+    files: impl IntoIterator<Item = (&'a Path, &'a str)>,
+) -> String {
+    let mut text = String::new();
+    for (path, sha256) in files {
+        let name = listed_name(folder, path);
+        // `sha256sum` marks a name holding a backslash or line break, and escapes those.
+        if name.contains(['\\', '\n', '\r']) {
+            let escaped = name
+                .replace('\\', "\\\\")
+                .replace('\n', "\\n")
+                .replace('\r', "\\r");
+            text.push_str(&format!("\\{sha256}  {escaped}\n"));
+        } else {
+            text.push_str(&format!("{sha256}  {name}\n"));
+        }
+    }
+    text
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -229,6 +259,33 @@ mod tests {
         let parsed = parse(&text);
         assert_eq!(parsed.entries, [entry(ABC, "back\\slash\nline")]);
         assert_eq!(parsed.unreadable, 5);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_saved_list_names_files_next_to_it_and_reads_back_the_same() {
+        let folder = Path::new(r"C:\Downloads");
+        let files = [
+            (Path::new(r"C:\Downloads\abc.txt"), ABC),
+            (Path::new(r"C:\Downloads\sub\ü 音.iso"), EMPTY),
+            (Path::new(r"D:\elsewhere\b.bin"), ABC),
+        ];
+        let text = list_text(folder, files);
+        assert_eq!(
+            text,
+            format!("{ABC}  abc.txt\n{EMPTY}  sub/ü 音.iso\n{ABC}  D:/elsewhere/b.bin\n")
+        );
+        let parsed = parse(&text);
+        assert_eq!(parsed.unreadable, 0);
+        for ((path, sha256), entry) in files.iter().zip(&parsed.entries) {
+            assert_eq!(resolve(folder, &entry.name), *path);
+            assert_eq!(entry.sha256, *sha256);
+        }
+        // A line break in a name is escaped the way `sha256sum` does, and read back.
+        let odd = Path::new("C:\\Downloads\\two\nlines.txt");
+        let text = list_text(folder, [(odd, ABC)]);
+        assert_eq!(text, format!("\\{ABC}  two\\nlines.txt\n"));
+        assert_eq!(resolve(folder, &parse(&text).entries[0].name), odd);
     }
 
     #[cfg(windows)]

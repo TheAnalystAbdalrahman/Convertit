@@ -32,6 +32,7 @@
             "allow-open-checksum-list",
             "allow-compute-checksums",
             "allow-cancel-checksums",
+            "allow-export-checksums",
             "allow-inspect-inputs",
             "allow-start-conversion",
             "allow-retry-conversion",

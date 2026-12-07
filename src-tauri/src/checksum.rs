@@ -201,6 +201,9 @@ pub struct ChecksumState {
     /// The page's ID of the run to stop. The page sends it with the calculation, so a Stop
     /// that arrives before the calculation has started still stops it.
     cancel_run: AtomicU64,
+    /// The selection version of the latest calculation and the checksums it found so far,
+    /// for Save checksum list.
+    results: Mutex<(u64, Vec<Option<String>>)>,
 }
 
 impl ChecksumState {
@@ -470,8 +473,21 @@ pub async fn compute_checksums(
             let running = claim(&state.running).ok_or(RUNNING)?;
             (selection.0.clone(), running)
         };
+        if let Ok(mut results) = state.results.lock() {
+            *results = (version, vec![None; paths.len()]);
+        }
         let cancelled = || state.stopped(run);
         hash_all(&paths, &cancelled, &mut |update| {
+            if let ChecksumUpdate::File {
+                index,
+                sha256: Some(sha256),
+                ..
+            } = &update
+                && let Ok(mut results) = state.results.lock()
+                && let Some(slot) = results.1.get_mut(*index)
+            {
+                *slot = Some(sha256.clone());
+            }
             let _ = channel.send(update);
         });
         Ok(())
@@ -479,6 +495,134 @@ pub async fn compute_checksums(
     .await
     .map_err(|_| "The checksums could not be calculated.".to_string())?
     .map_err(str::to_string)
+}
+
+/// What Save checksum list did.
+#[derive(serde::Serialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum ExportOutcome {
+    /// `count` checksums were saved in the file called `name`.
+    Saved {
+        count: usize,
+        name: String,
+    },
+    Cancelled,
+}
+
+/// Saves the checksums the latest calculation of selection `version` found, as a checksum
+/// file in the `sha256sum` form, where the user chooses.
+#[tauri::command]
+pub async fn export_checksums(
+    window: tauri::WebviewWindow,
+    state: tauri::State<'_, ChecksumState>,
+    version: u64,
+) -> Result<ExportOutcome, String> {
+    if window.label() != MAIN_WINDOW {
+        return Err("Checksums are only available in the main window.".into());
+    }
+    let (paths, hashes) = {
+        if state.running.load(Ordering::Acquire) {
+            return Err(RUNNING.into());
+        }
+        let selection = state
+            .selection
+            .lock()
+            .map_err(|_| "The selection could not be read.")?;
+        let results = state
+            .results
+            .lock()
+            .map_err(|_| "The checksums could not be read.")?;
+        if selection.1 != version || results.0 != version {
+            return Err("The chosen files changed. Calculate again, then save.".into());
+        }
+        (selection.0.clone(), results.1.clone())
+    };
+    if hashes.iter().all(Option::is_none) {
+        return Err("There are no checksums to save yet.".into());
+    }
+    let _picking = claim(&state.picking).ok_or("The file dialog is already open.")?;
+    let parent = window.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let Some(picked) = parent
+            .dialog()
+            .file()
+            .set_parent(&parent)
+            .set_title("Save checksum list")
+            .set_file_name("SHA256SUMS.txt")
+            .add_filter("Checksum list (TXT, SHA256)", &["txt", "sha256"])
+            .blocking_save_file()
+        else {
+            return Ok(ExportOutcome::Cancelled);
+        };
+        let target = picked
+            .into_path()
+            .map_err(|_| NOT_LOCAL_EXPORT.to_string())?;
+        let count = export_to(&target, &paths, &hashes)?;
+        let name = inputs::display_names(std::slice::from_ref(&target)).remove(0);
+        Ok(ExportOutcome::Saved { count, name })
+    })
+    .await
+    .map_err(|_| "The file dialog could not be opened.".to_string())?
+}
+
+const NOT_LOCAL_EXPORT: &str = "Save the checksum list in a folder on a local drive.";
+
+/// Writes the checksums of `paths` that have one into a checksum file at `target`, and
+/// returns how many it lists. Never writes over a chosen file. The list is written to a
+/// new file next to `target` first and then takes its place, so a failure leaves any
+/// earlier file there as it was.
+fn export_to(target: &Path, paths: &[PathBuf], hashes: &[Option<String>]) -> Result<usize, String> {
+    let folder = target.parent().ok_or(NOT_LOCAL_EXPORT)?;
+    // The folder must be a plain folder on a local drive, reached through no link.
+    let checked =
+        inputs::classify_any_file(&[folder.to_path_buf()]).map_err(|_| NOT_LOCAL_EXPORT)?;
+    if checked.skipped.folders != 1 {
+        return Err(NOT_LOCAL_EXPORT.into());
+    }
+    let same = |path: &PathBuf| {
+        path.as_os_str()
+            .to_string_lossy()
+            .eq_ignore_ascii_case(&target.as_os_str().to_string_lossy())
+    };
+    if paths.iter().any(same) {
+        return Err(
+            "Choose another name: the checksum list can't replace a file being checked.".into(),
+        );
+    }
+    if let Ok(meta) = fs::symlink_metadata(target)
+        && !meta.is_file()
+    {
+        return Err("Choose another name: something other than a file has that name.".into());
+    }
+    let files: Vec<(&Path, &str)> = paths
+        .iter()
+        .zip(hashes)
+        .filter_map(|(path, hash)| Some((path.as_path(), hash.as_deref()?)))
+        .collect();
+    let text = checksum_list::list_text(folder, files.iter().copied());
+    let failed = "The checksum list could not be saved.";
+    let file_name = target
+        .file_name()
+        .ok_or(NOT_LOCAL_EXPORT)?
+        .to_string_lossy();
+    let temporary = folder.join(format!(".{file_name}.{}.convertit-tmp", std::process::id()));
+    // create_new: an existing file of that name is never adopted, nor removed below.
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temporary)
+        .map_err(|_| failed)?;
+    let written = std::io::Write::write_all(&mut file, text.as_bytes())
+        .and_then(|()| file.sync_all())
+        .and_then(|()| {
+            drop(file);
+            fs::rename(&temporary, target)
+        });
+    if written.is_err() {
+        let _ = fs::remove_file(&temporary);
+        return Err(failed.into());
+    }
+    Ok(files.len())
 }
 
 /// Hashes `paths` in order and reports each step to `send`. Progress counts each file at
@@ -758,6 +902,68 @@ not a line
                 .iter()
                 .any(|update| update.contains("not on a local drive"))
         );
+    }
+
+    #[test]
+    fn a_saved_list_holds_every_checksum_and_opens_again() {
+        let tmp = TempDir::new("export");
+        let abc = tmp.file("abc.txt", b"abc");
+        fs::create_dir(tmp.0.join("sub")).unwrap();
+        let empty = tmp.0.join("sub").join("empty.bin");
+        fs::write(&empty, b"").unwrap();
+        let gone = tmp.0.join("gone.txt");
+        let paths = [abc.clone(), gone, empty.clone()];
+        let hashes = [Some(hash(&abc).unwrap()), None, Some(hash(&empty).unwrap())];
+        let target = tmp.0.join("SHA256SUMS.txt");
+        // An older list of the same name is replaced.
+        fs::write(&target, b"old").unwrap();
+
+        assert_eq!(export_to(&target, &paths, &hashes), Ok(2));
+        let (listed, names, expected, unreadable) = list_from(&target).unwrap();
+        assert_eq!(listed, [abc, empty]);
+        assert_eq!(names, ["abc.txt", "sub/empty.bin"]);
+        assert_eq!(
+            expected,
+            [hashes[0].clone().unwrap(), hashes[2].clone().unwrap()]
+        );
+        assert_eq!(unreadable, 0);
+        // Only the list is left behind, no temporary file.
+        let mut entries: Vec<_> = fs::read_dir(&tmp.0)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        entries.sort();
+        assert_eq!(entries, ["SHA256SUMS.txt", "abc.txt", "sub"]);
+    }
+
+    #[test]
+    fn a_list_never_replaces_a_chosen_file_a_folder_or_a_file_it_did_not_create() {
+        let tmp = TempDir::new("export-refused");
+        let abc = tmp.file("abc.txt", b"abc");
+        let paths = [abc.clone()];
+        let hashes = [Some(hash(&abc).unwrap())];
+        let upper = tmp.0.join("ABC.TXT");
+        assert!(
+            export_to(&upper, &paths, &hashes)
+                .unwrap_err()
+                .contains("file being checked")
+        );
+        assert_eq!(fs::read(&abc).unwrap(), b"abc");
+
+        fs::create_dir(tmp.0.join("folder")).unwrap();
+        assert!(export_to(&tmp.0.join("folder"), &paths, &hashes).is_err());
+
+        // A file that happens to have the temporary name is left alone.
+        let target = tmp.0.join("list.txt");
+        let squatter = tmp
+            .0
+            .join(format!(".list.txt.{}.convertit-tmp", std::process::id()));
+        fs::write(&squatter, b"mine").unwrap();
+        assert!(export_to(&target, &paths, &hashes).is_err());
+        assert_eq!(fs::read(&squatter).unwrap(), b"mine");
+        assert!(!target.exists());
+
+        assert!(export_to(&tmp.0.join("gone").join("list.txt"), &paths, &hashes).is_err());
     }
 
     #[test]

@@ -1589,6 +1589,7 @@ fn main() -> Result<(), tauri::Error> {
             checksum::open_checksum_list,
             checksum::compute_checksums,
             checksum::cancel_checksums,
+            checksum::export_checksums,
             inspect_inputs,
             start_conversion,
             start_merge,
