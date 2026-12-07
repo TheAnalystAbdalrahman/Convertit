@@ -43,6 +43,7 @@ mod recycle;
 mod rename_apply;
 mod rename_preview;
 mod rename_session;
+mod tag_tool;
 
 const MAIN_WINDOW: &str = "main";
 const BUSY: &str = "Wait until the file dialog is closed and earlier files have been checked.";
@@ -1751,6 +1752,7 @@ fn main() -> Result<(), tauri::Error> {
         .manage(rename_session::RenameSelection::default())
         .manage(checksum::ChecksumState::default())
         .manage(duplicates::DuplicateState::default())
+        .manage(tag_tool::TagState::default())
         .manage(media_inspect::EngineCache::default())
         .manage(pdf_engine::PdfEngineCache::default())
         .manage(convert_job::ActiveJob::default())
@@ -1789,6 +1791,10 @@ fn main() -> Result<(), tauri::Error> {
             duplicates::scan_duplicates,
             duplicates::cancel_duplicates,
             duplicates::recycle_duplicates,
+            tag_tool::choose_tag_files,
+            tag_tool::choose_cover_image,
+            tag_tool::save_tagged_copies,
+            tag_tool::cancel_tagging,
             inspect_inputs,
             start_merge,
             retry_conversion,
