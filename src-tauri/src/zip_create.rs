@@ -1,0 +1,713 @@
+//! Packs chosen files and folders into a Zip archive (#135).
+//!
+//! [`plan`] lists what goes in before anything is written: each chosen file under its own
+//! name, and each chosen folder under its name with everything inside it, empty folders
+//! included. Symbolic links and junctions are left out and counted, never followed, so
+//! the archive holds only what is really inside the chosen folders. A OneDrive file that
+//! is only online is refused rather than downloaded. [`write`] then packs the
+//! plan with Deflate. Names are stored as UTF-8 with the zip's UTF-8 flag. A file of nearly
+//! 4 GB or more is stored as Zip64. Each entry's modification time is kept, in local time as
+//! zip tools expect.
+//!
+//! Files are only read. A file opened for packing is checked to be the plain file that was
+//! planned, so a file swapped for a link since is refused, and one whose length changed is
+//! reported instead of being packed half-written.
+
+// The zip job that uses this comes in the next step of #135.
+#![allow(dead_code)]
+
+use std::collections::HashSet;
+use std::fs::{self, File, Metadata};
+use std::io::{self, Read, Seek, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::SystemTime;
+
+use zip::write::SimpleFileOptions;
+use zip::{CompressionMethod, DateTime, ZipWriter};
+
+/// The most entries one archive may hold, so a huge folder tree is refused while it is
+/// listed rather than after it has filled the memory.
+const MAX_ENTRIES: usize = 1_000_000;
+/// How deep folders may nest inside a chosen folder.
+const MAX_DEPTH: usize = 128;
+/// Files at least this large are stored as Zip64. Deflate can make incompressible data a
+/// little larger, so this stays well below 4 GiB.
+const ZIP64_FROM: u64 = 0xF000_0000;
+const CHUNK: usize = 1024 * 1024;
+
+/// One thing to put in the archive.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Entry {
+    pub source: PathBuf,
+    /// Its name in the archive, with `/` between folders. A folder's ends in `/`.
+    pub name: String,
+    /// The planned length of a file, or `None` for a folder.
+    pub len: Option<u64>,
+    modified: Option<SystemTime>,
+}
+
+/// What an archive will hold.
+#[derive(Debug, Default)]
+pub struct Plan {
+    pub entries: Vec<Entry>,
+    /// The bytes of all the files together.
+    pub total: u64,
+    /// Links, junctions and anything else that is neither a file nor a folder, left out.
+    pub left_out: usize,
+}
+
+/// Why planning or packing stopped.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Stopped {
+    Cancelled,
+    Failed(String),
+}
+
+/// Lists what packing `sources` puts in an archive, or says why it cannot be packed.
+/// Setting `cancel` stops the listing at the next item.
+pub fn plan(sources: &[PathBuf], cancel: &AtomicBool) -> Result<Plan, Stopped> {
+    let mut walk = Walk {
+        plan: Plan::default(),
+        names: HashSet::new(),
+        cancel,
+    };
+    for source in sources {
+        let name = simple_name(source)?;
+        walk.add(source, name, 0)?;
+    }
+    if walk.plan.entries.is_empty() {
+        return Err(Stopped::Failed(
+            "There is nothing to zip: links and shortcuts to folders are left out.".into(),
+        ));
+    }
+    Ok(walk.plan)
+}
+
+/// The name a chosen item, or an item inside a chosen folder, has in the archive.
+fn simple_name(path: &Path) -> Result<String, Stopped> {
+    let name = path.file_name().ok_or_else(|| {
+        Stopped::Failed("A chosen item has no name, such as a whole drive.".into())
+    })?;
+    name.to_str().map(str::to_owned).ok_or_else(|| {
+        Stopped::Failed(format!(
+            "\"{}\" has a name that cannot be stored in a zip.",
+            name.to_string_lossy()
+        ))
+    })
+}
+
+fn too_many() -> Stopped {
+    Stopped::Failed(format!(
+        "There are more than {MAX_ENTRIES} files and folders to zip. Choose fewer."
+    ))
+}
+
+/// A plan being listed.
+struct Walk<'a> {
+    plan: Plan,
+    /// The names taken so far, as Windows compares them.
+    names: HashSet<String>,
+    cancel: &'a AtomicBool,
+}
+
+impl Walk<'_> {
+    fn add(&mut self, path: &Path, name: String, depth: usize) -> Result<(), Stopped> {
+        if self.cancel.load(Ordering::SeqCst) {
+            return Err(Stopped::Cancelled);
+        }
+        let shown = name.rsplit('/').next().unwrap_or(&name).to_owned();
+        let unreadable =
+            |error: io::Error| Stopped::Failed(format!("\"{shown}\" could not be read: {error}."));
+        let metadata = fs::symlink_metadata(path).map_err(unreadable)?;
+        if is_link(&metadata) || !(metadata.is_file() || metadata.is_dir()) {
+            self.plan.left_out += 1;
+            return Ok(());
+        }
+        if self.plan.entries.len() >= MAX_ENTRIES {
+            return Err(too_many());
+        }
+        let name = if metadata.is_dir() {
+            format!("{name}/")
+        } else {
+            name
+        };
+        // Windows treats names that differ only by case as the same, so an archive holding
+        // both could not be unpacked there; nor could one holding a file and a folder of
+        // the same name.
+        if !self.names.insert(name.trim_end_matches('/').to_lowercase()) {
+            return Err(Stopped::Failed(format!(
+                "Two chosen items would both be stored as \"{}\". Choose only one of them.",
+                name.trim_end_matches('/')
+            )));
+        }
+        let modified = metadata.modified().ok();
+        if metadata.is_file() {
+            if online_only(&metadata) {
+                return Err(only_online(&shown));
+            }
+            self.plan.total = self.plan.total.saturating_add(metadata.len());
+            self.plan.entries.push(Entry {
+                source: path.to_owned(),
+                name,
+                len: Some(metadata.len()),
+                modified,
+            });
+            return Ok(());
+        }
+        if depth >= MAX_DEPTH {
+            return Err(Stopped::Failed(format!(
+                "\"{shown}\" has folders nested more than {MAX_DEPTH} deep."
+            )));
+        }
+        self.plan.entries.push(Entry {
+            source: path.to_owned(),
+            name: name.clone(),
+            len: None,
+            modified,
+        });
+        let mut children = Vec::new();
+        for child in fs::read_dir(path).map_err(unreadable)? {
+            if self.cancel.load(Ordering::SeqCst) {
+                return Err(Stopped::Cancelled);
+            }
+            // A folder too full for the archive is refused before all its names are held.
+            if self.plan.entries.len() + children.len() >= MAX_ENTRIES {
+                return Err(too_many());
+            }
+            children.push(child.map_err(unreadable)?.path());
+        }
+        children.sort();
+        for child in children {
+            let child_name = format!("{name}{}", simple_name(&child)?);
+            self.add(&child, child_name, depth + 1)?;
+        }
+        Ok(())
+    }
+}
+
+/// A symbolic link or a junction. Other reparse points, such as OneDrive's files, hold
+/// their own data and are packed like any file or folder.
+fn is_link(metadata: &Metadata) -> bool {
+    metadata.file_type().is_symlink()
+}
+
+/// A OneDrive file whose data is not on this computer: reading it would download it.
+#[cfg(windows)]
+fn online_only(metadata: &Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    crate::checksum::is_online_only(metadata.file_attributes())
+}
+
+#[cfg(not(windows))]
+fn online_only(_metadata: &Metadata) -> bool {
+    false
+}
+
+fn only_online(shown: &str) -> Stopped {
+    Stopped::Failed(format!(
+        "\"{shown}\" is only in OneDrive online. Make it available on this device, then zip again."
+    ))
+}
+
+/// Opens a planned file without following a link that has taken its place.
+fn open(entry: &Entry) -> io::Result<File> {
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    options.open(&entry.source)
+}
+
+/// Packs `plan` into `out` and returns it once the archive is complete. `progress` hears
+/// the bytes of files packed so far. Setting `cancel` stops at the next chunk; `out` then
+/// holds an unfinished archive that the caller removes.
+pub fn write<W: Write + Seek>(
+    plan: &Plan,
+    out: W,
+    cancel: &AtomicBool,
+    progress: &mut dyn FnMut(u64),
+) -> Result<W, Stopped> {
+    let failed = |error: zip::result::ZipError| {
+        Stopped::Failed(format!("The zip could not be written: {error}."))
+    };
+    let mut zip = ZipWriter::new(out);
+    let mut done = 0u64;
+    let mut buffer = vec![0; CHUNK];
+    for entry in &plan.entries {
+        if cancel.load(Ordering::SeqCst) {
+            return Err(Stopped::Cancelled);
+        }
+        let options = SimpleFileOptions::default()
+            .last_modified_time(entry.modified.and_then(dos_time).unwrap_or_default());
+        let Some(len) = entry.len else {
+            zip.add_directory(entry.name.as_str(), options)
+                .map_err(failed)?;
+            continue;
+        };
+        let shown = entry.name.rsplit('/').next().unwrap_or(&entry.name);
+        let unreadable =
+            |error: io::Error| Stopped::Failed(format!("\"{shown}\" could not be read: {error}."));
+        let file = open(entry).map_err(unreadable)?;
+        let metadata = file.metadata().map_err(unreadable)?;
+        if is_link(&metadata) || !metadata.is_file() {
+            return Err(Stopped::Failed(format!(
+                "\"{shown}\" was replaced by a link or a folder before it was zipped."
+            )));
+        }
+        if online_only(&metadata) {
+            return Err(only_online(shown));
+        }
+        let options = options
+            .compression_method(CompressionMethod::Deflated)
+            .large_file(len >= ZIP64_FROM);
+        zip.start_file(entry.name.as_str(), options)
+            .map_err(failed)?;
+        // One byte more than planned is enough to tell that the file has grown.
+        let mut reader = file.take(len + 1);
+        let mut read = 0u64;
+        loop {
+            if cancel.load(Ordering::SeqCst) {
+                return Err(Stopped::Cancelled);
+            }
+            let count = match reader.read(&mut buffer) {
+                Ok(0) => break,
+                Ok(count) => count,
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) => return Err(unreadable(error)),
+            };
+            read += count as u64;
+            if read > len {
+                break;
+            }
+            zip.write_all(&buffer[..count])
+                .map_err(|error| failed(error.into()))?;
+            done += count as u64;
+            progress(done);
+        }
+        if read != len {
+            return Err(Stopped::Failed(format!(
+                "\"{shown}\" changed while it was being zipped. Try again once it is no longer \
+                 in use."
+            )));
+        }
+    }
+    zip.finish().map_err(failed)
+}
+
+/// A modification time as the local date and time zip entries store, or `None` outside
+/// the years a zip can hold (1980 to 2107).
+#[cfg(windows)]
+fn dos_time(time: SystemTime) -> Option<DateTime> {
+    use windows_sys::Win32::Foundation::FILETIME;
+    use windows_sys::Win32::Storage::FileSystem::FileTimeToLocalFileTime;
+
+    // FILETIME counts 100 ns intervals since 1601; Unix time starts 11,644,473,600 s later.
+    const UNIX_FROM_1601: u64 = 11_644_473_600;
+    let since_unix = time.duration_since(SystemTime::UNIX_EPOCH).ok()?;
+    let ticks = since_unix
+        .as_secs()
+        .checked_add(UNIX_FROM_1601)?
+        .checked_mul(10_000_000)?;
+    let utc = FILETIME {
+        dwLowDateTime: ticks as u32,
+        dwHighDateTime: (ticks >> 32) as u32,
+    };
+    let mut local = FILETIME {
+        dwLowDateTime: 0,
+        dwHighDateTime: 0,
+    };
+    // SAFETY: both pointers are to live FILETIME values.
+    if unsafe { FileTimeToLocalFileTime(&utc, &mut local) } == 0 {
+        return None;
+    }
+    let ticks = (u64::from(local.dwHighDateTime) << 32) | u64::from(local.dwLowDateTime);
+    civil((ticks / 10_000_000).checked_sub(UNIX_FROM_1601)?)
+}
+
+#[cfg(not(windows))]
+fn dos_time(time: SystemTime) -> Option<DateTime> {
+    civil(time.duration_since(SystemTime::UNIX_EPOCH).ok()?.as_secs())
+}
+
+/// The date and time `seconds` after 1970-01-01 00:00, or `None` outside the years a zip
+/// can hold.
+fn civil(seconds: u64) -> Option<DateTime> {
+    let days = seconds / 86_400;
+    let rest = seconds % 86_400;
+    // Howard Hinnant's days-to-civil, for days since 1970.
+    let z = days + 719_468;
+    let era = z / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + u64::from(month <= 2);
+    DateTime::from_date_and_time(
+        u16::try_from(year).ok()?,
+        month as u8,
+        day as u8,
+        (rest / 3600) as u8,
+        (rest % 3600 / 60) as u8,
+        (rest % 60) as u8,
+    )
+    .ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sha2::{Digest, Sha256};
+    use std::io::Cursor;
+
+    fn folder(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("convertit-zip-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn listed(sources: &[PathBuf]) -> Result<Plan, Stopped> {
+        plan(sources, &AtomicBool::new(false))
+    }
+
+    fn pack(sources: &[PathBuf]) -> (Plan, Vec<u8>) {
+        let plan = listed(sources).unwrap();
+        let bytes = write(
+            &plan,
+            Cursor::new(Vec::new()),
+            &AtomicBool::new(false),
+            &mut |_| {},
+        )
+        .unwrap()
+        .into_inner();
+        (plan, bytes)
+    }
+
+    /// The archive's entries in order: each name, and a file's SHA-256 as read back.
+    fn contents(bytes: &[u8]) -> Vec<(String, Option<Vec<u8>>)> {
+        let mut archive = zip::ZipArchive::new(Cursor::new(bytes)).unwrap();
+        (0..archive.len())
+            .map(|i| {
+                let mut file = archive.by_index(i).unwrap();
+                let name = file.name().unwrap().into_owned();
+                if file.is_dir() {
+                    return (name, None);
+                }
+                assert_eq!(file.compression(), CompressionMethod::Deflated);
+                let mut data = Vec::new();
+                file.read_to_end(&mut data).unwrap();
+                (name, Some(Sha256::digest(&data).to_vec()))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn files_and_folders_round_trip_with_identical_contents() {
+        let dir = folder("round-trip");
+        let photos = dir.join("Photos");
+        fs::create_dir_all(photos.join("empty")).unwrap();
+        fs::create_dir_all(photos.join("trip")).unwrap();
+        let big: Vec<u8> = (0..3 * CHUNK as u32).map(|i| (i * 7 % 251) as u8).collect();
+        fs::write(photos.join("trip").join("beach.raw"), &big).unwrap();
+        fs::write(photos.join("notes.txt"), "hello").unwrap();
+        fs::write(dir.join("report.pdf"), "").unwrap();
+
+        let (plan, bytes) = pack(&[photos.clone(), dir.join("report.pdf")]);
+        assert_eq!(plan.total, big.len() as u64 + 5);
+        assert_eq!(plan.left_out, 0);
+        let hash = |data: &[u8]| Some(Sha256::digest(data).to_vec());
+        assert_eq!(
+            contents(&bytes),
+            vec![
+                ("Photos/".into(), None),
+                ("Photos/empty/".into(), None),
+                ("Photos/notes.txt".into(), hash(b"hello")),
+                ("Photos/trip/".into(), None),
+                ("Photos/trip/beach.raw".into(), hash(&big)),
+                ("report.pdf".into(), hash(b"")),
+            ]
+        );
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn non_latin_names_are_stored_as_flagged_utf8() {
+        let dir = folder("names");
+        let name = "Фото 写真 ñ.txt";
+        fs::write(dir.join(name), "x").unwrap();
+        let (_, bytes) = pack(&[dir.join(name)]);
+        // The local header's general purpose flags hold bit 11, the UTF-8 flag, and the
+        // name follows the 30-byte header as it is.
+        let flags = u16::from_le_bytes([bytes[6], bytes[7]]);
+        assert_ne!(flags & 1 << 11, 0);
+        assert_eq!(&bytes[30..30 + name.len()], name.as_bytes());
+        // No extra field: a small file is not stored as Zip64, which older tools cannot read.
+        assert_eq!(u16::from_le_bytes([bytes[28], bytes[29]]), 0);
+        assert_eq!(contents(&bytes)[0].0, name);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn modification_times_are_kept() {
+        let dir = folder("times");
+        let path = dir.join("old.txt");
+        fs::write(&path, "x").unwrap();
+        let when = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_500_000_000);
+        File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(when)
+            .unwrap();
+        let (_, bytes) = pack(&[path]);
+        let mut archive = zip::ZipArchive::new(Cursor::new(bytes)).unwrap();
+        let stored = archive.by_index(0).unwrap().last_modified().unwrap();
+        assert_eq!(Some(stored), dos_time(when));
+        // 2017-07-14 02:40 UTC, give or take the time zone.
+        assert_eq!((stored.year(), stored.month()), (2017, 7));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn civil_dates_match_known_days() {
+        let at = |seconds| {
+            civil(seconds).map(|d: DateTime| {
+                (
+                    d.year(),
+                    d.month(),
+                    d.day(),
+                    d.hour(),
+                    d.minute(),
+                    d.second(),
+                )
+            })
+        };
+        assert_eq!(at(315_532_800), Some((1980, 1, 1, 0, 0, 0)));
+        assert_eq!(at(951_782_400 + 3_661), Some((2000, 2, 29, 1, 1, 0)));
+        assert_eq!(at(1_500_000_000), Some((2017, 7, 14, 2, 40, 0)));
+        assert_eq!(at(0), None, "1970 is before what a zip can hold");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn links_are_left_out_and_never_followed() {
+        let dir = folder("links");
+        let outside = dir.join("outside");
+        fs::create_dir(&outside).unwrap();
+        fs::write(outside.join("secret.txt"), "secret").unwrap();
+        let chosen = dir.join("chosen");
+        fs::create_dir(&chosen).unwrap();
+        fs::write(chosen.join("kept.txt"), "kept").unwrap();
+        // A junction needs no special rights, unlike a symbolic link.
+        let made = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(chosen.join("door"))
+            .arg(&outside)
+            .output()
+            .unwrap();
+        assert!(made.status.success(), "{made:?}");
+        let made_link =
+            std::os::windows::fs::symlink_file(outside.join("secret.txt"), chosen.join("link.txt"))
+                .is_ok();
+
+        let (plan, bytes) = pack(std::slice::from_ref(&chosen));
+        assert_eq!(plan.left_out, 1 + usize::from(made_link));
+        let names: Vec<String> = contents(&bytes).into_iter().map(|(name, _)| name).collect();
+        assert_eq!(names, ["chosen/", "chosen/kept.txt"]);
+        assert_eq!(
+            listed(&[chosen.join("door")]).unwrap_err(),
+            Stopped::Failed(
+                "There is nothing to zip: links and shortcuts to folders are left out.".into()
+            )
+        );
+        fs::remove_dir(chosen.join("door")).unwrap();
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Writes a file of just over 4 GiB, so it is slow and needs that much free space: run
+    /// with `cargo test --release -- --ignored over_4_gib`.
+    #[test]
+    #[ignore]
+    fn a_file_over_4_gib_round_trips_as_zip64() {
+        let dir = folder("zip64");
+        let path = dir.join("huge.bin");
+        let len = (1u64 << 32) + 3;
+        let file = File::create(&path).unwrap();
+        file.set_len(len).unwrap();
+        drop(file);
+        let out = File::options()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(dir.join("huge.zip"))
+            .unwrap();
+        let planned = listed(&[path]).unwrap();
+        let out = write(&planned, out, &AtomicBool::new(false), &mut |_| {}).unwrap();
+        let mut archive = zip::ZipArchive::new(out).unwrap();
+        let mut entry = archive.by_index(0).unwrap();
+        assert_eq!(entry.size(), len);
+        let mut zeros = 0u64;
+        let mut buffer = vec![0; CHUNK];
+        loop {
+            let count = entry.read(&mut buffer).unwrap();
+            if count == 0 {
+                break;
+            }
+            assert!(buffer[..count].iter().all(|&byte| byte == 0));
+            zeros += count as u64;
+        }
+        assert_eq!(zeros, len);
+        drop(entry);
+        drop(archive);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_file_only_in_onedrive_online_is_refused_not_downloaded() {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_OFFLINE, SetFileAttributesW,
+        };
+        let set = |path: &Path, attributes: u32| {
+            let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+            // SAFETY: `wide` is NUL-terminated and outlives the call.
+            assert_ne!(unsafe { SetFileAttributesW(wide.as_ptr(), attributes) }, 0);
+        };
+        let dir = folder("online");
+        fs::create_dir(dir.join("docs")).unwrap();
+        let path = dir.join("docs").join("cloud.txt");
+        fs::write(&path, "in the cloud").unwrap();
+        // How Windows marks a file whose data is elsewhere.
+        set(&path, FILE_ATTRIBUTE_OFFLINE);
+        let refused = Stopped::Failed(
+            "\"cloud.txt\" is only in OneDrive online. Make it available on this device, then zip again."
+                .into(),
+        );
+        assert_eq!(listed(&[dir.join("docs")]).unwrap_err(), refused);
+
+        // Marked only after it was listed: refused when it is opened.
+        set(&path, FILE_ATTRIBUTE_NORMAL);
+        let planned = listed(&[dir.join("docs")]).unwrap();
+        set(&path, FILE_ATTRIBUTE_OFFLINE);
+        let result = write(
+            &planned,
+            Cursor::new(Vec::new()),
+            &AtomicBool::new(false),
+            &mut |_| {},
+        );
+        assert_eq!(result.unwrap_err(), refused);
+        set(&path, FILE_ATTRIBUTE_NORMAL);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn names_that_would_clash_on_windows_are_refused() {
+        let dir = folder("case");
+        fs::create_dir_all(dir.join("a")).unwrap();
+        fs::create_dir_all(dir.join("b")).unwrap();
+        fs::write(dir.join("a").join("Report.txt"), "1").unwrap();
+        fs::write(dir.join("b").join("report.TXT"), "2").unwrap();
+        let error = listed(&[
+            dir.join("a").join("Report.txt"),
+            dir.join("b").join("report.TXT"),
+        ])
+        .unwrap_err();
+        assert_eq!(
+            error,
+            Stopped::Failed(
+                "Two chosen items would both be stored as \"report.TXT\". Choose only one of them."
+                    .into()
+            )
+        );
+        fs::create_dir(dir.join("b").join("Notes")).unwrap();
+        fs::write(dir.join("a").join("notes"), "3").unwrap();
+        let error =
+            listed(&[dir.join("a").join("notes"), dir.join("b").join("Notes")]).unwrap_err();
+        assert_eq!(
+            error,
+            Stopped::Failed(
+                "Two chosen items would both be stored as \"Notes\". Choose only one of them."
+                    .into()
+            )
+        );
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn listing_stops_when_cancelled() {
+        let dir = folder("cancel-listing");
+        fs::create_dir(dir.join("inside")).unwrap();
+        fs::write(dir.join("inside").join("a.txt"), "a").unwrap();
+        assert_eq!(
+            plan(&[dir.join("inside")], &AtomicBool::new(true)).unwrap_err(),
+            Stopped::Cancelled
+        );
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_file_that_changes_length_is_reported() {
+        let dir = folder("changed");
+        let path = dir.join("growing.log");
+        fs::write(&path, "abc").unwrap();
+        let planned = listed(std::slice::from_ref(&path)).unwrap();
+        for now in ["abcd", "ab"] {
+            fs::write(&path, now).unwrap();
+            let error = write(
+                &planned,
+                Cursor::new(Vec::new()),
+                &AtomicBool::new(false),
+                &mut |_| {},
+            )
+            .unwrap_err();
+            assert_eq!(
+                error,
+                Stopped::Failed(
+                    "\"growing.log\" changed while it was being zipped. Try again once it is no \
+                     longer in use."
+                        .into()
+                )
+            );
+        }
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn cancelling_stops_packing_and_progress_counts_bytes() {
+        let dir = folder("cancel");
+        for name in ["a", "b", "c"] {
+            fs::write(dir.join(name), vec![1u8; CHUNK + 10]).unwrap();
+        }
+        let sources: Vec<PathBuf> = ["a", "b", "c"].iter().map(|name| dir.join(name)).collect();
+        let planned = listed(&sources).unwrap();
+        let cancel = AtomicBool::new(false);
+        let mut seen = Vec::new();
+        let result = write(&planned, Cursor::new(Vec::new()), &cancel, &mut |done| {
+            seen.push(done);
+            if done > CHUNK as u64 {
+                cancel.store(true, Ordering::SeqCst);
+            }
+        });
+        assert_eq!(result.unwrap_err(), Stopped::Cancelled);
+        assert_eq!(seen, [CHUNK as u64, CHUNK as u64 + 10]);
+
+        let mut seen = Vec::new();
+        write(
+            &planned,
+            Cursor::new(Vec::new()),
+            &AtomicBool::new(false),
+            &mut |done| seen.push(done),
+        )
+        .unwrap();
+        assert_eq!(seen.last(), Some(&planned.total));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+}

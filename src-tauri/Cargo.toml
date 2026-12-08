@@ -20,6 +20,7 @@ tauri = { version = "2.13.0", features = [] }
 tauri-plugin-dialog = "2.9.0"
 tauri-plugin-single-instance = "2.5.5"
 webp = { version = "0.3.1", default-features = false }
+zip = { version = "9.9.0", default-features = false, features = ["deflate-flate2"] }
 
 # Engine verification hashes about 160 MB; keep it quick in debug builds too.
 [profile.dev.package.sha2]

@@ -32,7 +32,7 @@ Fixtures are for tests only and are not part of the installed app.
 
 ### What was found
 
-At the time of writing, 245 crates and 4 npm packages are counted. Every one is allowed:
+At the time of writing, 257 crates and 4 npm packages are counted. Every one is allowed:
 
 - **Permissive** (MIT, Apache-2.0, BSD, ISC, Zlib, Unicode-3.0, Unlicense, CC0-1.0, 0BSD and similar): everything except the crates below. These require their copyright and licence notices to ship with the app.
 - **MPL-2.0**, a file-level copyleft: `cssparser`, `cssparser-macros`, `dtoa-short`, `option-ext` and `selectors`. Convertit does not modify them. A release must also tell users where the source of each one can be found. Their source is published on crates.io at the exact versions in `src-tauri/Cargo.lock`.
@@ -52,6 +52,17 @@ Four shipped crates hold native files. Two of them build that code into `convert
 | `walkdir` 2.5.1 | Nothing: `compare/nftw.c` is a comparison program that is not compiled. | None. |
 
 These reviews are recorded in `NATIVE_REVIEWED` in `scripts/licence_inventory.py`, keyed by crate name and version.
+
+### Archives (#135)
+
+Decided on 2026-12-08: Convertit packs and unpacks archives itself, with two permissively licensed Rust crates, rather than shipping 7-Zip beside it.
+
+- **Zip:** `zip` 9.9.0 (MIT) creates Zip archives and will unpack them. Only its `deflate-flate2` feature is turned on, so it uses the `flate2` and `miniz_oxide` crates the app already has and adds no native code. It brings four small crates: `typed-path` (MIT OR Apache-2.0), `zeroize` and `zeroize_derive` (Apache-2.0 OR MIT), and `constant_time_eq` (CC0-1.0 OR MIT-0 OR Apache-2.0).
+- **7z:** `sevenz-rust2` (Apache-2.0) is planned for unpacking 7z archives. It is added, and checked here, in that step.
+- **Not chosen:** shipping 7-Zip. It would be one more engine to verify, update and list, and its RAR code carries the unRAR licence restriction.
+- **RAR** is not supported: the unRAR licence forbids using its code to recreate the RAR compression algorithm, so it is not on the allowed list.
+
+Their licence texts reach `THIRD-PARTY-NOTICES.txt` the same way as every other crate's (section 5).
 
 ### Reproduce the check
 

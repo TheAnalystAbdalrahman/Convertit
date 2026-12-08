@@ -44,6 +44,7 @@ mod rename_apply;
 mod rename_preview;
 mod rename_session;
 mod tag_tool;
+mod zip_create;
 
 const MAIN_WINDOW: &str = "main";
 const BUSY: &str = "Wait until the file dialog is closed and earlier files have been checked.";
