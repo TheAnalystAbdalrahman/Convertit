@@ -60,8 +60,10 @@ pub struct VideoPreset {
 
 /// Video codecs the engine decodes. FFmpeg's own AV1 decoder needs a hardware accelerator.
 const DECODABLE: [&str; 5] = ["h264", "hevc", "mpeg4", "vp8", "vp9"];
-/// Audio an MP4 file holds as it is, and that common players read.
+/// Audio an MP4 file holds as it is, and that common players read. MP3 also needs a sample
+/// rate of at least 16 kHz, which FFmpeg's MP4 muxer requires.
 const COPIED_AUDIO: [&str; 4] = ["aac", "mp3", "ac3", "eac3"];
+const MP3_MIN_RATE: u32 = 16_000;
 const MIN_BITRATE: u64 = 250_000;
 const MAX_BITRATE: u64 = 20_000_000;
 /// Used for a source whose audio bitrate is unknown, when estimating its video bitrate.
@@ -168,9 +170,16 @@ pub fn plan(
         .map(|stream| AudioPlan {
             index: stream.index,
             codec: match stream.codec.as_deref() {
+                Some("mp3")
+                    if stream
+                        .details
+                        .sample_rate
+                        .is_none_or(|rate| rate < MP3_MIN_RATE) =>
+                {
+                    aac_for(stream)
+                }
                 Some(codec) if COPIED_AUDIO.contains(&codec) => AudioCodec::Copy,
-                _ if stream.channels.is_some_and(|channels| channels > 2) => AudioCodec::Aac(384),
-                _ => AudioCodec::Aac(160),
+                _ => aac_for(stream),
             },
         })
         .collect();
@@ -203,6 +212,16 @@ pub fn plan(
         audio,
         dropped,
     })
+}
+
+/// AAC for an audio track that cannot be copied: 384 kbit/s for more than two channels,
+/// otherwise 160.
+fn aac_for(stream: &StreamInfo) -> AudioCodec {
+    if stream.channels.is_some_and(|channels| channels > 2) {
+        AudioCodec::Aac(384)
+    } else {
+        AudioCodec::Aac(160)
+    }
 }
 
 /// Whether the stream's display matrix turns it a quarter turn, so it shows with its width
@@ -424,6 +443,7 @@ mod tests {
     fn audio(index: u32, codec: &str, channels: u32) -> StreamInfo {
         let mut stream = stream(index, StreamKind::Audio, codec);
         stream.channels = Some(channels);
+        stream.details.sample_rate = Some(44_100);
         stream
     }
 
@@ -476,6 +496,11 @@ mod tests {
     fn keeps_every_audio_track_and_lists_what_it_drops() {
         let mut cover = video(6, "mjpeg", 600, 600);
         cover.details.attached_picture = true;
+        // MP4 holds MP3 only at 16 kHz or more; below that, or unknown, it is encoded.
+        let mut low_mp3 = audio(13, "mp3", 2);
+        low_mp3.details.sample_rate = Some(8_000);
+        let mut rateless_mp3 = audio(14, "mp3", 6);
+        rateless_mp3.details.sample_rate = None;
         let info = media(vec![
             cover,
             video(0, "vp9", 1280, 720),
@@ -489,6 +514,8 @@ mod tests {
             stream(9, StreamKind::Data, "bin_data"),
             audio(10, "eac3", 6),
             audio(11, "mp3", 1),
+            low_mp3,
+            rateless_mp3,
         ]);
         let plan = plan(&info, BALANCED, None).unwrap();
         assert_eq!(plan.video, 0);
@@ -501,6 +528,8 @@ mod tests {
                 (3, AudioCodec::Aac(384)),
                 (10, AudioCodec::Copy),
                 (11, AudioCodec::Copy),
+                (13, AudioCodec::Aac(160)),
+                (14, AudioCodec::Aac(384)),
             ]
         );
         let dropped: Vec<_> = plan.dropped.iter().map(|d| d.index).collect();
