@@ -45,6 +45,9 @@ const MAX_RATIO: u64 = 1100;
 const RATIO_SLACK: u64 = 1024;
 /// General-purpose flag bit 11: the entry's name is UTF-8.
 const UTF8_FLAG: u16 = 0x0800;
+/// The file-type bits of a Unix mode, and their value for a folder.
+const S_IFMT: u32 = 0o170_000;
+const S_IFDIR: u32 = 0o040_000;
 const CHUNK: usize = 1024 * 1024;
 
 const DAMAGED: &str = "This file is damaged or is not a Zip archive.";
@@ -144,7 +147,14 @@ fn list_in<R: Read + Seek>(
             return Err(failed(PASSWORD));
         }
         let (parts, marked) = components(&name).map_err(|why| refused(&name, why))?;
-        let folder = marked || entry.is_dir();
+        // The zip crate's own test looks at the raw name's last byte, which in a legacy
+        // code page can end a character rather than mean `\`: "表" in code page 932 is
+        // 0x95 0x5C. The decoded name says whether it ends in a separator, and a Unix mode
+        // may say it is a folder.
+        let folder = marked
+            || entry
+                .unix_mode()
+                .is_some_and(|mode| mode & S_IFMT == S_IFDIR);
         let size = if folder { 0 } else { entry.size() };
         if !folder {
             match entry.compression() {
@@ -257,6 +267,10 @@ pub(crate) fn components(name: &str) -> Result<(Vec<String>, bool), &'static str
     };
     if path.starts_with(['/', '\\']) {
         return Err("is an absolute path");
+    }
+    // "a/." names no file of its own: it would become "a".
+    if !folder && path.rsplit(['/', '\\']).next() == Some(".") {
+        return Err("has no name");
     }
     let mut parts = Vec::new();
     for part in path.split(['/', '\\']) {
@@ -566,8 +580,17 @@ mod at {
         if ok == 0 {
             return Err(io::Error::last_os_error());
         }
-        Ok(tag.attributes & FILE_ATTRIBUTE_DIRECTORY != 0
-            && tag.attributes & FILE_ATTRIBUTE_REPARSE_POINT == 0)
+        Ok(plain(tag.attributes, tag.reparse_tag))
+    }
+
+    /// Whether a folder with `attributes` and `reparse_tag` is a plain folder: not a link
+    /// or a junction. Reparse points that do not stand for another name, such as OneDrive's
+    /// folders, hold their own contents and are plain, as zip creation treats them.
+    pub(super) fn plain(attributes: u32, reparse_tag: u32) -> bool {
+        /// `IsReparseTagNameSurrogate`: the tag redirects to another name.
+        const NAME_SURROGATE: u32 = 0x2000_0000;
+        attributes & FILE_ATTRIBUTE_DIRECTORY != 0
+            && (attributes & FILE_ATTRIBUTE_REPARSE_POINT == 0 || reparse_tag & NAME_SURROGATE == 0)
     }
 
     /// Opens `name`, one name component, inside the folder behind `root` with NtCreateFile
@@ -856,6 +879,7 @@ mod tests {
             (b"good.txt:hidden", drive),
             (b"a//b.txt", "has an empty folder name"),
             (b"./", "has no name"),
+            (b"a/.", "has no name"),
         ] {
             let message = refusal(&raw_zip(&[raw(b"fine.txt", b"x"), raw(name, b"x")]));
             assert!(
@@ -1048,6 +1072,61 @@ mod tests {
         )
         .unwrap();
         assert_eq!(listing.items[0].path, PathBuf::from("Привет.txt"));
+    }
+
+    /// "表" in code page 932 is 0x95 0x5C, whose last byte is `\` alone: it is still a file,
+    /// and unpacks as one with its contents.
+    #[cfg(windows)]
+    #[test]
+    fn a_legacy_name_ending_in_a_backslash_byte_is_still_a_file() {
+        let bytes = raw_zip(&[raw(b"\x95\x5c", b"hello")]);
+        let mut archive = open(Cursor::new(&bytes[..])).unwrap();
+        let listing = list_in(&mut archive, &AtomicBool::new(false), 932).unwrap();
+        assert_eq!(listing.items[0].path, PathBuf::from("表"));
+        assert!(!listing.items[0].folder);
+        assert_eq!((listing.items[0].size, listing.total), (5, 5));
+        let target = folder("trail-byte");
+        extract(
+            &mut archive,
+            &listing,
+            &target,
+            &AtomicBool::new(false),
+            &mut |_| {},
+        )
+        .unwrap();
+        assert_eq!(fs::read(target.join("表")).unwrap(), b"hello");
+        fs::remove_dir_all(&target).unwrap();
+
+        // A folder entry still is one: by its separator, or by a Unix folder mode alone.
+        let mut unix_folder = raw(b"plain", b"");
+        unix_folder.system = 3;
+        unix_folder.external = 0o040_755 << 16;
+        let bytes = raw_zip(&[raw(b"\x95\x5c/", b""), unix_folder]);
+        let listing = list_in(
+            &mut open(Cursor::new(&bytes[..])).unwrap(),
+            &AtomicBool::new(false),
+            932,
+        )
+        .unwrap();
+        assert!(
+            listing.items.iter().all(|item| item.folder),
+            "{:?}",
+            listing.items
+        );
+    }
+
+    /// Links and junctions are not plain folders; folders that hold their own contents
+    /// behind a reparse point, such as OneDrive's, are.
+    #[cfg(windows)]
+    #[test]
+    fn only_links_and_junctions_are_not_plain_folders() {
+        const FOLDER: u32 = 0x10;
+        const REPARSE: u32 = 0x400;
+        assert!(at::plain(FOLDER, 0));
+        assert!(at::plain(FOLDER | REPARSE, 0x9000_001A), "OneDrive folder");
+        assert!(!at::plain(FOLDER | REPARSE, 0xA000_0003), "junction");
+        assert!(!at::plain(FOLDER | REPARSE, 0xA000_000C), "symbolic link");
+        assert!(!at::plain(0x20, 0), "a file");
     }
 
     #[test]
