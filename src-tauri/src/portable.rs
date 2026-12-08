@@ -261,25 +261,30 @@ mod tests {
 
     #[test]
     fn every_folder_in_the_data_folder_is_checked() {
+        // Named here rather than taken from FOLDERS, so a folder dropped from that list fails.
+        let folders = ["webview", "jobs", "rename-journal"];
         let dir = TempDir::new("portable-folders");
         let data = dir.0.join(DATA);
         check_data(&data).unwrap();
-        for folder in FOLDERS {
+        for folder in folders {
             assert_eq!(
                 fs::read_dir(data.join(folder)).unwrap().count(),
                 0,
                 "{folder}"
             );
         }
-        // A file where WebView2's folder should be is named, and so is what is wrong with it.
-        fs::remove_dir(data.join(WEBVIEW)).unwrap();
-        fs::write(data.join(WEBVIEW), b"").unwrap();
-        let (path, error) = check_data(&data).unwrap_err();
-        assert_eq!(path, data.join(WEBVIEW));
-        assert_eq!(error.kind(), io::ErrorKind::NotADirectory);
-        let message = unwritable_message(&path, &error);
-        assert!(message.contains(&path.display().to_string()), "{message}");
-        assert!(message.contains("not a folder"), "{message}");
+        // A file where any one of them should be is named, and so is what is wrong with it.
+        for folder in folders {
+            let data = dir.0.join(format!("data-{folder}"));
+            fs::create_dir(&data).unwrap();
+            fs::write(data.join(folder), b"").unwrap();
+            let (path, error) = check_data(&data).unwrap_err();
+            assert_eq!(path, data.join(folder));
+            assert_eq!(error.kind(), io::ErrorKind::NotADirectory, "{folder}");
+            let message = unwritable_message(&path, &error);
+            assert!(message.contains(&path.display().to_string()), "{message}");
+            assert!(message.contains("not a folder"), "{message}");
+        }
         // The data folder itself comes first.
         let other = dir.0.join("other");
         fs::write(&other, b"").unwrap();
