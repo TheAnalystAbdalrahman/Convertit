@@ -3,6 +3,7 @@ import { StrictMode, useCallback, useEffect, useLayoutEffect, useRef, useState }
 import { flushSync } from 'react-dom';
 import { createRoot } from 'react-dom/client';
 import { ChecksumsPanel } from './checksums/ChecksumsPanel';
+import { UnzipPanel } from './zip/UnzipPanel';
 import { ZipPanel } from './zip/ZipPanel';
 import { CompressPanel } from './compress/CompressPanel';
 import { ConvertPanel } from './convert/ConvertPanel';
@@ -574,6 +575,7 @@ function App({ locale, onLocale }: { locale: Locale; onLocale: (locale: Locale) 
         </div>
         <div hidden={!isArchives}>
           <ZipPanel desktop={desktop} />
+          <UnzipPanel desktop={desktop} />
         </div>
         <p className="drop-notice" role="status">
           {say(dropNotice, t)}

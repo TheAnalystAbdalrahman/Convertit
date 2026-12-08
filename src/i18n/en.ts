@@ -361,6 +361,29 @@ export const en = {
     cancelFailed: 'Zipping could not be cancelled.',
     folderFailed: 'The folder could not be opened.',
   },
+  unzip: {
+    title: 'Unpack an archive',
+    intro:
+      'Choose a Zip or 7z archive to unpack into a new folder next to it, named after it. Nothing is replaced, links in the archive are never created, and an archive with unsafe names is refused before anything is written. Password-protected archives cannot be unpacked yet.',
+    choose: 'Choose an archive…',
+    chosen: 'Archive: {name}',
+    none: 'Choose an archive to unpack.',
+    start: 'Unpack',
+    cancel: 'Cancel',
+    cancelling: 'Cancelling…',
+    progress: 'Unpacking progress',
+    unpacking: 'Unpacking…',
+    unpackingPercent: 'Unpacking: {percent}%',
+    saved: 'Unpacked {archive} into {name}.',
+    withNote: '{saved} {note}',
+    cancelled: 'Unpacking cancelled. Nothing was kept.',
+    cancelledNotRemoved: 'Unpacking cancelled, but the temporary folder could not be removed.',
+    showInFolder: 'Show in folder',
+    pickFailed: 'The file dialog could not be opened.',
+    startFailed: 'Unpacking could not start.',
+    cancelFailed: 'Unpacking could not be cancelled.',
+    folderFailed: 'The folder could not be opened.',
+  },
   merge: {
     title: 'Merge',
     about:
@@ -805,7 +828,8 @@ export const en = {
       split: 'Each part is saved next to the original, which is never changed.',
       pages: 'The new PDF is saved next to the original, which is never changed.',
       metadata: 'Each new file is saved next to the original, which is never changed.',
-      archives: 'The zip is saved next to the first chosen item. The originals are never changed.',
+      archives:
+        'A zip is saved next to the first chosen item, and an archive is unpacked into a new folder next to it. The originals are never changed.',
     },
     dropHint: {
       convert: 'Drop MP4, M4A or WAV files, or JPEG, PNG or WebP images, here, or',
