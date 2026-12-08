@@ -6,9 +6,6 @@
 //! planned, and only then given its name; cancelling or failing removes the temporary file.
 //! The chosen files and folders are only read.
 
-// The commands that start this job come in the next step of #135.
-#![allow(dead_code)]
-
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};

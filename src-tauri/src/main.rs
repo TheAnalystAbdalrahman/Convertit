@@ -47,6 +47,7 @@ mod rename_session;
 mod tag_tool;
 mod zip_create;
 mod zip_job;
+mod zip_session;
 
 const MAIN_WINDOW: &str = "main";
 const BUSY: &str = "Wait until the file dialog is closed and earlier files have been checked.";
@@ -1761,6 +1762,7 @@ fn main() -> Result<(), tauri::Error> {
         .manage(checksum::ChecksumState::default())
         .manage(duplicates::DuplicateState::default())
         .manage(tag_tool::TagState::default())
+        .manage(zip_session::ZipState::default())
         .manage(media_inspect::EngineCache::default())
         .manage(pdf_engine::PdfEngineCache::default())
         .manage(convert_job::ActiveJob::default())
@@ -1804,6 +1806,9 @@ fn main() -> Result<(), tauri::Error> {
             tag_tool::cover_preview,
             tag_tool::save_tagged_copies,
             tag_tool::cancel_tagging,
+            zip_session::choose_zip_items,
+            zip_session::clear_zip_items,
+            zip_session::start_zip,
             inspect_inputs,
             start_merge,
             retry_conversion,
