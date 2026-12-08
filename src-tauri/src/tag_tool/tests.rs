@@ -327,21 +327,76 @@ fn a_cover_is_named_by_its_number_and_only_the_latest_is_taken() {
         state.load_cover(1),
         Err("Choose the cover image again.".into())
     );
-    let first = state.choose_cover(png.clone()).unwrap();
-    let second = state.choose_cover(png.clone()).unwrap();
+    let chosen = write::load_cover(&png).unwrap();
+    let first = state.choose_cover(chosen.clone()).unwrap();
+    let second = state.choose_cover(chosen.clone()).unwrap();
     assert_ne!(first, second);
     assert_eq!(
         state.load_cover(first),
         Err("Choose the cover image again.".into())
     );
-    let image = state.load_cover(second).unwrap();
-    assert_eq!((image.width(), image.height()), (20, 10));
-    // The image is read again when the copies are saved, so one that went bad is refused.
+    assert_eq!(state.load_cover(second), Ok(chosen.clone()));
+    // The image saved is the one chosen and previewed, whatever becomes of its file.
+    image::RgbImage::new(30, 30).save(&png).unwrap();
+    assert_ne!(write::load_cover(&png).unwrap(), chosen);
+    assert_eq!(state.load_cover(second), Ok(chosen.clone()));
     fs::write(&png, b"no longer an image").unwrap();
-    assert_eq!(
-        state.load_cover(second),
-        Err("The cover must be a JPEG or PNG image.".into())
-    );
+    assert_eq!(state.load_cover(second), Ok(chosen));
+}
+
+#[test]
+fn a_preview_a_newer_one_replaced_is_dropped_before_it_is_made() {
+    let state = TagState::default();
+    let first = state.ask_preview();
+    let second = state.ask_preview();
+    let made = Cell::new(0);
+    let make = || {
+        made.set(made.get() + 1);
+        Ok(())
+    };
+    assert_eq!(state.latest_preview(first, make), Err(REPLACED.into()));
+    assert_eq!(made.get(), 0);
+    assert_eq!(state.latest_preview(second, make), Ok(()));
+    assert_eq!(made.get(), 1);
+}
+
+#[test]
+fn previews_are_made_one_at_a_time_and_those_waiting_give_way_to_the_latest() {
+    let state = TagState::default();
+    let made = AtomicU64::new(0);
+    let asked = state.ask_preview();
+    std::thread::scope(|scope| {
+        // A preview is being made: the next waits for it.
+        let turn = state.previewing.lock().unwrap();
+        let waiting = scope.spawn(|| {
+            state.latest_preview(asked, || {
+                made.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            })
+        });
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        assert_eq!(made.load(Ordering::SeqCst), 0);
+        // Before its turn comes, the user ticks another file.
+        let latest = state.ask_preview();
+        drop(turn);
+        assert_eq!(waiting.join().unwrap(), Err(REPLACED.into()));
+        assert_eq!(made.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            state.latest_preview(latest, || {
+                made.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }),
+            Ok(())
+        );
+    });
+    assert_eq!(made.load(Ordering::SeqCst), 1);
+    // A preview that panics does not stop the next.
+    let latest = state.ask_preview();
+    let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        state.one_preview_at_a_time(|| panic!("a bad image"))
+    }));
+    assert!(panicked.is_err());
+    assert_eq!(state.latest_preview(latest, || Ok(7)), Ok(7));
 }
 
 #[test]
@@ -633,6 +688,50 @@ fn a_preview_is_a_small_png_of_the_image_as_it_is_shown() {
             .starts_with("data:image/png;base64,iVBORw0KGgo")
     );
     assert_eq!(preview(b"GIF89a not shown"), None);
+}
+
+#[test]
+fn a_preview_keeps_the_colour_profile_of_its_pixels() {
+    use image::ImageDecoder;
+    use image::ImageEncoder;
+    // A stand-in profile, with the colour space at bytes 16 to 20 of its header.
+    let profile = |space: &[u8; 4]| {
+        let mut profile: Vec<u8> = (0..=255u8).cycle().take(400).collect();
+        profile[16..20].copy_from_slice(space);
+        profile
+    };
+    let with_profile = |image: image::DynamicImage, icc: Vec<u8>| {
+        let mut png = Vec::new();
+        let mut encoder = image::codecs::png::PngEncoder::new(&mut png);
+        encoder.set_icc_profile(icc).unwrap();
+        image.write_with_encoder(encoder).unwrap();
+        png
+    };
+    let profile_of = |png: &[u8]| {
+        image::codecs::png::PngDecoder::new(io::Cursor::new(png))
+            .unwrap()
+            .icc_profile()
+            .unwrap()
+    };
+    let colour = image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(
+        400,
+        300,
+        image::Rgb([10, 200, 90]),
+    ));
+    let rgb = profile(b"RGB ");
+    let small = preview_png(&with_profile(colour.clone(), rgb.clone())).unwrap();
+    assert_eq!(profile_of(&small), Some(rgb));
+    let grey = image::DynamicImage::ImageLuma8(colour.to_luma8());
+    let grey_profile = profile(b"GRAY");
+    let small = preview_png(&with_profile(grey, grey_profile.clone())).unwrap();
+    assert_eq!(profile_of(&small), Some(grey_profile));
+    assert!(!image::load_from_memory(&small).unwrap().color().has_color());
+    // Without a profile, none is added.
+    let mut plain = Vec::new();
+    colour
+        .write_to(&mut io::Cursor::new(&mut plain), image::ImageFormat::Png)
+        .unwrap();
+    assert_eq!(profile_of(&preview_png(&plain).unwrap()), None);
 }
 
 #[test]

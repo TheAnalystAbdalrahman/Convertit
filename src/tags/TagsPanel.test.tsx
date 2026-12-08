@@ -359,3 +359,45 @@ test('one ticked file shows its cover, and a chosen cover shows in its place', a
   assert.deepEqual(images(), []);
   assert.lengthOf(invoke.mock.calls.filter(([command]) => command === 'cover_preview'), 1);
 });
+
+test('a preview being read, or one that cannot be shown, says so', async () => {
+  act(() => root.render(<TagsPanel desktop />));
+  await choose();
+  let answer: (preview: string | null) => void = () => {};
+  let refuse: (error: string) => void = () => {};
+  const asked = () =>
+    new Promise<string | null>((resolve, reject) => {
+      answer = resolve;
+      refuse = reject;
+    });
+  const commands = invoke.getMockImplementation()!;
+  invoke.mockImplementation((command: string, args: unknown) =>
+    command === 'cover_preview' ? asked() : commands(command, args),
+  );
+  // Read: it says it is loading, then shows it.
+  await act(async () => boxes()[1].click());
+  assert.include(text(), 'Loading the cover preview…');
+  assert.deepEqual(await axeProblems(container), []);
+  await act(async () => answer(CURRENT));
+  assert.notInclude(text(), 'Loading the cover preview…');
+  assert.isNotNull(container.querySelector('img'));
+  // Refused, or none can be made: it says no preview can be shown.
+  // Ticking the second file and unticking it again asks anew.
+  await act(async () => boxes()[1].click());
+  await act(async () => boxes()[1].click());
+  await act(async () => refuse('The cover could not be shown.'));
+  assert.include(text(), 'No preview of this cover can be shown.');
+  await act(async () => boxes()[1].click());
+  await act(async () => boxes()[1].click());
+  await act(async () => answer(null));
+  assert.include(text(), 'No preview of this cover can be shown.');
+  assert.isNull(container.querySelector('img'));
+  // A chosen cover without a preview says so too.
+  invoke.mockImplementation((command: string, args: unknown) =>
+    command === 'choose_cover_image'
+      ? Promise.resolve({ kind: 'chosen', id: 3, name: 'odd.png', width: 9, height: 9, bytes: 99, preview: null })
+      : commands(command, args),
+  );
+  await act(async () => button('Choose a JPEG or PNG')!.click());
+  assert.include(text(), 'No preview of the new cover can be shown.');
+});

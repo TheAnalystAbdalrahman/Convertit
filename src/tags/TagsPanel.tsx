@@ -86,7 +86,9 @@ export function TagsPanel({ desktop }: { desktop: boolean }) {
   >;
   const edit = editOf(draft, cover);
   const single = chosen.length === 1 && files[chosen[0]].tags?.cover ? chosen[0] : null;
-  const singlePreview = shown && shown.version === version && shown.index === single ? shown.preview : null;
+  /** The one ticked file's cover preview; `undefined` while it is read, `null` when none can be shown. */
+  const singlePreview =
+    single === null ? null : shown && shown.version === version && shown.index === single ? shown.preview : undefined;
 
   // One ticked file with a cover shows it, read when it is ticked.
   useEffect(() => {
@@ -364,12 +366,22 @@ export function TagsPanel({ desktop }: { desktop: boolean }) {
             Cover. {currentCover()} {coverChange}
           </p>
           <div className="tag-covers">
-            {single !== null && singlePreview && cover.change === 'keep' && (
-              <img src={singlePreview} alt={`The cover of ${files[single].name}`} />
-            )}
-            {cover.change === 'set' && chosenCover?.preview && (
-              <img src={chosenCover.preview} alt={`The new cover, ${chosenCover.name}`} />
-            )}
+            {single !== null &&
+              cover.change === 'keep' &&
+              (singlePreview ? (
+                <img src={singlePreview} alt={`The cover of ${files[single].name}`} />
+              ) : (
+                <p className="hint">
+                  {singlePreview === undefined ? 'Loading the cover preview…' : 'No preview of this cover can be shown.'}
+                </p>
+              ))}
+            {cover.change === 'set' &&
+              chosenCover &&
+              (chosenCover.preview ? (
+                <img src={chosenCover.preview} alt={`The new cover, ${chosenCover.name}`} />
+              ) : (
+                <p className="hint">No preview of the new cover can be shown.</p>
+              ))}
           </div>
           <div className="row">
             <button
