@@ -1,0 +1,376 @@
+//! Unpacks one chosen Zip archive into a new folder next to it (#135).
+//!
+//! The archive is checked first (see [`crate::unzip`]), so a refused archive writes
+//! nothing. Its entries are then unpacked into a new temporary folder beside it, and only
+//! when every file is written and checked is that folder given the archive's name:
+//! `photos` for `photos.zip`, or the first free name after it, `photos (2)` and on, so
+//! nothing is ever replaced or merged into. Cancelling or failing removes the temporary
+//! folder and everything in it. The archive itself is only read.
+
+// The commands that start this come in the next change.
+#![allow(dead_code)]
+
+use std::fs::{self, File};
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+use crate::convert_job::{JobEnd, JobUpdate};
+use crate::media_convert::Progress;
+use crate::unzip::{self, Listing, Stopped};
+
+/// Room a file takes on disk beyond its bytes, at most: one cluster.
+const FILE_ROOM: u64 = 4096;
+/// The highest number tried after the name, as in `photos (9999)`.
+const MAX_SUFFIX: u32 = 9999;
+const TEMP_ATTEMPTS: u32 = 100;
+
+static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
+
+/// Unpacks `archive` into a new folder next to it, reporting progress to `report`.
+/// Setting `cancel` stops the job at the next step. Ends as finished, cancelled or failed;
+/// a failure or cancel leaves nothing behind.
+pub fn run(archive: &Path, cancel: &AtomicBool, report: &mut dyn FnMut(JobUpdate)) -> JobEnd {
+    let cancelled = || cancel.load(Ordering::SeqCst);
+    let stop = |message: String| {
+        if cancelled() {
+            JobEnd::Cancelled { cleaned: true }
+        } else {
+            JobEnd::Failed {
+                message,
+                cleaned: true,
+            }
+        }
+    };
+    let Some(dir) = archive.parent().filter(|dir| !dir.as_os_str().is_empty()) else {
+        return stop("The archive has no folder to unpack into.".into());
+    };
+    let (mut zip, listing) = match open(archive, cancel) {
+        Ok(opened) => opened,
+        Err(Stopped::Cancelled) => return JobEnd::Cancelled { cleaned: true },
+        Err(Stopped::Failed(message)) => return stop(message),
+    };
+    if let Err(message) = crate::free_space::check(dir, Some(estimate(&listing))) {
+        return stop(message);
+    }
+    let temp = match make_temp(dir) {
+        Ok(temp) => temp,
+        Err(error) => {
+            return stop(format!(
+                "Could not make a folder next to the archive: {}",
+                crate::image_convert::not_written(error.kind())
+            ));
+        }
+    };
+    let discard = |message: String| {
+        let cleaned = fs::remove_dir_all(&temp).is_ok() || !temp.exists();
+        if cancelled() {
+            JobEnd::Cancelled { cleaned }
+        } else {
+            JobEnd::Failed { message, cleaned }
+        }
+    };
+    let mut shown = None;
+    let mut progress = |done: u64| {
+        let percent = if listing.total == 0 {
+            100
+        } else {
+            u128::from(done) * 100 / u128::from(listing.total)
+        };
+        if shown != Some(percent) {
+            shown = Some(percent);
+            report(JobUpdate::Progress(Progress {
+                out_seconds: None,
+                fraction: Some(percent as f64 / 100.0),
+                done: false,
+            }));
+        }
+    };
+    progress(0);
+    match unzip::extract(&mut zip, &listing, &temp, cancel, &mut progress) {
+        Ok(()) => {}
+        Err(Stopped::Cancelled) => return discard(String::new()),
+        Err(Stopped::Failed(message)) => return discard(message),
+    }
+    drop(zip);
+    if cancelled() {
+        return discard(String::new());
+    }
+    let stem = folder_stem(archive);
+    let output = match publish(&temp, dir, &stem) {
+        Ok(output) => output,
+        Err(message) => return discard(message),
+    };
+    JobEnd::Finished {
+        output,
+        larger: false,
+        note: match listing.links {
+            0 => None,
+            1 => Some("1 link was left out: links in archives are never created.".into()),
+            links => Some(format!(
+                "{links} links were left out: links in archives are never created."
+            )),
+        },
+    }
+}
+
+/// Opens `archive` and checks what it unpacks to.
+fn open(archive: &Path, cancel: &AtomicBool) -> Result<(zip::ZipArchive<File>, Listing), Stopped> {
+    let name = archive.file_name().unwrap_or_default().to_string_lossy();
+    let metadata = fs::metadata(archive)
+        .map_err(|error| Stopped::Failed(format!("Could not read {name:?}: {error}")))?;
+    if online_only(&metadata) {
+        return Err(Stopped::Failed(format!(
+            "{name:?} is only in OneDrive online. Make it available on this device, then unpack it again."
+        )));
+    }
+    let file = File::open(archive)
+        .map_err(|error| Stopped::Failed(format!("Could not read {name:?}: {error}")))?;
+    let mut zip = unzip::open(file)?;
+    let listing = unzip::list(&mut zip, cancel)?;
+    Ok((zip, listing))
+}
+
+#[cfg(windows)]
+fn online_only(metadata: &fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    crate::checksum::is_online_only(metadata.file_attributes())
+}
+
+#[cfg(not(windows))]
+fn online_only(_metadata: &fs::Metadata) -> bool {
+    false
+}
+
+/// How much room unpacking needs: every file's bytes, and up to a cluster for each item.
+fn estimate(listing: &Listing) -> u64 {
+    listing
+        .total
+        .saturating_add((listing.items.len() as u64).saturating_mul(FILE_ROOM))
+}
+
+/// Makes a new, empty, uniquely named folder in `dir` to unpack into.
+fn make_temp(dir: &Path) -> io::Result<PathBuf> {
+    for _ in 0..TEMP_ATTEMPTS {
+        let n = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
+        let temp = dir.join(format!(".convertit-{}-{n}.unpacking", std::process::id()));
+        match fs::create_dir(&temp) {
+            Ok(()) => return Ok(temp),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    Err(io::ErrorKind::AlreadyExists.into())
+}
+
+/// The name the unpacked folder takes: the archive's name without its extension, without
+/// the dots and spaces Windows drops from the end of a name.
+fn folder_stem(archive: &Path) -> String {
+    let stem = archive.file_stem().unwrap_or_default().to_string_lossy();
+    let stem = stem.trim_end_matches(['.', ' ']);
+    if stem.is_empty() {
+        "Unpacked".into()
+    } else {
+        stem.into()
+    }
+}
+
+/// Renames `temp` to `stem`, or the first free name after it, in `dir`. Never replaces
+/// or merges into anything already there.
+fn publish(temp: &Path, dir: &Path, stem: &str) -> Result<PathBuf, String> {
+    for n in 1..=MAX_SUFFIX {
+        let name = if n == 1 {
+            stem.to_owned()
+        } else {
+            format!("{stem} ({n})")
+        };
+        let target = dir.join(name);
+        match rename_no_replace(temp, &target) {
+            Ok(()) => return Ok(target),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error) => {
+                return Err(format!(
+                    "The unpacked folder could not be named: {}",
+                    crate::image_convert::not_written(error.kind())
+                ));
+            }
+        }
+    }
+    Err("No free name is left for the unpacked folder next to the archive.".into())
+}
+
+/// Renames `from` to `to`, failing with `AlreadyExists` when `to` exists.
+#[cfg(windows)]
+fn rename_no_replace(from: &Path, to: &Path) -> io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
+    let wide = |path: &Path| -> Vec<u16> {
+        path.as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect()
+    };
+    let (from, to) = (wide(from), wide(to));
+    // SAFETY: both are NUL-terminated UTF-16 paths that outlive the call. No flags: an
+    // existing `to` is never replaced.
+    if unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), 0) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn rename_no_replace(from: &Path, to: &Path) -> io::Result<()> {
+    if fs::symlink_metadata(to).is_ok() {
+        return Err(io::ErrorKind::AlreadyExists.into());
+    }
+    fs::rename(from, to)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pdf_info::test_pdf::TempDir;
+    use std::io::{Cursor, Write};
+    use zip::write::SimpleFileOptions;
+
+    fn names(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// A zip of `files`, each stored uncompressed so its bytes can be found in the archive.
+    fn zip_of(files: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        let stored =
+            SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+        for (name, data) in files {
+            writer.start_file(*name, stored).unwrap();
+            writer.write_all(data).unwrap();
+        }
+        writer.finish().unwrap().into_inner()
+    }
+
+    fn unpack(archive: &Path, cancel: &AtomicBool) -> (JobEnd, Vec<f64>) {
+        let mut fractions = Vec::new();
+        let end = run(archive, cancel, &mut |update| {
+            if let JobUpdate::Progress(progress) = update {
+                fractions.push(progress.fraction.unwrap());
+            }
+        });
+        (end, fractions)
+    }
+
+    #[test]
+    fn unpacks_into_a_new_folder_with_a_free_name() {
+        let dir = TempDir::new("unzip-job");
+        let archive = dir.0.join("photos.zip");
+        fs::write(&archive, zip_of(&[("a/one.txt", b"1"), ("two.txt", b"22")])).unwrap();
+        fs::create_dir(dir.0.join("Photos")).unwrap();
+        fs::write(dir.0.join("photos (2)"), b"a file").unwrap();
+
+        let (end, fractions) = unpack(&archive, &AtomicBool::new(false));
+        let JobEnd::Finished { output, note, .. } = end else {
+            panic!("{end:?}");
+        };
+        assert_eq!(output, dir.0.join("photos (3)"));
+        assert_eq!(note, None);
+        assert_eq!(fs::read(output.join("a/one.txt")).unwrap(), b"1");
+        assert_eq!(fs::read(output.join("two.txt")).unwrap(), b"22");
+        assert_eq!(
+            names(&dir.0),
+            ["Photos", "photos (2)", "photos (3)", "photos.zip"]
+        );
+        assert!(names(&dir.0.join("Photos")).is_empty());
+        assert_eq!(fractions.first(), Some(&0.0));
+        assert_eq!(fractions.last(), Some(&1.0));
+    }
+
+    #[test]
+    fn a_refused_archive_writes_nothing() {
+        let dir = TempDir::new("unzip-job");
+        let archive = dir.0.join("evil.zip");
+        fs::write(
+            &archive,
+            zip_of(&[("fine.txt", b"x"), ("../escaped.txt", b"x")]),
+        )
+        .unwrap();
+
+        let (end, fractions) = unpack(&archive, &AtomicBool::new(false));
+        assert!(
+            matches!(&end, JobEnd::Failed { message, cleaned: true } if message.contains("points outside")),
+            "{end:?}"
+        );
+        assert!(fractions.is_empty());
+        assert_eq!(names(&dir.0), ["evil.zip"]);
+        assert!(!dir.0.parent().unwrap().join("escaped.txt").exists());
+    }
+
+    #[test]
+    fn a_damaged_file_removes_what_was_unpacked() {
+        let dir = TempDir::new("unzip-job");
+        let archive = dir.0.join("damaged.zip");
+        let mut bytes = zip_of(&[("first.txt", b"fine"), ("second.txt", b"0123456789")]);
+        let at = bytes.windows(10).position(|w| w == b"0123456789").unwrap();
+        bytes[at] = b'X';
+        fs::write(&archive, bytes).unwrap();
+
+        let (end, _) = unpack(&archive, &AtomicBool::new(false));
+        assert!(
+            matches!(&end, JobEnd::Failed { message, cleaned: true } if message.contains("is damaged")),
+            "{end:?}"
+        );
+        assert_eq!(names(&dir.0), ["damaged.zip"]);
+    }
+
+    #[test]
+    fn cancelling_removes_what_was_unpacked() {
+        let dir = TempDir::new("unzip-job");
+        let archive = dir.0.join("big.zip");
+        let data: Vec<u8> = (0..3_000_000u32).map(|i| (i * 7 % 251) as u8).collect();
+        fs::write(&archive, zip_of(&[("big.bin", &data), ("after.txt", b"x")])).unwrap();
+
+        let cancel = AtomicBool::new(false);
+        let end = run(&archive, &cancel, &mut |update| {
+            if let JobUpdate::Progress(progress) = update
+                && progress.fraction.unwrap() > 0.0
+            {
+                cancel.store(true, Ordering::SeqCst);
+            }
+        });
+        assert_eq!(end, JobEnd::Cancelled { cleaned: true });
+        assert_eq!(names(&dir.0), ["big.zip"]);
+    }
+
+    #[test]
+    fn says_how_many_links_were_left_out() {
+        let dir = TempDir::new("unzip-job");
+        let archive = dir.0.join("links.zip");
+        let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        let options = SimpleFileOptions::default();
+        writer.add_symlink("one", "../../target", options).unwrap();
+        writer.add_symlink("two", "C:/Windows", options).unwrap();
+        writer.start_file("real.txt", options).unwrap();
+        fs::write(&archive, writer.finish().unwrap().into_inner()).unwrap();
+
+        let (end, _) = unpack(&archive, &AtomicBool::new(false));
+        let JobEnd::Finished { output, note, .. } = end else {
+            panic!("{end:?}");
+        };
+        let expected = "2 links were left out: links in archives are never created.";
+        assert_eq!(note.as_deref(), Some(expected));
+        assert_eq!(names(&output), ["real.txt"]);
+    }
+
+    #[test]
+    fn names_the_folder_after_the_archive() {
+        assert_eq!(folder_stem(Path::new(r"C:\x\Photos.zip")), "Photos");
+        assert_eq!(folder_stem(Path::new(r"C:\x\notes..zip")), "notes");
+        assert_eq!(folder_stem(Path::new(r"C:\x\a.tar.zip")), "a.tar");
+        assert_eq!(folder_stem(Path::new(r"C:\x\ .zip")), "Unpacked");
+    }
+}
