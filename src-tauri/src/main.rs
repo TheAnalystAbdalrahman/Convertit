@@ -1445,12 +1445,17 @@ fn watch_input_drops(
 fn on_window_event(window: &tauri::Window, event: &WindowEvent) {
     if let WindowEvent::CloseRequested { api, .. } = event
         && window.label() == MAIN_WINDOW
-        && window.state::<convert_job::ActiveJob>().cancel_for_close()
     {
-        // Closing now would leave FFmpeg running and its temporary file behind. The job is
-        // cancelled, and its worker closes the window once it has cleaned up.
-        api.prevent_close();
-        return;
+        // Both are asked, so a conversion and a save of tagged copies running together
+        // both stop.
+        let converting = window.state::<convert_job::ActiveJob>().cancel_for_close();
+        let tagging = window.state::<tag_tool::TagState>().stop_for_close();
+        if converting || tagging {
+            // Closing now would leave FFmpeg running and temporary files behind. Each is
+            // stopped, and its worker closes the window once it has cleaned up.
+            api.prevent_close();
+            return;
+        }
     }
     let WindowEvent::DragDrop(drag) = event else {
         return;

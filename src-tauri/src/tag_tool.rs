@@ -6,9 +6,13 @@
 //! number. An edit is made in a copy, written under a temporary name beside its source and
 //! published as `<name> tagged.<extension>` once its tags read back; the source is never
 //! changed. A cover is read and checked once per save, so every file gets the same image.
+//!
+//! A copy's temporary file is recorded in the job history before it stops deleting itself,
+//! so one a crash leaves is removed at the next launch. The source is held open, with no
+//! writer allowed, while it is copied. Closing the window stops a save and waits for it.
 
-use std::fs::{self, File, Metadata, OpenOptions};
-use std::io;
+use std::fs::{File, Metadata, OpenOptions};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -20,6 +24,8 @@ use tauri_plugin_dialog::DialogExt;
 use crate::audio_tags::write::{self, CoverImage, TagEdit};
 use crate::audio_tags::{self, AudioFormat, TagError, Tags};
 use crate::convert_job::{self, JobEnd};
+use crate::job_history::JobHistory;
+use crate::job_store::Partial;
 use crate::output_file::{PublishError, ReservedOutput, drive_full};
 use crate::{free_space, inputs, media_split};
 
@@ -30,6 +36,9 @@ const MUSIC: [&str; 5] = ["mp3", "m4a", "flac", "ogg", "opus"];
 const COVERS: [&str; 3] = ["jpg", "jpeg", "png"];
 /// What a copy's name adds to its source's, as in `song tagged.mp3`.
 const LABEL: &str = "tagged";
+/// How much of a file is copied between asks whether to stop.
+const CHUNK: usize = 1 << 20;
+const IN_USE: &str = "Another program is writing to this file. Try again once it has finished.";
 
 /// Files and a cover chosen for Tags. Separate from the other tools' selections.
 #[derive(Default)]
@@ -43,9 +52,21 @@ pub struct TagState {
     /// Set, and read, only while `selection` is locked, so a new choice of files never
     /// overlaps a save of the old one.
     running: AtomicBool,
-    /// The page's ID of the run to stop. The page sends it with the save, so a Stop that
-    /// arrives before the save has started still stops it.
-    cancel_run: AtomicU64,
+    runs: Mutex<Runs>,
+}
+
+/// The save that is running, by the page's ID for it, and what was asked of it.
+#[derive(Default)]
+struct Runs {
+    /// The running save's ID; 0 when none runs.
+    active: u64,
+    /// The running save was asked to stop. It stays asked until the save ends.
+    stop: bool,
+    /// A save the page asked to stop before it started, so a Stop sent with a slow start
+    /// still stops it.
+    early: u64,
+    /// The window asked to close: close it once the save has cleaned up.
+    close_after: bool,
 }
 
 impl TagState {
@@ -87,9 +108,88 @@ impl TagState {
         write::load_cover(&path).map_err(|error| error.message().to_owned())
     }
 
-    /// Whether the page asked to stop `run`. Zero is never a run.
-    fn stopped(&self, run: u64) -> bool {
-        run != 0 && self.cancel_run.load(Ordering::Acquire) == run
+    /// Marks save `run` as running, stopped already if the page asked before it started.
+    /// Zero is never a run.
+    fn start(&self, run: u64) -> Result<(), String> {
+        if run == 0 {
+            return Err("The copies could not be saved.".into());
+        }
+        let mut runs = self
+            .runs
+            .lock()
+            .map_err(|_| "The copies could not be saved.")?;
+        let early = std::mem::take(&mut runs.early);
+        *runs = Runs {
+            active: run,
+            stop: early == run,
+            early: 0,
+            close_after: false,
+        };
+        Ok(())
+    }
+
+    /// Asks save `run` to stop. A Stop for a save that has not started is kept for it; one
+    /// for any other save is ignored, so a late Stop never stops the next.
+    fn cancel(&self, run: u64) {
+        let Ok(mut runs) = self.runs.lock() else {
+            return;
+        };
+        if run == 0 {
+            return;
+        }
+        if runs.active == run {
+            runs.stop = true;
+        } else if runs.active == 0 {
+            runs.early = run;
+        }
+    }
+
+    /// Whether the running save was asked to stop.
+    fn stopped(&self) -> bool {
+        // A poisoned lock means a panic elsewhere; stopping is the safe answer.
+        self.runs.lock().map_or(true, |runs| runs.stop)
+    }
+
+    /// Asks the running save to stop and the window to close once it has cleaned up. Returns
+    /// `false` when no save runs, so the window can close now.
+    pub fn stop_for_close(&self) -> bool {
+        let Ok(mut runs) = self.runs.lock() else {
+            return false;
+        };
+        if runs.active == 0 {
+            return false;
+        }
+        runs.stop = true;
+        runs.close_after = true;
+        true
+    }
+
+    /// Ends the running save. Returns whether the window asked to close while it ran.
+    fn finish(&self) -> bool {
+        match self.runs.lock() {
+            Ok(mut runs) => std::mem::take(&mut *runs).close_after,
+            Err(_) => true,
+        }
+    }
+}
+
+/// Where a copy's temporary file is recorded before it stops deleting itself, so one that a
+/// crash leaves behind is removed at the next launch.
+pub trait Ledger {
+    fn record(&self, partial: &Partial) -> Result<(), String>;
+    /// Called once the file is gone, published or removed.
+    fn forget(&self, partial: &Partial);
+}
+
+impl Ledger for JobHistory {
+    fn record(&self, partial: &Partial) -> Result<(), String> {
+        self.with(|store| store.record_loose(partial.clone()))
+            .map_err(|error| format!("The copy could not be started. {error}"))
+    }
+
+    fn forget(&self, partial: &Partial) {
+        // Left recorded if this fails: the next launch finds the file gone and forgets it.
+        let _ = self.with(|store| store.forget_loose(partial));
     }
 }
 
@@ -341,16 +441,36 @@ pub async fn save_tagged_copies(
             }
             let paths = chosen(&selection.0, &files)?;
             let running = claim(&state.running).ok_or(RUNNING)?;
+            state.start(run)?;
             (paths, running)
         };
-        edit.check().map_err(|error| error.message().to_owned())?;
-        let edit = edit.with_cover(|id| state.load_cover(id))?;
-        let cancel = AtomicBool::new(false);
-        save_all(&paths, &edit, &cancel, &|| state.stopped(run), &|update| {
-            // A page that is gone no longer listens; the copies are still saved.
-            let _ = channel.send(update);
+        let ready = edit
+            .check()
+            .map_err(|error| error.message().to_owned())
+            .and_then(|()| edit.with_cover(|id| state.load_cover(id)));
+        let end = ready.map(|edit| {
+            let cancel = AtomicBool::new(false);
+            save_all(
+                &paths,
+                &edit,
+                app.state::<JobHistory>().inner(),
+                &cancel,
+                &|| state.stopped(),
+                &|update| {
+                    // A page that is gone no longer listens; the copies are still saved.
+                    let _ = channel.send(update);
+                },
+            )
         });
-        Ok(())
+        // Ended before the last update is sent, so the page can start the next save at once.
+        let close = state.finish();
+        let sent = end.map(|last| {
+            let _ = channel.send(last);
+        });
+        if close {
+            let _ = window.close();
+        }
+        sent
     })
     .await
     .map_err(|_| "The copies could not be saved.".to_string())?
@@ -376,22 +496,24 @@ fn chosen(selection: &[PathBuf], files: &[usize]) -> Result<Vec<(usize, PathBuf)
     Ok(paths)
 }
 
-/// Saves each file's copy in turn, sending its outcome. `stopped` is asked before each file
-/// and while it is copied; once it says so, `cancel` is set and the run ends as cancelled.
+/// Saves each file's copy in turn, sending its outcome, and returns the update that ends the
+/// run, [`TagUpdate::Done`] or [`TagUpdate::Cancelled`], for the caller to send. `stopped` is
+/// asked before each file and while it is copied; once it says so, `cancel` is set and the
+/// run ends as cancelled.
 fn save_all(
     paths: &[(usize, PathBuf)],
     edit: &TagEdit,
+    ledger: &dyn Ledger,
     cancel: &AtomicBool,
     stopped: &dyn Fn() -> bool,
     send: &dyn Fn(TagUpdate),
-) {
+) -> TagUpdate {
     send(TagUpdate::Started { count: paths.len() });
     for (index, path) in paths {
         if stopped() {
-            send(TagUpdate::Cancelled { cleaned: true });
-            return;
+            return TagUpdate::Cancelled { cleaned: true };
         }
-        let end = tag_copy(path, edit, &|| {
+        let end = tag_copy(path, edit, ledger, &|| {
             if stopped() {
                 cancel.store(true, Ordering::SeqCst);
             }
@@ -415,18 +537,21 @@ fn save_all(
                     cleaned,
                 });
             }
-            JobEnd::Cancelled { cleaned } => {
-                send(TagUpdate::Cancelled { cleaned });
-                return;
-            }
+            JobEnd::Cancelled { cleaned } => return TagUpdate::Cancelled { cleaned },
         }
     }
-    send(TagUpdate::Done);
+    TagUpdate::Done
 }
 
 /// Copies `source` beside it with `edit` made in its tags, as `<name> tagged.<extension>`.
-/// `stop` is asked between steps; a copy that is stopped or fails is removed.
-pub fn tag_copy(source: &Path, edit: &TagEdit, stop: &dyn Fn() -> bool) -> JobEnd {
+/// `stop` is asked between steps and while the file is copied; a copy that is stopped or
+/// fails is removed. The temporary file is recorded in `ledger` until it is gone.
+pub fn tag_copy(
+    source: &Path,
+    edit: &TagEdit,
+    ledger: &dyn Ledger,
+    stop: &dyn Fn() -> bool,
+) -> JobEnd {
     let failed = |message: &str| JobEnd::Failed {
         message: message.to_owned(),
         cleaned: true,
@@ -444,9 +569,10 @@ pub fn tag_copy(source: &Path, edit: &TagEdit, stop: &dyn Fn() -> bool) -> JobEn
     ) else {
         return failed(TagError::Unsupported.message());
     };
-    let before = match fs::symlink_metadata(source) {
-        Ok(meta) if meta.is_file() => meta,
-        _ => return failed("This file could not be read."),
+    // Held until the copy is made, so no other program can write the file meanwhile.
+    let (mut from, before) = match open_source(source) {
+        Ok(opened) => opened,
+        Err(message) => return failed(message),
     };
     let cover = match &edit.cover {
         write::Change::Set(image) => image.bytes().len() as u64,
@@ -456,58 +582,159 @@ pub fn tag_copy(source: &Path, edit: &TagEdit, stop: &dyn Fn() -> bool) -> JobEn
         return failed(&message);
     }
     let cancel = AtomicBool::new(false);
-    let discard = |reserved: ReservedOutput, message: String| {
-        if stop() {
+    // `None` when the copy was stopped; a copy that failed ends as cancelled too if a stop
+    // was asked for meanwhile.
+    let discard = |reserved: ReservedOutput, message: Option<String>| {
+        if message.is_none() || stop() {
             cancel.store(true, Ordering::SeqCst);
         }
-        convert_job::discard(reserved, &cancel, message)
+        convert_job::discard(reserved, &cancel, message.unwrap_or_default())
     };
+    let (reserved, partial) = match reserve(dir, ledger) {
+        Ok(reserved) => reserved,
+        Err(end) => return end,
+    };
+    let end = (|| {
+        if let Err(copied) = copy_into(&mut from, reserved.temp_path(), &before, stop) {
+            let message = match copied {
+                Copied::Stopped => None,
+                Copied::Failed(message) => Some(message),
+            };
+            return discard(reserved, message);
+        }
+        drop(from);
+        fill_and_publish(
+            reserved, format, edit, dir, &stem, extension, stop, &discard,
+        )
+    })();
+    let gone = match &end {
+        JobEnd::Finished { .. } => true,
+        JobEnd::Cancelled { cleaned }
+        | JobEnd::Failed { cleaned, .. }
+        | JobEnd::Skipped { cleaned, .. } => *cleaned,
+    };
+    if gone {
+        ledger.forget(&partial);
+    }
+    end
+}
+
+/// Reserves a temporary file in `dir` and records it in `ledger` before keeping it. The file
+/// deletes itself if the process ends before it is recorded, and is removed at the next
+/// launch if the process ends after.
+fn reserve(dir: &Path, ledger: &dyn Ledger) -> Result<(ReservedOutput, Partial), JobEnd> {
     let not_created =
         |error: PublishError| format!("The copy could not be created next to the file. {error}");
-    let mut reserved = match ReservedOutput::create(dir) {
-        Ok(reserved) => reserved,
-        Err(error) => return failed(&not_created(error)),
-    };
+    let failed = |message: String, cleaned: bool| JobEnd::Failed { message, cleaned };
+    let mut reserved =
+        ReservedOutput::create(dir).map_err(|error| failed(not_created(error), true))?;
+    let partial = Partial::reserved(&reserved);
+    // Not recorded: dropping it removes it.
+    ledger
+        .record(&partial)
+        .map_err(|message| failed(message, true))?;
     if let Err(error) = reserved.keep() {
-        return discard(reserved, not_created(error));
+        let cleaned = reserved.discard().is_ok();
+        if cleaned {
+            ledger.forget(&partial);
+        }
+        return Err(failed(not_created(error), cleaned));
     }
-    if let Err(message) = copy_into(source, reserved.temp_path(), &before) {
-        return discard(reserved, message);
-    }
+    Ok((reserved, partial))
+}
+
+/// Tags the copy in `reserved` and publishes it beside its source.
+#[allow(clippy::too_many_arguments)]
+fn fill_and_publish(
+    reserved: ReservedOutput,
+    format: AudioFormat,
+    edit: &TagEdit,
+    dir: &Path,
+    stem: &str,
+    extension: &str,
+    stop: &dyn Fn() -> bool,
+    discard: &dyn Fn(ReservedOutput, Option<String>) -> JobEnd,
+) -> JobEnd {
     if stop() {
-        return discard(reserved, String::new());
+        return discard(reserved, None);
     }
     if let Err(error) = write::edit(reserved.temp_path(), format, edit) {
-        return discard(reserved, error.message().to_owned());
+        return discard(reserved, Some(error.message().to_owned()));
     }
     if stop() {
-        return discard(reserved, String::new());
+        return discard(reserved, None);
     }
     let extension = extension.to_ascii_lowercase();
     // Planned from a name in another folder, so the planner does not skip the name as the
     // source's own.
-    let named = PathBuf::from(LABEL).join(media_split::named_part(&stem, LABEL, &extension));
+    let named = PathBuf::from(LABEL).join(media_split::named_part(stem, LABEL, &extension));
     convert_job::publish_planned(reserved, dir, &named, &extension)
 }
 
-/// Copies `source`, as `before` describes it, into `temp`. A source that changes while it is
-/// copied is refused rather than copied half old and half new.
-fn copy_into(source: &Path, temp: &Path, before: &Metadata) -> Result<(), String> {
-    let unreadable = || "This file could not be read.".to_string();
-    let mut from = File::open(source).map_err(|_| unreadable())?;
+/// Opens `source` itself, never a link's target, to copy it. Others may keep reading it, but
+/// nobody can write, rename or delete it until the handle closes, so the copy cannot be half
+/// old and half new. A file another program already has open for writing is refused.
+fn open_source(source: &Path) -> Result<(File, Metadata), &'static str> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ};
+    let unreadable = "This file could not be read.";
+    let file = OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ)
+        // A link opened here is the link itself, which is refused below.
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(source)
+        .map_err(|error| match error.raw_os_error() {
+            // ERROR_SHARING_VIOLATION
+            Some(32) => IN_USE,
+            _ => unreadable,
+        })?;
+    match file.metadata() {
+        Ok(meta) if meta.is_file() => Ok((file, meta)),
+        _ => Err(unreadable),
+    }
+}
+
+/// Why a copy was not made.
+enum Copied {
+    Stopped,
+    Failed(String),
+}
+
+/// Copies `from`, as `before` describes it, into `temp`, asking `stop` after each chunk.
+fn copy_into(
+    from: &mut File,
+    temp: &Path,
+    before: &Metadata,
+    stop: &dyn Fn() -> bool,
+) -> Result<(), Copied> {
+    let unreadable = || Copied::Failed("This file could not be read.".into());
+    let unwritten = |error: io::Error| Copied::Failed(not_written(error.kind()));
     let mut to = OpenOptions::new()
         .write(true)
         .truncate(true)
         .open(temp)
-        .map_err(|error| not_written(error.kind()))?;
-    io::copy(&mut from, &mut to).map_err(|error| match error.kind() {
-        kind if drive_full(kind).is_some() => not_written(kind),
-        _ => unreadable(),
-    })?;
-    to.sync_all().map_err(|error| not_written(error.kind()))?;
+        .map_err(unwritten)?;
+    let mut chunk = vec![0; CHUNK];
+    loop {
+        let read = match from.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(read) => read,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => return Err(unreadable()),
+        };
+        to.write_all(&chunk[..read]).map_err(unwritten)?;
+        if stop() {
+            return Err(Copied::Stopped);
+        }
+    }
+    to.sync_all().map_err(unwritten)?;
+    // Nobody could write it while it was held; checked as well, in case anything did.
     let after = from.metadata().map_err(|_| unreadable())?;
     if after.len() != before.len() || after.modified().ok() != before.modified().ok() {
-        return Err("The file changed while it was copied. Try again once it has settled.".into());
+        return Err(Copied::Failed(
+            "The file changed while it was copied. Try again once it has settled.".into(),
+        ));
     }
     Ok(())
 }
@@ -519,10 +746,10 @@ fn not_written(kind: io::ErrorKind) -> String {
     }
 }
 
-/// Stops the save running as `run`.
+/// Stops the save running as `run`, or about to.
 #[tauri::command]
 pub fn cancel_tagging(run: u64, state: tauri::State<'_, TagState>) {
-    state.cancel_run.store(run, Ordering::Release);
+    state.cancel(run);
 }
 
 #[cfg(test)]

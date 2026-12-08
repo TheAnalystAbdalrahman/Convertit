@@ -577,10 +577,6 @@ impl JobStore {
 
     /// Records an output reserved outside any job, before anything is written to it, so one
     /// that a crash leaves behind is removed at the next launch.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the Tags tool's copies are its first user (#133)")
-    )]
     pub fn record_loose(&mut self, partial: Partial) -> Result<(), JobError> {
         if self.loose.contains(&partial) {
             return Ok(());
