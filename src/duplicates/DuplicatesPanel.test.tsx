@@ -2,7 +2,7 @@
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, assert, beforeEach, test, vi } from 'vitest';
-import { I18nProvider, type Locale } from '../i18n/i18n';
+import { I18nProvider, isolate, type Locale } from '../i18n/i18n';
 import { axeProblems } from '../testing/axe';
 import type { GroupView, ScanUpdate, Skipped } from './model';
 
@@ -241,7 +241,7 @@ test('the chosen folders and the move summary follow a change of language', asyn
   act(() => root.render(page('ar')));
   assert.include(
     statuses(),
-    'اختير مجلدان: Photos، Backup. استُبعد مجلد واحد: ليس على قرص محلي، أو يُوصل إليه عبر رابط، أو هو مجلد نظام.',
+    `اختير مجلدان: ${isolate('Photos')}، ${isolate('Backup')}. استُبعد مجلد واحد: ليس على قرص محلي، أو يُوصل إليه عبر رابط، أو هو مجلد نظام.`,
   );
   assert.include(statuses(), 'نُقلت نسخة واحدة إلى سلة المحذوفات. بقيت نسخة واحدة في مكانها.');
 });

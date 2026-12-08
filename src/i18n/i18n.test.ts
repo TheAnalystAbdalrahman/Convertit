@@ -7,6 +7,7 @@ import { en } from './en';
 import {
   createI18n,
   I18nProvider,
+  isolate,
   languageName,
   LOCALES,
   pickLocale,
@@ -101,7 +102,7 @@ test('Arabic counted lines keep their number, take the right case, and say آخ�
   const digits = new Intl.NumberFormat('ar');
   // The dual after a preposition or a verbal noun takes its other form.
   assert.strictEqual(t('merge.total', { count: 2 }), 'سيحتوي ملف PDF المدمج على صفحتين.');
-  assert.strictEqual(t('pages.makes', { count: 2, name: 'a.pdf' }), 'يُنشئ a.pdf من صفحتين.');
+  assert.strictEqual(t('pages.makes', { count: 2, name: 'a.pdf' }), `يُنشئ ${isolate('a.pdf')} من صفحتين.`);
   assert.strictEqual(t('rename.renamed', { count: 2 }), 'أُعيدت تسمية ملفين. يمكنك التراجع عن ذلك.');
   assert.include(t('rename.unlisted', { count: 2 }), 'فحص مجلدين');
   assert.strictEqual(t('inspect.read', { count: 2 }), 'تمت قراءة ملفين.');
@@ -188,6 +189,38 @@ test('components get the provider’s language, and English outside any provider
   assert.strictEqual(seen.length, 2);
   assert.notStrictEqual(seen[0], seen[1]);
   act(() => root.unmount());
+});
+
+test('a name written the other way keeps its own direction inside a sentence', () => {
+  const english = createI18n('en', en).t;
+  const arabic = createI18n('ar', ar).t;
+  // A Latin name in Arabic, and an Arabic name in English, are isolated; the marks are invisible.
+  assert.strictEqual(arabic('job.saved', { name: 'report (1).pdf' }), `حُفظ ${isolate('report (1).pdf')} بجوار الأصل.`);
+  assert.strictEqual(english('job.saved', { name: 'تقرير (1).pdf' }), `Saved ${isolate('تقرير (1).pdf')} next to the original.`);
+  assert.strictEqual(isolate('a'), '\u2068a\u2069');
+  // Text already written the page's way, and numbers, are left as they are.
+  assert.strictEqual(english('job.saved', { name: 'report (1).pdf' }), 'Saved report (1).pdf next to the original.');
+  assert.strictEqual(arabic('job.saved', { name: 'تقرير' }), 'حُفظ تقرير بجوار الأصل.');
+  assert.strictEqual(arabic('convert.atOnceCount', { count: 3 }), new Intl.NumberFormat('ar').format(3));
+  // Isolate marks in a name, which Windows allows, are paired first: a stray closing mark is
+  // dropped and an open one is closed, so the name stays inside its own isolate.
+  assert.strictEqual(arabic('job.saved', { name: 'report\u2069 (1).pdf' }), `حُفظ \u2068report (1).pdf\u2069 بجوار الأصل.`);
+  assert.strictEqual(arabic('job.saved', { name: 'report\u2068 (1).pdf' }), `حُفظ \u2068report\u2068 (1).pdf\u2069\u2069 بجوار الأصل.`);
+  assert.strictEqual(isolate('a\u2069b\u2067c'), '\u2068ab\u2067c\u2069\u2069');
+  // A name written the page's way is not wrapped, but an isolate it leaves open is still closed.
+  assert.strictEqual(arabic('job.saved', { name: 'تقرير\u2066' }), 'حُفظ تقرير\u2066\u2069 بجوار الأصل.');
+  assert.strictEqual(english('job.saved', { name: 'report\u2067' }), 'Saved report\u2067\u2069 next to the original.');
+  // An override or embedding mark is isolated even in text written the page's way.
+  assert.strictEqual(english('job.saved', { name: 'abc\u202Edef' }), `Saved \u2068abc\u202Edef\u2069 next to the original.`);
+  // Arabic digits and punctuation are not letters written right to left.
+  assert.strictEqual(english('job.saved', { name: '١٢، ٣' }), 'Saved ١٢، ٣ next to the original.');
+  // A message given as a value is in the page's language: its own isolated names do not make
+  // the whole value isolated again, which would turn a list of them the other way.
+  const names = { key: 'duplicates.namesJoin', params: { first: 'Photos', next: 'Backup' } } as const;
+  assert.strictEqual(
+    say({ key: 'duplicates.chosen', params: { count: 2, names } }, arabic),
+    `اختير مجلدان: ${isolate('Photos')}، ${isolate('Backup')}.`,
+  );
 });
 
 test('a kept message is written when it is shown, its own messages included', () => {
