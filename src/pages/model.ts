@@ -78,10 +78,14 @@ const NAME_BUDGET = 255 - 8;
 /** The new PDF's name as Rust gives it, unless a file of that name is already there: a
  * long stem is shortened so the name fits, and dots and spaces that would end it go. */
 export function outputName(name: string, action: PageAction): string {
+  return labelledName(name, action === 'rotate' ? 'rotated' : action === 'delete' ? 'pages deleted' : 'pages extracted');
+}
+
+/** `<stem> <label>.pdf`, as Rust's `named_part` names a new PDF made from `name`. */
+export function labelledName(name: string, label: string): string {
   // Rust's `file_stem`: a leading dot does not start an extension.
   const dot = name.lastIndexOf('.');
   const stem = dot > 0 ? name.slice(0, dot) : name;
-  const label = action === 'rotate' ? 'rotated' : action === 'delete' ? 'pages deleted' : 'pages extracted';
   const tail = ` ${label}.pdf`;
   let kept = '';
   for (const char of stem) {

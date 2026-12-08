@@ -156,6 +156,10 @@ button {
   --accent: var(--sky);
 }
 
+[data-tool='passwords'] {
+  --accent: var(--ember);
+}
+
 [data-tool='metadata'] {
   --accent: var(--violet);
 }
