@@ -35,6 +35,8 @@ const PAGE: Noun = { one: 'صفحة واحدة', two: 'صفحتان', few: '{cou
 const PAGES: Noun = { ...PAGE, two: 'صفحتين' };
 const PART: Noun = { one: 'جزء واحد', two: 'جزآن', few: '{count} أجزاء', many: '{count} جزءًا', other: '{count} جزء' };
 const PARTS: Noun = { ...PART, two: 'جزأين' };
+// The nominative dual, for a count that stands as the subject.
+const ITEM: Noun = { one: 'عنصر واحد', two: 'عنصران', few: '{count} عناصر', many: '{count} عنصرًا', other: '{count} عنصر' };
 const ITEMS: Noun = { one: 'عنصر واحد', two: 'عنصرين', few: '{count} عناصر', many: '{count} عنصرًا', other: '{count} عنصر' };
 const LINE: Noun = { one: 'سطر واحد', two: 'سطران', few: '{count} أسطر', many: '{count} سطرًا', other: '{count} سطر' };
 const CHANNEL: Noun = { one: 'قناة واحدة', two: 'قناتان', few: '{count} قنوات', many: '{count} قناة', other: '{count} قناة' };
@@ -358,6 +360,35 @@ export const ar: Catalogue = {
     startFailed: 'تعذّر بدء الضغط.',
     cancelFailed: 'تعذّر إلغاء الضغط.',
     fileCancelFailed: 'تعذّر إلغاء الملف.',
+  },
+  zip: {
+    title: 'إنشاء ملف zip',
+    intro:
+      'اختر ملفات ومجلدات لحزمها في ملف zip واحد بجوار أولها. تُحزم المجلدات بكل ما فيها، بما في ذلك المجلدات الفارغة. تُستبعد الروابط، ولا تُغيَّر الأصول أبدًا.',
+    addFiles: 'إضافة ملفات…',
+    addFolders: 'إضافة مجلدات…',
+    clear: 'مسح القائمة',
+    items: plural((n) => `${n} للحزم في ملف zip`, ITEM),
+    folder: 'مجلد',
+    file: 'ملف',
+    none: 'أضف ملفات أو مجلدات لحزمها في ملف zip.',
+    start: 'حزم',
+    cancel: 'إلغاء',
+    cancelling: 'جارٍ الإلغاء…',
+    progress: 'تقدم الحزم',
+    packing: 'جارٍ الحزم…',
+    packingPercent: 'جارٍ الحزم: {percent}٪',
+    checking: 'جارٍ التحقق من ملف zip…',
+    saved: 'حُفظ {name} بجوار {first}.',
+    withNote: '{saved} {note}',
+    cancelled: 'أُلغي الحزم. لم يُحتفظ بأي ملف zip.',
+    cancelledNotRemoved: 'أُلغي الحزم، لكن تعذّر حذف ملف مؤقت.',
+    showInFolder: 'إظهار في المجلد',
+    pickFailed: 'تعذّر فتح نافذة الاختيار.',
+    clearFailed: 'تعذّر مسح القائمة.',
+    startFailed: 'تعذّر بدء الحزم.',
+    cancelFailed: 'تعذّر إلغاء الحزم.',
+    folderFailed: 'تعذّر فتح المجلد.',
   },
   merge: {
     title: 'دمج',
@@ -758,6 +789,7 @@ export const ar: Catalogue = {
       checksums: 'قيم التحقق',
       tags: 'الوسوم',
       duplicates: 'النسخ المكررة',
+      archives: 'الأرشيفات',
     },
     plan: {
       convert: 'تحويل الصوت والفيديو والصور والمستندات بين الصيغ.',
@@ -770,6 +802,7 @@ export const ar: Catalogue = {
       checksums: 'حساب قيم التحقق SHA-256 ومقارنتها بقيمة متوقعة.',
       tags: 'تعديل العنوان والفنان والألبوم والغلاف لملفات الموسيقى، ملفًا واحدًا أو عدة ملفات معًا.',
       duplicates: 'العثور على الملفات ذات المحتوى نفسه ونقل النسخ الزائدة إلى سلة المحذوفات.',
+      archives: 'حزم الملفات والمجلدات في ملف zip، وفك أرشيفات Zip و7z.',
     },
     planned: 'المخطط: {plan}',
     note: {
@@ -779,6 +812,7 @@ export const ar: Catalogue = {
       split: 'يُحفظ كل جزء بجوار الأصل، الذي لا يُغيَّر أبدًا.',
       pages: 'يُحفظ ملف PDF الجديد بجوار الأصل، الذي لا يُغيَّر أبدًا.',
       metadata: 'يُحفظ كل ملف جديد بجوار الأصل، الذي لا يُغيَّر أبدًا.',
+      archives: 'يُحفظ ملف zip بجوار أول عنصر مختار. الأصول لا تُغيَّر أبدًا.',
     },
     dropHint: {
       convert: 'أفلت هنا ملفات MP4 أو M4A أو WAV، أو صور JPEG أو PNG أو WebP، أو',

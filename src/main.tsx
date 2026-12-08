@@ -3,6 +3,7 @@ import { StrictMode, useCallback, useEffect, useLayoutEffect, useRef, useState }
 import { flushSync } from 'react-dom';
 import { createRoot } from 'react-dom/client';
 import { ChecksumsPanel } from './checksums/ChecksumsPanel';
+import { ZipPanel } from './zip/ZipPanel';
 import { CompressPanel } from './compress/CompressPanel';
 import { ConvertPanel } from './convert/ConvertPanel';
 import { DuplicatesPanel } from './duplicates/DuplicatesPanel';
@@ -51,6 +52,7 @@ const TOOLS = [
   'checksums',
   'tags',
   'duplicates',
+  'archives',
 ] as const;
 
 type Tool = (typeof TOOLS)[number];
@@ -391,6 +393,8 @@ function App({ locale, onLocale }: { locale: Locale; onLocale: (locale: Locale) 
   const isChecksums = active === 'checksums';
   const isTags = active === 'tags';
   const isDuplicates = active === 'duplicates';
+  const isArchives = active === 'archives';
+  const note = input ?? (isArchives ? 'archives' : null);
 
   function beginTransition() {
     transitionRef.current = true;
@@ -568,10 +572,13 @@ function App({ locale, onLocale }: { locale: Locale; onLocale: (locale: Locale) 
         <div hidden={!isDuplicates}>
           <DuplicatesPanel desktop={desktop} />
         </div>
+        <div hidden={!isArchives}>
+          <ZipPanel desktop={desktop} />
+        </div>
         <p className="drop-notice" role="status">
           {say(dropNotice, t)}
         </p>
-        {input && <p className="note">{t(`shell.note.${input}`)}</p>}
+        {note && <p className="note">{t(`shell.note.${note}`)}</p>}
       </main>
     </div>
   );
