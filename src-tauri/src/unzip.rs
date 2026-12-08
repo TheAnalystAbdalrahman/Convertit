@@ -14,21 +14,24 @@
 //!   refused.
 //!
 //! Links are left out and counted, never created. [`extract`] then writes the checked
-//! entries into a new, empty folder. It creates each file new, so it never replaces
-//! anything, and it checks each folder it makes is a plain folder before it writes inside
-//! it. Every byte is counted against the size the archive declares, and the zip reader
-//! checks each file's CRC.
+//! entries into a new, empty folder. No path inside that folder is ever resolved: each
+//! folder is opened by its one name inside the folder above it, and must be a plain folder,
+//! not a link; each file is created new by its one name inside its folder, so nothing is
+//! replaced or written through a link, even one put there while unpacking. Every byte is
+//! counted against the size the archive declares, and the zip reader checks each file's
+//! CRC.
 
 // The extract job uses this in the next change.
 #![allow(dead_code)]
 
-use std::collections::{HashMap, HashSet};
-use std::fs::{self, OpenOptions};
+use std::collections::HashMap;
 use std::io::{self, Read, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use zip::{CompressionMethod, ZipArchive};
+
+use crate::archive_name::{check_part, fold};
 
 pub use crate::zip_create::Stopped;
 
@@ -276,64 +279,6 @@ pub(crate) fn components(name: &str) -> Result<(Vec<String>, bool), &'static str
     Ok((parts, folder))
 }
 
-/// Says why Windows could not hold `part` as one file or folder name, if it could not.
-fn check_part(part: &str) -> Result<(), &'static str> {
-    if part.contains(':') {
-        return Err("names a drive or a stream (\":\")");
-    }
-    if part
-        .chars()
-        .any(|c| c < ' ' || matches!(c, '<' | '>' | '"' | '|' | '?' | '*'))
-    {
-        return Err("holds characters Windows does not allow in names");
-    }
-    if part.ends_with(['.', ' ']) {
-        return Err("ends with a dot or a space, which Windows drops");
-    }
-    if part.encode_utf16().count() > 255 {
-        return Err("has a name longer than Windows allows");
-    }
-    if reserved(part) {
-        return Err("uses a name Windows keeps for devices");
-    }
-    Ok(())
-}
-
-/// Whether Windows keeps `part` for a device, with or without an extension.
-fn reserved(part: &str) -> bool {
-    let stem = part
-        .split('.')
-        .next()
-        .unwrap_or(part)
-        .trim_end_matches(' ')
-        .to_ascii_uppercase();
-    if matches!(
-        stem.as_str(),
-        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
-    ) {
-        return true;
-    }
-    let mut chars = stem.chars();
-    let prefix: String = chars.by_ref().take(3).collect();
-    let digit = chars.next();
-    (prefix == "COM" || prefix == "LPT")
-        && matches!(digit, Some('0'..='9' | '¹' | '²' | '³'))
-        && chars.next().is_none()
-}
-
-/// The key Windows compares a name by: each character in upper case.
-fn fold(path: &str) -> String {
-    path.chars()
-        .map(|c| {
-            let mut upper = c.to_uppercase();
-            match (upper.next(), upper.next()) {
-                (Some(one), None) => one,
-                _ => c,
-            }
-        })
-        .collect()
-}
-
 /// Records where an entry and its folders unpack to, or refuses it when it would land
 /// where another entry does: two files, or a file and a folder, of one name. Two folders
 /// of one name are one folder.
@@ -394,12 +339,20 @@ fn shown(path: &Path) -> String {
 }
 
 /// Writes checked items into a target folder, for Zip and 7z archives alike.
+///
+/// No path inside the target is ever resolved. Each folder is opened by its one name
+/// inside the handle of the folder above it, without following a link, and each file is
+/// created by its one name inside its folder's handle. So a folder swapped for a link at
+/// any moment is refused, never written through, and the folders being written into
+/// cannot be renamed while their handles are held.
 pub(crate) struct Unpacker<'a> {
     target: &'a Path,
     cancel: &'a AtomicBool,
     progress: &'a mut dyn FnMut(u64),
-    /// Folders made and checked so far.
-    made: HashSet<PathBuf>,
+    /// The target folder, once opened.
+    root: Option<at::Folder>,
+    /// The folders, from the target down, that the last item went into.
+    open: Vec<(String, at::Folder)>,
     buffer: Vec<u8>,
     /// Bytes written so far.
     done: u64,
@@ -415,7 +368,8 @@ impl<'a> Unpacker<'a> {
             target,
             cancel,
             progress,
-            made: HashSet::new(),
+            root: None,
+            open: Vec::new(),
             buffer: vec![0; CHUNK],
             done: 0,
         }
@@ -424,7 +378,8 @@ impl<'a> Unpacker<'a> {
     /// Makes a folder item, and the folders it is in.
     pub(crate) fn folder(&mut self, item: &Item) -> Result<(), Stopped> {
         check_cancel(self.cancel)?;
-        self.make_folders(&item.path)
+        self.enter(&item.path)?;
+        Ok(())
     }
 
     /// Writes a file item as a new file from `data`, which must hold exactly its declared
@@ -432,14 +387,15 @@ impl<'a> Unpacker<'a> {
     pub(crate) fn file(&mut self, item: &Item, data: &mut dyn Read) -> Result<(), Stopped> {
         check_cancel(self.cancel)?;
         let shown = shown(&item.path);
-        self.make_folders(item.path.parent().unwrap_or(Path::new("")))?;
+        let name = item
+            .path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned());
+        let name = name.ok_or_else(|| refused(&shown, "has no name"))?;
+        let folder = self.enter(item.path.parent().unwrap_or(Path::new("")))?;
         let damaged = || refused(&shown, "is damaged");
         let not_written = |error: io::Error| failed(format!("Could not write {shown:?}: {error}"));
-        let mut out = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(self.target.join(&item.path))
-            .map_err(not_written)?;
+        let mut out = folder.new_file(&name).map_err(not_written)?;
         let mut written = 0u64;
         loop {
             check_cancel(self.cancel)?;
@@ -463,41 +419,256 @@ impl<'a> Unpacker<'a> {
         Ok(())
     }
 
-    /// Makes `relative`'s folders inside the target, checking each is a plain folder, not
-    /// a link put there since, before anything is written inside it.
-    fn make_folders(&mut self, relative: &Path) -> Result<(), Stopped> {
-        let mut path = self.target.to_path_buf();
-        for part in relative.components() {
-            path.push(part);
-            if self.made.contains(&path) {
-                continue;
+    /// Opens, making them where missing, `relative`'s folders inside the target, each a
+    /// plain folder opened inside the one above it, and returns the innermost.
+    fn enter(&mut self, relative: &Path) -> Result<&at::Folder, Stopped> {
+        if self.root.is_none() {
+            let root = at::Folder::root(self.target).map_err(|error| {
+                failed(format!("Could not open the folder to unpack into: {error}"))
+            })?;
+            self.root = Some(root.ok_or_else(|| {
+                failed("The folder to unpack into is not a plain folder, so nothing was unpacked.")
+            })?);
+        }
+        let parts: Vec<String> = relative
+            .components()
+            .map(|part| part.as_os_str().to_string_lossy().into_owned())
+            .collect();
+        let kept = self
+            .open
+            .iter()
+            .zip(&parts)
+            .take_while(|((open, _), part)| open == *part)
+            .count();
+        self.open.truncate(kept);
+        for depth in kept..parts.len() {
+            let parent = match self.open.last() {
+                Some((_, folder)) => folder,
+                None => self.root.as_ref().expect("opened above"),
+            };
+            let shown = parts[..=depth].join("/");
+            let folder = parent
+                .folder(&parts[depth])
+                .map_err(|error| failed(format!("Could not make the folder {shown:?}: {error}")))?;
+            let folder = folder.ok_or_else(|| {
+                failed(format!(
+                    "{shown:?} is not a plain folder, so nothing was unpacked into it."
+                ))
+            })?;
+            self.open.push((parts[depth].clone(), folder));
+        }
+        Ok(match self.open.last() {
+            Some((_, folder)) => folder,
+            None => self.root.as_ref().expect("opened above"),
+        })
+    }
+}
+
+/// Folders opened, and files created, by one name inside a folder handle.
+#[cfg(windows)]
+mod at {
+    use std::fs::{File, OpenOptions};
+    use std::io;
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::{AsRawHandle, FromRawHandle};
+    use std::path::Path;
+    use std::ptr::{null, null_mut};
+    use windows_sys::Wdk::Foundation::OBJECT_ATTRIBUTES;
+    use windows_sys::Wdk::Storage::FileSystem::{
+        FILE_CREATE, FILE_DIRECTORY_FILE, FILE_NON_DIRECTORY_FILE, FILE_OPEN_IF,
+        FILE_OPEN_REPARSE_POINT, FILE_SYNCHRONOUS_IO_NONALERT, NtCreateFile,
+    };
+    use windows_sys::Win32::Foundation::{
+        ERROR_DIRECTORY, OBJ_CASE_INSENSITIVE, RtlNtStatusToDosError, UNICODE_STRING,
+    };
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_ADD_FILE, FILE_ADD_SUBDIRECTORY, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL,
+        FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+        FILE_GENERIC_WRITE, FILE_READ_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TRAVERSE,
+        FileAttributeTagInfo, GetFileInformationByHandleEx, SYNCHRONIZE,
+    };
+    use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
+
+    const FOLDER_ACCESS: u32 =
+        FILE_TRAVERSE | FILE_ADD_FILE | FILE_ADD_SUBDIRECTORY | FILE_READ_ATTRIBUTES | SYNCHRONIZE;
+    /// Others may read and write inside a held folder, but not rename or delete it.
+    const FOLDER_SHARE: u32 = FILE_SHARE_READ | FILE_SHARE_WRITE;
+
+    /// An open, plain folder.
+    pub(super) struct Folder(File);
+
+    impl Folder {
+        /// Opens the folder at `path` itself, or `None` if it is not a plain folder.
+        pub(super) fn root(path: &Path) -> io::Result<Option<Folder>> {
+            let file = OpenOptions::new()
+                .access_mode(FOLDER_ACCESS)
+                .share_mode(FOLDER_SHARE)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+                .open(path)?;
+            Ok(plain_folder(&file)?.then_some(Folder(file)))
+        }
+
+        /// Opens the folder `name` inside this one, making it if missing, or `None` if
+        /// `name` is there but is a file, a link or another reparse point.
+        pub(super) fn folder(&self, name: &str) -> io::Result<Option<Folder>> {
+            let options =
+                FILE_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT;
+            match open(
+                &self.0,
+                name,
+                FOLDER_ACCESS,
+                FOLDER_SHARE,
+                FILE_OPEN_IF,
+                options,
+            ) {
+                Ok(file) => Ok(plain_folder(&file)?.then_some(Folder(file))),
+                Err(error) if error.raw_os_error() == Some(ERROR_DIRECTORY as i32) => Ok(None),
+                Err(error) => Err(error),
             }
-            let shown = shown(path.strip_prefix(self.target).unwrap_or(&path));
+        }
+
+        /// Creates the file `name` inside this folder. Anything already there, in any
+        /// case, gives `AlreadyExists`: nothing is replaced or followed.
+        pub(super) fn new_file(&self, name: &str) -> io::Result<File> {
+            let options =
+                FILE_NON_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT;
+            open(
+                &self.0,
+                name,
+                FILE_GENERIC_WRITE,
+                FILE_SHARE_READ,
+                FILE_CREATE,
+                options,
+            )
+        }
+    }
+
+    /// Whether `file` is a folder that is not a link or other reparse point.
+    fn plain_folder(file: &File) -> io::Result<bool> {
+        /// Mirrors `FILE_ATTRIBUTE_TAG_INFO`.
+        #[repr(C)]
+        #[derive(Default)]
+        struct Tag {
+            attributes: u32,
+            reparse_tag: u32,
+        }
+        let mut tag = Tag::default();
+        // SAFETY: `tag` is a live, writable buffer of exactly its size, and the handle stays
+        // open for the call.
+        let ok = unsafe {
+            GetFileInformationByHandleEx(
+                file.as_raw_handle(),
+                FileAttributeTagInfo,
+                (&raw mut tag).cast(),
+                size_of::<Tag>() as u32,
+            )
+        };
+        if ok == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(tag.attributes & FILE_ATTRIBUTE_DIRECTORY != 0
+            && tag.attributes & FILE_ATTRIBUTE_REPARSE_POINT == 0)
+    }
+
+    /// Opens `name`, one name component, inside the folder behind `root` with NtCreateFile
+    /// and `RootDirectory`, so no path is parsed above it.
+    fn open(
+        root: &File,
+        name: &str,
+        access: u32,
+        share: u32,
+        disposition: u32,
+        options: u32,
+    ) -> io::Result<File> {
+        if name.is_empty() || name == "." || name == ".." || name.contains(['/', '\\']) {
+            return Err(io::Error::from(io::ErrorKind::InvalidInput));
+        }
+        let wide: Vec<u16> = name.encode_utf16().collect();
+        let bytes = u16::try_from(wide.len() * 2)
+            .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
+        let object_name = UNICODE_STRING {
+            Length: bytes,
+            MaximumLength: bytes,
+            Buffer: wide.as_ptr().cast_mut(),
+        };
+        let attributes = OBJECT_ATTRIBUTES {
+            Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
+            RootDirectory: root.as_raw_handle(),
+            ObjectName: &object_name,
+            Attributes: OBJ_CASE_INSENSITIVE,
+            SecurityDescriptor: null(),
+            SecurityQualityOfService: null(),
+        };
+        let mut handle = null_mut();
+        // SAFETY: an all-zero IO_STATUS_BLOCK is valid.
+        let mut status_block: IO_STATUS_BLOCK = unsafe { std::mem::zeroed() };
+        // SAFETY: `attributes` points to `object_name`, which points to `wide`; all three
+        // and `root` outlive the call. FILE_SYNCHRONOUS_IO_NONALERT makes the call complete
+        // before it returns, so `status_block` is not written later.
+        let status = unsafe {
+            NtCreateFile(
+                &mut handle,
+                access,
+                &attributes,
+                &mut status_block,
+                null(),
+                FILE_ATTRIBUTE_NORMAL,
+                share,
+                disposition,
+                options,
+                null(),
+                0,
+            )
+        };
+        if status < 0 {
+            // SAFETY: RtlNtStatusToDosError only maps the value.
+            let code = unsafe { RtlNtStatusToDosError(status) };
+            return Err(io::Error::from_raw_os_error(code as i32));
+        }
+        // SAFETY: NtCreateFile succeeded, so `handle` is a new handle that nothing else owns.
+        Ok(unsafe { File::from_raw_handle(handle) })
+    }
+}
+
+/// Folders opened, and files created, by one name inside a folder, by path.
+#[cfg(not(windows))]
+mod at {
+    use std::fs::{self, File, OpenOptions};
+    use std::io;
+    use std::path::{Path, PathBuf};
+
+    pub(super) struct Folder(PathBuf);
+
+    impl Folder {
+        pub(super) fn root(path: &Path) -> io::Result<Option<Folder>> {
+            let meta = fs::symlink_metadata(path)?;
+            Ok(meta.is_dir().then(|| Folder(path.to_path_buf())))
+        }
+
+        pub(super) fn folder(&self, name: &str) -> io::Result<Option<Folder>> {
+            let path = self.0.join(name);
             match fs::create_dir(&path) {
                 Ok(()) => {}
                 Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
-                Err(error) => {
-                    return Err(failed(format!(
-                        "Could not make the folder {shown:?}: {error}"
-                    )));
-                }
+                Err(error) => return Err(error),
             }
-            let plain = fs::symlink_metadata(&path)
-                .is_ok_and(|meta| meta.is_dir() && !meta.file_type().is_symlink());
-            if !plain {
-                return Err(failed(format!(
-                    "{shown:?} is not a plain folder, so nothing was unpacked into it."
-                )));
-            }
-            self.made.insert(path.clone());
+            let meta = fs::symlink_metadata(&path)?;
+            Ok(meta.is_dir().then_some(Folder(path)))
         }
-        Ok(())
+
+        pub(super) fn new_file(&self, name: &str) -> io::Result<File> {
+            OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(self.0.join(name))
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
     use std::io::Cursor;
     use zip::write::SimpleFileOptions;
 
@@ -908,5 +1079,62 @@ mod tests {
         assert_eq!(result.unwrap_err(), Stopped::Cancelled);
         assert!(tree(&target).is_empty());
         fs::remove_dir_all(&target).unwrap();
+    }
+
+    /// Folders are opened inside the one above them, never by path: a folder swapped for a
+    /// junction between two items is refused, and one being written into cannot be moved.
+    #[cfg(windows)]
+    #[test]
+    fn a_folder_swapped_for_a_junction_is_never_written_through() {
+        let dir = folder("swap");
+        let target = dir.join("target");
+        let outside = dir.join("outside");
+        fs::create_dir(&target).unwrap();
+        fs::create_dir(&outside).unwrap();
+        let item = |index, path: &str, folder, size| Item {
+            index,
+            path: PathBuf::from(path),
+            folder,
+            size,
+        };
+        let cancel = AtomicBool::new(false);
+        let (moved_while_held, result) = {
+            let mut progress = |done: u64| {
+                // While b/two.txt is written, `a` is no longer held, so it can be swapped.
+                if done == 2 {
+                    fs::rename(target.join("a"), dir.join("a-before")).unwrap();
+                    let made = std::process::Command::new("cmd")
+                        .args(["/C", "mklink", "/J"])
+                        .arg(target.join("a"))
+                        .arg(&outside)
+                        .output()
+                        .unwrap();
+                    assert!(made.status.success(), "{made:?}");
+                }
+            };
+            let mut unpacker = Unpacker::new(&target, &cancel, &mut progress);
+            unpacker.folder(&item(0, "a", true, 0)).unwrap();
+            // `a` is held open now, with nothing open inside it.
+            let moved_while_held = fs::rename(target.join("a"), dir.join("a-held"));
+            unpacker
+                .file(&item(1, "b/two.txt", false, 2), &mut &b"22"[..])
+                .unwrap();
+            let result = unpacker.file(&item(2, "a/escaped.txt", false, 3), &mut &b"333"[..]);
+            (moved_while_held, result)
+        };
+        assert!(
+            moved_while_held.is_err(),
+            "a folder being written into was moved"
+        );
+        assert_eq!(
+            result,
+            Err(failed(
+                "\"a\" is not a plain folder, so nothing was unpacked into it."
+            ))
+        );
+        assert_eq!(fs::read_dir(&outside).unwrap().count(), 0);
+        assert_eq!(fs::read_dir(dir.join("a-before")).unwrap().count(), 0);
+        fs::remove_dir(target.join("a")).unwrap();
+        fs::remove_dir_all(&dir).unwrap();
     }
 }
