@@ -6,7 +6,7 @@
 //! it, or recycling turned off for the drive), the sink refuses and the file stays where it
 //! is. Only a file the shell reports as recycled, and that is gone from its folder, counts.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// Why a file was not moved to the Recycle Bin. It is where it was in either case.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -18,15 +18,45 @@ pub(crate) enum RecycleError {
     Failed,
 }
 
-/// Moves the file at `path` to the Recycle Bin, showing no window.
+/// Moves the file at `path` to the Recycle Bin, showing no window, and only that file: not
+/// the folder of a web page's pictures that Windows otherwise moves with the page. Returns
+/// where it is in the Recycle Bin, when Windows says.
 #[cfg(windows)]
-pub(crate) fn to_recycle_bin(path: &Path) -> Result<(), RecycleError> {
-    com::recycle(path, None)
+pub(crate) fn to_recycle_bin(path: &Path) -> Result<Option<PathBuf>, RecycleError> {
+    com::recycle(path)
 }
 
 #[cfg(not(windows))]
-pub(crate) fn to_recycle_bin(_path: &Path) -> Result<(), RecycleError> {
+pub(crate) fn to_recycle_bin(_path: &Path) -> Result<Option<PathBuf>, RecycleError> {
     Err(RecycleError::Failed)
+}
+
+/// Puts a file moved to the Recycle Bin back at `original`, as Restore does, if nothing has
+/// taken its place: the item comes back, and its record in the Recycle Bin (`$I…`, beside the
+/// item's `$R…` name) goes. Whether it is back.
+#[cfg(windows)]
+pub(crate) fn put_back(recycled: &Path, original: &Path) -> bool {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::{MOVEFILE_WRITE_THROUGH, MoveFileExW};
+    let wide = |path: &Path| -> Vec<u16> { path.as_os_str().encode_wide().chain([0]).collect() };
+    let (from, to) = (wide(recycled), wide(original));
+    // SAFETY: both are NUL-terminated and outlive the call. Without
+    // MOVEFILE_REPLACE_EXISTING, a file now at `original` is never replaced.
+    if unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), MOVEFILE_WRITE_THROUGH) } == 0 {
+        return false;
+    }
+    if let Some(name) = recycled.file_name().and_then(|name| name.to_str())
+        && let Some(rest) = name.strip_prefix("$R")
+    {
+        // The record of an item no longer there; Windows would show it as a ghost.
+        let _ = std::fs::remove_file(recycled.with_file_name(format!("$I{rest}")));
+    }
+    true
+}
+
+#[cfg(not(windows))]
+pub(crate) fn put_back(_recycled: &Path, _original: &Path) -> bool {
+    false
 }
 
 #[cfg(windows)]
@@ -42,8 +72,8 @@ mod com {
         CoTaskMemFree, CoUninitialize,
     };
     use windows_sys::Win32::UI::Shell::{
-        FOF_ALLOWUNDO, FOF_NO_UI, FOFX_RECYCLEONDELETE, FileOperation, SHCreateItemFromParsingName,
-        SIGDN_FILESYSPATH, TSF_DELETE_RECYCLE_IF_POSSIBLE,
+        FOF_ALLOWUNDO, FOF_NO_CONNECTED_ELEMENTS, FOF_NO_UI, FOFX_RECYCLEONDELETE, FileOperation,
+        SHCreateItemFromParsingName, SIGDN_FILESYSPATH, TSF_DELETE_RECYCLE_IF_POSSIBLE,
     };
     use windows_sys::core::{GUID, HRESULT, PCWSTR, PWSTR};
 
@@ -392,11 +422,8 @@ mod com {
         unsafe { &**(operation.0 as *const *const FileOperationVtbl) }
     }
 
-    /// Moves `path` to the Recycle Bin; with `keep`, holds the item it became there.
-    pub(super) fn recycle(
-        path: &Path,
-        keep: Option<&mut Option<PathBuf>>,
-    ) -> Result<(), RecycleError> {
+    /// Moves `path` to the Recycle Bin, and says where it is there.
+    pub(super) fn recycle(path: &Path) -> Result<Option<PathBuf>, RecycleError> {
         let _apartment = Apartment::enter();
         let operation = file_operation()?;
         let table = vtbl(&operation);
@@ -411,7 +438,7 @@ mod com {
         let performed = unsafe {
             if (table.set_operation_flags)(
                 operation.0,
-                FOF_NO_UI | FOF_ALLOWUNDO | FOFX_RECYCLEONDELETE,
+                FOF_NO_UI | FOF_ALLOWUNDO | FOFX_RECYCLEONDELETE | FOF_NO_CONNECTED_ELEMENTS,
             ) < 0
             {
                 return Err(RecycleError::Failed);
@@ -446,10 +473,7 @@ mod com {
         if std::fs::symlink_metadata(path).is_ok() {
             return Err(RecycleError::Failed);
         }
-        if let Some(keep) = keep {
-            *keep = display_path(recycled);
-        }
-        Ok(())
+        Ok(display_path(recycled))
     }
 
     /// Where a shell item is on disk.
@@ -518,10 +542,10 @@ mod tests {
         let tmp = TempDir::new("put-back");
         let file = tmp.0.join("copy.txt");
         fs::write(&file, "the same content").unwrap();
-        let mut recycled = None;
-        assert_eq!(com::recycle(&file, Some(&mut recycled)), Ok(()));
+        let recycled = to_recycle_bin(&file)
+            .unwrap()
+            .expect("the shell names the recycled item");
         assert!(!file.exists());
-        let recycled = recycled.expect("the shell names the recycled item");
         assert!(
             recycled
                 .components()
@@ -529,9 +553,6 @@ mod tests {
             "{recycled:?}"
         );
         assert_eq!(fs::read_to_string(&recycled).unwrap(), "the same content");
-        // Put it back as Restore does: the item comes back, and its record in the Recycle
-        // Bin ($I…, beside the item's $R… name) goes with it.
-        fs::rename(&recycled, &file).unwrap();
         let name = recycled
             .file_name()
             .unwrap()
@@ -539,8 +560,28 @@ mod tests {
             .replacen("$R", "$I", 1);
         let record = recycled.with_file_name(name);
         assert!(record.exists(), "{record:?}");
-        fs::remove_file(record).unwrap();
+        // A file now in its place is never replaced.
+        fs::write(&file, "another file").unwrap();
+        assert!(!put_back(&recycled, &file));
+        assert_eq!(fs::read_to_string(&file).unwrap(), "another file");
+        fs::remove_file(&file).unwrap();
+        assert!(put_back(&recycled, &file));
+        assert!(!recycled.exists() && !record.exists());
         assert_eq!(fs::read_to_string(&file).unwrap(), "the same content");
+    }
+
+    /// A web page's pictures folder, which Windows otherwise moves with the page, stays.
+    #[test]
+    fn only_the_file_itself_goes_to_the_recycle_bin() {
+        let tmp = TempDir::new("connected");
+        let page = tmp.0.join("b.html");
+        fs::write(&page, "<p>same</p>").unwrap();
+        fs::create_dir(tmp.0.join("b_files")).unwrap();
+        fs::write(tmp.0.join("b_files").join("unique.txt"), "only here").unwrap();
+        let recycled = to_recycle_bin(&page).unwrap().unwrap();
+        let kept = fs::read_to_string(tmp.0.join("b_files").join("unique.txt"));
+        assert!(put_back(&recycled, &page));
+        assert_eq!(kept.unwrap(), "only here");
     }
 
     /// On a drive with no Recycle Bin, here a folder given a drive letter with `subst`,

@@ -831,6 +831,14 @@ pub struct Chosen {
     file: usize,
 }
 
+/// Where chosen files go: the Recycle Bin, or a stand-in in tests.
+struct Bin<'a> {
+    /// Moves a file away; says where it went, when known.
+    move_away: &'a mut dyn FnMut(&Path) -> Result<Option<PathBuf>, RecycleError>,
+    /// Puts a file moved away back where it was, if nothing has taken its place.
+    put_back: &'a mut dyn FnMut(&Path, &Path) -> bool,
+}
+
 /// What happened to one chosen file.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -848,21 +856,39 @@ pub enum Moved {
     Failed,
 }
 
-/// Whether `file` is still the file the scan read: on a local drive below no link,
-/// neither a system file nor only online, nor in such a folder, and with the size and date
-/// it had.
+/// Whether `file` still looks as the scan found it: on a local drive below no link, neither
+/// a system file nor only online, nor in such a folder, and with the size and date it had.
 fn as_scanned(file: &Found) -> bool {
     checksum::still_local(&file.path).is_ok() && left_out(&file.path).is_none() && unchanged(file)
 }
 
-/// Moves the `chosen` files of `results` away with `move_away`, keeping at least one copy
-/// of each group: a request that would leave a group with none is refused whole, before
-/// anything moves. A chosen file is moved only while one of its group's kept copies is
-/// still as it was at the scan. Answers in the order of `chosen`.
+/// Reads `file` again: if it looks as the scan found it and still has the content `sha256`,
+/// the handle it was read through, which keeps it so until it closes.
+fn same_content(file: &Found, sha256: &str) -> Option<std::fs::File> {
+    if !as_scanned(file) {
+        return None;
+    }
+    let (hashed, held) = checksum::hash_held(&file.path, &|| false, &mut |_| {}).ok()?;
+    (hashed.sha256 == sha256 && hashed.attributes & SYSTEM == 0 && unchanged(file)).then_some(held)
+}
+
+/// Whether the file at `path` has the content `sha256`.
+fn has_content(path: &Path, sha256: &str) -> bool {
+    checksum::sha256_file(path, &|| false, &mut |_| {}).is_ok_and(|found| found == sha256)
+}
+
+/// Moves the `chosen` files of `results` to `bin`, keeping at least one copy of each group:
+/// a request that would leave a group with none is refused whole, before anything moves.
+///
+/// Before a group's first chosen file moves, one of its kept copies is read again and must
+/// still have the group's content; it is then held open, so nobody can change, rename or
+/// delete it until the request is done. Each chosen file is read again and must have that
+/// content too. What lands in the Recycle Bin is read once more: if it isn't a copy (the
+/// file was swapped at the last moment), it is put back. Answers in the order of `chosen`.
 fn recycle_chosen(
     results: &mut Results,
     chosen: &[Chosen],
-    move_away: &mut dyn FnMut(&Path) -> Result<(), RecycleError>,
+    bin: Bin,
 ) -> Result<Vec<Moved>, &'static str> {
     let mut seen = HashSet::new();
     for pick in chosen {
@@ -893,23 +919,33 @@ fn recycle_chosen(
     if kept.values().any(Vec::is_empty) {
         return Err("Keep at least one copy in each group.");
     }
-    // Checked once per group, before its first chosen file is moved.
-    let mut copy_kept: HashMap<usize, bool> = HashMap::new();
+    // A kept copy of each group, read again and held until every move is done.
+    let mut held: HashMap<usize, Option<std::fs::File>> = HashMap::new();
     let mut moved = Vec::with_capacity(chosen.len());
     for pick in chosen {
-        let intact = *copy_kept.entry(pick.group).or_insert_with(|| {
-            kept[&pick.group]
-                .iter()
-                .any(|&file| as_scanned(&results.groups[pick.group].files[file]))
-        });
-        let file = &results.groups[pick.group].files[pick.file];
+        let group = &results.groups[pick.group];
+        let intact = held
+            .entry(pick.group)
+            .or_insert_with(|| {
+                kept[&pick.group]
+                    .iter()
+                    .find_map(|&file| same_content(&group.files[file], &group.sha256))
+            })
+            .is_some();
+        let file = &group.files[pick.file];
         moved.push(if !intact {
             Moved::NoCopyLeft
-        } else if !as_scanned(file) {
+        } else if same_content(file, &group.sha256).is_none() {
             Moved::Changed
         } else {
-            match move_away(&file.path) {
-                Ok(()) => {
+            match (bin.move_away)(&file.path) {
+                Ok(Some(recycled)) if !has_content(&recycled, &group.sha256) => {
+                    // Not a copy: put back where it was. If something has taken its place,
+                    // it stays in the Recycle Bin, from where it can be restored.
+                    (bin.put_back)(&recycled, &file.path);
+                    Moved::Changed
+                }
+                Ok(_) => {
                     results.gone[pick.group][pick.file] = true;
                     Moved::Recycled
                 }
@@ -952,7 +988,14 @@ pub async fn recycle_duplicates(
             .as_mut()
             .filter(|results| results.run == run)
             .ok_or("These results are out of date. Scan again.")?;
-        recycle_chosen(results, &files, &mut |path| recycle::to_recycle_bin(path))
+        recycle_chosen(
+            results,
+            &files,
+            Bin {
+                move_away: &mut |path| recycle::to_recycle_bin(path),
+                put_back: &mut |recycled, original| recycle::put_back(recycled, original),
+            },
+        )
     })
     .await
     .map_err(|_| "The copies could not be moved.".to_string())?
@@ -1742,11 +1785,34 @@ mod tests {
 
     /// Stands in for the Recycle Bin: moves each file into `bin`, so tests leave the real
     /// one alone.
-    fn into(bin: &Path) -> impl FnMut(&Path) -> Result<(), RecycleError> + '_ {
+    fn into(bin: &Path) -> impl FnMut(&Path) -> Result<Option<PathBuf>, RecycleError> + '_ {
         fs::create_dir_all(bin).unwrap();
         move |path| {
-            fs::rename(path, bin.join(path.file_name().unwrap())).map_err(|_| RecycleError::Failed)
+            let to = bin.join(path.file_name().unwrap());
+            fs::rename(path, &to).map_err(|_| RecycleError::Failed)?;
+            Ok(Some(to))
         }
+    }
+
+    /// Puts a file back as [`recycle::put_back`] does, never over another.
+    fn back(recycled: &Path, original: &Path) -> bool {
+        !original.exists() && fs::rename(recycled, original).is_ok()
+    }
+
+    /// [`recycle_chosen`] with files moved into `bin` by [`into`].
+    fn move_into(
+        results: &mut Results,
+        chosen: &[Chosen],
+        bin: &Path,
+    ) -> Result<Vec<Moved>, &'static str> {
+        recycle_chosen(
+            results,
+            chosen,
+            Bin {
+                move_away: &mut into(bin),
+                put_back: &mut back,
+            },
+        )
     }
 
     fn pick(group: usize, file: usize) -> Chosen {
@@ -1761,30 +1827,25 @@ mod tests {
         let b = tmp.file("b.txt", "hello");
         let c = tmp.file("c.txt", "hello");
         let mut results = results_of(&tmp.0);
-        let mut move_away = into(&bin.0);
         // Every copy of a group: refused whole, nothing moved.
         assert_eq!(
-            recycle_chosen(
-                &mut results,
-                &[pick(0, 0), pick(0, 1), pick(0, 2)],
-                &mut move_away
-            ),
+            move_into(&mut results, &[pick(0, 0), pick(0, 1), pick(0, 2)], &bin.0),
             Err("Keep at least one copy in each group.")
         );
         assert!(a.exists() && b.exists() && c.exists());
         assert_eq!(
-            recycle_chosen(&mut results, &[pick(0, 1), pick(0, 2)], &mut move_away),
+            move_into(&mut results, &[pick(0, 1), pick(0, 2)], &bin.0),
             Ok(vec![Moved::Recycled, Moved::Recycled])
         );
         assert!(a.exists() && !b.exists() && !c.exists());
         assert_eq!(fs::read_to_string(bin.0.join("b.txt")).unwrap(), "hello");
         // The one left is kept, and a file already moved can't be asked for again.
         assert_eq!(
-            recycle_chosen(&mut results, &[pick(0, 0)], &mut move_away),
+            move_into(&mut results, &[pick(0, 0)], &bin.0),
             Err("Keep at least one copy in each group.")
         );
         assert_eq!(
-            recycle_chosen(&mut results, &[pick(0, 1)], &mut move_away),
+            move_into(&mut results, &[pick(0, 1)], &bin.0),
             Err("These results are out of date. Scan again.")
         );
         assert!(a.exists());
@@ -1798,14 +1859,13 @@ mod tests {
         tmp.file("b.txt", "hello");
         tmp.file("c.txt", "hello");
         let mut results = results_of(&tmp.0);
-        let mut move_away = into(&bin.0);
         for chosen in [
             vec![pick(1, 0)],
             vec![pick(0, 3)],
             vec![pick(0, 1), pick(0, 1)],
         ] {
             assert_eq!(
-                recycle_chosen(&mut results, &chosen, &mut move_away),
+                move_into(&mut results, &chosen, &bin.0),
                 Err("These results are out of date. Scan again.")
             );
         }
@@ -1821,7 +1881,7 @@ mod tests {
         let mut results = results_of(&tmp.0);
         fs::write(&b, "hello, changed").unwrap();
         assert_eq!(
-            recycle_chosen(&mut results, &[pick(0, 1)], &mut into(&bin.0)),
+            move_into(&mut results, &[pick(0, 1)], &bin.0),
             Ok(vec![Moved::Changed])
         );
         assert!(b.exists());
@@ -1830,7 +1890,7 @@ mod tests {
         let mut results = results_of(&tmp.0);
         set_attributes(&b, SYSTEM);
         assert_eq!(
-            recycle_chosen(&mut results, &[pick(0, 1)], &mut into(&bin.0)),
+            move_into(&mut results, &[pick(0, 1)], &bin.0),
             Ok(vec![Moved::Changed])
         );
         assert!(b.exists());
@@ -1845,7 +1905,7 @@ mod tests {
         let mut results = results_of(&tmp.0);
         fs::write(&a, "hello, changed").unwrap();
         assert_eq!(
-            recycle_chosen(&mut results, &[pick(0, 1)], &mut into(&bin.0)),
+            move_into(&mut results, &[pick(0, 1)], &bin.0),
             Ok(vec![Moved::NoCopyLeft])
         );
         assert!(b.exists());
@@ -1858,7 +1918,14 @@ mod tests {
         let b = tmp.file("b.txt", "hello");
         let mut results = results_of(&tmp.0);
         for refusal in [RecycleError::NoRecycleBin, RecycleError::Failed] {
-            let moved = recycle_chosen(&mut results, &[pick(0, 1)], &mut |_| Err(refusal));
+            let moved = recycle_chosen(
+                &mut results,
+                &[pick(0, 1)],
+                Bin {
+                    move_away: &mut |_| Err(refusal),
+                    put_back: &mut back,
+                },
+            );
             let expected = match refusal {
                 RecycleError::NoRecycleBin => Moved::NoRecycleBin,
                 RecycleError::Failed => Moved::Failed,
@@ -1866,6 +1933,101 @@ mod tests {
             assert_eq!(moved, Ok(vec![expected]));
         }
         assert!(a.exists() && b.exists());
+        assert_eq!(results.gone, [[false, false]]);
+    }
+
+    /// Sets the file at `path` back to `when`, as a program that keeps dates might.
+    fn set_modified(path: &Path, when: std::time::SystemTime) {
+        fs::OpenOptions::new()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(when)
+            .unwrap();
+    }
+
+    #[test]
+    fn a_copy_changed_with_its_size_and_date_kept_is_left_in_place() {
+        let tmp = TempDir::new("recycle-same-date");
+        let bin = TempDir::new("recycle-same-date-bin");
+        tmp.file("a.txt", "hello");
+        let b = tmp.file("b.txt", "hello");
+        let when = fs::metadata(&b).unwrap().modified().unwrap();
+        let mut results = results_of(&tmp.0);
+        fs::write(&b, "jelly").unwrap();
+        set_modified(&b, when);
+        assert_eq!(
+            move_into(&mut results, &[pick(0, 1)], &bin.0),
+            Ok(vec![Moved::Changed])
+        );
+        assert_eq!(fs::read_to_string(&b).unwrap(), "jelly");
+        // Nor does a kept copy changed so stand for the file.
+        let a = tmp.0.join("a.txt");
+        fs::write(&b, "hello").unwrap();
+        let mut results = results_of(&tmp.0);
+        let when = fs::metadata(&a).unwrap().modified().unwrap();
+        fs::write(&a, "jelly").unwrap();
+        set_modified(&a, when);
+        assert_eq!(
+            move_into(&mut results, &[pick(0, 1)], &bin.0),
+            Ok(vec![Moved::NoCopyLeft])
+        );
+        assert!(b.exists());
+    }
+
+    #[test]
+    fn the_kept_copy_is_held_while_copies_move() {
+        let tmp = TempDir::new("recycle-held");
+        let bin = TempDir::new("recycle-held-bin");
+        let a = tmp.file("a.txt", "hello");
+        tmp.file("b.txt", "hello");
+        tmp.file("c.txt", "hello");
+        let mut results = results_of(&tmp.0);
+        let mut move_away = into(&bin.0);
+        let mut tried = Vec::new();
+        let moved = recycle_chosen(
+            &mut results,
+            &[pick(0, 1), pick(0, 2)],
+            Bin {
+                move_away: &mut |path| {
+                    // Changing, renaming or deleting the kept copy fails while it is held.
+                    tried.push(fs::write(&a, "jelly").is_err());
+                    tried.push(fs::rename(&a, a.with_extension("moved")).is_err());
+                    tried.push(fs::remove_file(&a).is_err());
+                    move_away(path)
+                },
+                put_back: &mut back,
+            },
+        );
+        assert_eq!(moved, Ok(vec![Moved::Recycled, Moved::Recycled]));
+        assert!(tried.iter().all(|&refused| refused), "{tried:?}");
+        assert_eq!(fs::read_to_string(&a).unwrap(), "hello");
+    }
+
+    #[test]
+    fn a_file_swapped_in_at_the_last_moment_is_put_back() {
+        let tmp = TempDir::new("recycle-swap");
+        let bin = TempDir::new("recycle-swap-bin");
+        tmp.file("a.txt", "hello");
+        let b = tmp.file("b.txt", "hello");
+        let mut results = results_of(&tmp.0);
+        let mut move_away = into(&bin.0);
+        let moved = recycle_chosen(
+            &mut results,
+            &[pick(0, 1)],
+            Bin {
+                move_away: &mut |path| {
+                    // Between the check and the move, another file takes the copy's place.
+                    fs::rename(path, tmp.0.join("b.old")).unwrap();
+                    fs::write(path, "jelly").unwrap();
+                    move_away(path)
+                },
+                put_back: &mut back,
+            },
+        );
+        assert_eq!(moved, Ok(vec![Moved::Changed]));
+        assert_eq!(fs::read_to_string(&b).unwrap(), "jelly");
+        assert_eq!(fs::read_dir(&bin.0).unwrap().count(), 0);
         assert_eq!(results.gone, [[false, false]]);
     }
 }
