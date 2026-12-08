@@ -23,7 +23,7 @@ test('the whole window, in each tool, has nothing axe-core finds wrong, landmark
   const tools = [...document.querySelectorAll<HTMLButtonElement>('.tool')];
   assert.deepEqual(
     tools.map((tool) => tool.textContent),
-    ['Convert', 'Compress', 'Merge', 'Split', 'Pages', 'Rename', 'Checksums', 'Tags', 'Duplicates'],
+    ['Convert', 'Compress', 'Merge', 'Split', 'Pages', 'Metadata', 'Rename', 'Checksums', 'Tags', 'Duplicates'],
   );
   for (const tool of tools) {
     await act(async () => tool.click());

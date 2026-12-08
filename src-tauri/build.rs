@@ -26,6 +26,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "save_tagged_copies",
             "cancel_tagging",
             "inspect_inputs",
+            "inspect_image_metadata",
             "retry_conversion",
             "conversion_limits",
             "start_batch",

@@ -44,6 +44,7 @@
             "allow-save-tagged-copies",
             "allow-cancel-tagging",
             "allow-inspect-inputs",
+            "allow-inspect-image-metadata",
             "allow-retry-conversion",
             "allow-conversion-limits",
             "allow-start-batch",

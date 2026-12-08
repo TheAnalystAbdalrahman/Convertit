@@ -12,6 +12,8 @@ const MOVED = [
   'convert/inspection.ts',
   'convert/queue.ts',
   'convert/ConvertPanel.tsx',
+  'metadata/model.ts',
+  'metadata/MetadataPanel.tsx',
   'compress/model.ts',
   'compress/CompressPanel.tsx',
   'duplicates/DuplicatesPanel.tsx',

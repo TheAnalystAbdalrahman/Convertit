@@ -15,6 +15,7 @@ import {
   type InspectUpdate,
 } from './convert/inspection';
 import { MergePanel } from './merge/MergePanel';
+import { MetadataPanel } from './metadata/MetadataPanel';
 import { RenameWorkspace } from './rename/RenameWorkspace';
 import { PagesPanel } from './pages/PagesPanel';
 import { SplitPanel } from './split/SplitPanel';
@@ -34,6 +35,7 @@ const TOOLS = [
   { name: 'Merge', plan: 'Join PDFs, audio tracks or compatible video clips in your order.' },
   { name: 'Split', plan: 'Cut PDFs by page range, and audio or video by time.' },
   { name: 'Pages', plan: 'Rotate, delete or extract PDF pages without re-rendering them.' },
+  { name: 'Metadata', plan: 'Remove the location, or all personal data, from photos without changing them.' },
   { name: 'Rename', plan: 'Rename many files with patterns, numbering and a preview first.' },
   { name: 'Checksums', plan: 'Calculate SHA-256 checksums and compare them with an expected value.' },
   { name: 'Tags', plan: 'Edit the title, artist, album and cover of music files, one or many at once.' },
@@ -59,7 +61,7 @@ type PickOutcome =
   | { kind: 'cancelled' | 'stale' };
 
 const IGNORED_DROP =
-  'Dropped files were ignored. Files can only be dropped in Convert, Compress, Merge, Split or Pages, and the chosen files are unchanged.';
+  'Dropped files were ignored. Files can only be dropped in Convert, Compress, Merge, Split, Pages or Metadata, and the chosen files are unchanged.';
 
 const OPEN_FAILED = 'The files Convertit was asked to open could not be opened. Choose them instead.';
 
@@ -69,7 +71,7 @@ const LEAVE_FAILED =
   'Could not leave this tool safely, so it is still showing. Try again, or restart Convertit.';
 
 /** The tools that share the chosen files; other tools have their own. */
-type InputTool = 'convert' | 'compress' | 'merge' | 'split' | 'pages';
+type InputTool = 'convert' | 'compress' | 'merge' | 'split' | 'pages' | 'metadata';
 
 /** The tool's name when it shares the chosen files, or `null`. */
 function inputTool(tool: Tool): InputTool | null {
@@ -84,6 +86,8 @@ function inputTool(tool: Tool): InputTool | null {
       return 'split';
     case 'Pages':
       return 'pages';
+    case 'Metadata':
+      return 'metadata';
     default:
       return null;
   }
@@ -99,6 +103,7 @@ const DROP_HINTS: Record<InputTool, string> = {
   merge: 'Drop the MP4, M4A, WAV or PDF files to merge here, or',
   split: 'Drop the MP4, M4A, WAV or PDF file to split here, or',
   pages: 'Drop the PDF file to change here, or',
+  metadata: 'Drop the JPEG, PNG or WebP photos to clean here, or',
 };
 
 function countLabel(count: number) {
@@ -123,7 +128,8 @@ function InputPicker({
 }: {
   desktop: boolean;
   /** The tool showing. Merge lists the chosen files in the order they will be joined, and
-   * Split and Pages show the file they change, so only Convert lists them here. */
+   * Split and Pages show the file they change, and Metadata what each file holds, so only
+   * Convert lists them here. */
   tool: InputTool;
   /** True only once Rust has acknowledged that Convert is the active workspace. */
   ready: boolean;
@@ -368,6 +374,15 @@ function InputPicker({
           onEnded={onJobEnded}
         />
       </div>
+      <div hidden={tool !== 'metadata'}>
+        <MetadataPanel
+          desktop={desktop}
+          selection={selection}
+          generation={generation}
+          names={names}
+          onEnded={onJobEnded}
+        />
+      </div>
     </section>
   );
 }
@@ -399,6 +414,7 @@ function App() {
   const isMerge = active.name === 'Merge';
   const isSplit = active.name === 'Split';
   const isPages = active.name === 'Pages';
+  const isMetadata = active.name === 'Metadata';
   const hasInputs = usesInputs(active);
   const isRename = active.name === 'Rename';
   const isChecksums = active.name === 'Checksums';
@@ -442,7 +458,7 @@ function App() {
     // Ignore clicks while Rust has not answered, so invokes can never arrive out of order.
     if (transitionRef.current || tool === active) return;
     const entering = usesInputs(tool);
-    // Rust accepts drops in Convert, Compress, Merge, Split and Pages, so moving between them changes nothing there.
+    // Rust accepts drops in Convert, Compress, Merge, Split, Pages and Metadata, so moving between them changes nothing there.
     if (!desktop || hasInputs === entering) {
       setActive(tool);
       setDropNotice('');
@@ -466,7 +482,7 @@ function App() {
       }
       return;
     }
-    // Leaving Convert, Compress, Merge, Split or Pages: only show the other tool once Rust has stopped accepting drops.
+    // Leaving Convert, Compress, Merge, Split, Pages or Metadata: only show the other tool once Rust has stopped accepting drops.
     // On failure stay (picker disabled) so a drop can't land behind another tool.
     try {
       await invoke('set_input_workspace', { convert: false });
@@ -586,6 +602,8 @@ function App() {
                     ? 'Each part is saved next to the original, which is never changed.'
                     : isPages
                       ? 'The new PDF is saved next to the original, which is never changed.'
+                    : isMetadata
+                      ? 'Each new file is saved next to the original, which is never changed.'
                     : 'Not available in this build. Convertit does not open, change or save any files yet.'}
           </p>
         )}
