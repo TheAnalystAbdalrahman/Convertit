@@ -1,8 +1,8 @@
 //! Unpacks one chosen Zip or 7z archive into a new folder next to it (#135).
 //!
-//! Which kind it is comes from its first bytes, not its name. The archive is checked first
-//! (see [`crate::unzip`] and [`crate::un7z`]), so a refused archive writes
-//! nothing. Its entries are then unpacked into a new temporary folder beside it, and only
+//! Which kind it is comes from its first bytes, though a file named `.7z` is always read
+//! as 7z. The archive is checked first (see [`crate::unzip`] and [`crate::un7z`]), so a
+//! refused archive writes nothing. Its entries are then unpacked into a new temporary folder beside it, and only
 //! when every file is written and checked is that folder given the archive's name:
 //! `photos` for `photos.zip`, or the first free name after it, `photos (2)` and on, so
 //! nothing is ever replaced or merged into. Cancelling or failing removes the temporary
@@ -146,11 +146,15 @@ fn open(archive: &Path, cancel: &AtomicBool) -> Result<(Opened, Listing), Stoppe
     let not_read = |error: io::Error| Stopped::Failed(format!("Could not read {name:?}: {error}"));
     let mut file = File::open(archive).map_err(not_read)?;
     let mut start = [0; 6];
-    let seven_z = file.read_exact(&mut start).is_ok() && start == SEVEN_Z_SIGNATURE;
+    let signed = file.read_exact(&mut start).is_ok() && start == SEVEN_Z_SIGNATURE;
     file.seek(SeekFrom::Start(0)).map_err(not_read)?;
-    if seven_z {
+    // A file named .7z without the signature is a damaged 7z archive, not a damaged zip.
+    let named = archive
+        .extension()
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("7z"));
+    if signed || named {
         let reader = un7z::open(file)?;
-        let listing = un7z::list(&reader, cancel)?;
+        let listing = un7z::list(&reader, metadata.len(), cancel)?;
         Ok((Opened::SevenZ(Box::new(reader)), listing))
     } else {
         let mut zip = unzip::open(file)?;
@@ -581,5 +585,24 @@ mod tests {
         };
         assert_eq!(output, dir.0.join("Notes"));
         assert_eq!(fs::read(output.join("inside/notes.txt")).unwrap(), b"seven");
+    }
+
+    #[test]
+    fn a_7z_name_without_the_signature_is_a_damaged_7z_archive() {
+        let dir = TempDir::new("unzip-job");
+        for (name, bytes) in [
+            ("zipped.7z", zip_of(&[("a.txt", b"a")])),
+            ("text.7Z", b"not an archive".to_vec()),
+            ("short.7z", b"7z".to_vec()),
+        ] {
+            let archive = dir.0.join(name);
+            fs::write(&archive, bytes).unwrap();
+            let (end, _) = unpack(&archive, &AtomicBool::new(false));
+            assert!(
+                matches!(&end, JobEnd::Failed { message, .. } if message == "This file is damaged or is not a 7z archive."),
+                "{name}: {end:?}"
+            );
+        }
+        assert_eq!(names(&dir.0), ["short.7z", "text.7Z", "zipped.7z"]);
     }
 }

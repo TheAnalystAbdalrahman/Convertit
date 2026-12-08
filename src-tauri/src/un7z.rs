@@ -106,9 +106,10 @@ fn is_link(entry: &ArchiveEntry) -> bool {
 }
 
 /// Checks every entry of `reader`'s archive and lists what it unpacks to, or says why it
-/// may not be unpacked.
+/// may not be unpacked. `held` is the archive file's length in bytes.
 pub fn list<R: Read + Seek>(
     reader: &ArchiveReader<R>,
+    held: u64,
     cancel: &AtomicBool,
 ) -> Result<Listing, Stopped> {
     let archive = reader.archive();
@@ -130,7 +131,7 @@ pub fn list<R: Read + Seek>(
             )));
         }
     }
-    check_ratio(&archive.blocks, archive.pack_sizes(), MAX_RATIO)?;
+    check_ratio(&archive.blocks, archive.pack_sizes(), held, MAX_RATIO)?;
     let mut listing = Listing::default();
     let mut places = HashMap::new();
     for (index, entry) in archive.files.iter().enumerate() {
@@ -164,25 +165,32 @@ pub fn list<R: Read + Seek>(
     Ok(listing)
 }
 
-/// Refuses an archive that decodes to more than `max_ratio` times the bytes it holds.
+/// Refuses an archive that decodes to more than `max_ratio` times the bytes it holds: the
+/// packed sizes its header declares, but never more than the `held` bytes the file really
+/// has, so a header cannot claim packed data that is not there.
 /// Each block counts with the largest stream any of its coders writes, so entries that are
 /// left out (links, anti entries) count too: they are decoded to be read past.
-fn check_ratio(blocks: &[Block], pack_sizes: &[u64], max_ratio: u64) -> Result<(), Stopped> {
-    let decoded = blocks
+fn check_ratio(
+    blocks: &[Block],
+    pack_sizes: &[u64],
+    held: u64,
+    max_ratio: u64,
+) -> Result<(), Stopped> {
+    // In u128, no sum of u64 sizes, nor any one times a u64 ratio, can overflow.
+    let decoded: u128 = blocks
         .iter()
         .map(|block| {
             block
                 .coders
                 .iter()
-                .map(|coder| block.get_unpack_size_for_coder(coder))
+                .map(|coder| u128::from(block.get_unpack_size_for_coder(coder)))
                 .max()
                 .unwrap_or(0)
         })
-        .fold(0u64, u64::saturating_add);
-    let packed = pack_sizes
-        .iter()
-        .fold(0u64, |sum, size| sum.saturating_add(*size));
-    if decoded > packed.saturating_mul(max_ratio).saturating_add(RATIO_SLACK) {
+        .sum();
+    let declared: u128 = pack_sizes.iter().map(|&size| u128::from(size)).sum();
+    let packed = declared.min(u128::from(held));
+    if decoded > packed * u128::from(max_ratio) + u128::from(RATIO_SLACK) {
         return Err(failed(
             "This archive claims to unpack to far more than it could hold, as damaged or \
              harmful archives do, so it was not unpacked.",
@@ -350,7 +358,11 @@ mod tests {
     }
 
     fn listed(bytes: &[u8]) -> Result<Listing, Stopped> {
-        list(&open(Cursor::new(bytes))?, &AtomicBool::new(false))
+        list(
+            &open(Cursor::new(bytes))?,
+            bytes.len() as u64,
+            &AtomicBool::new(false),
+        )
     }
 
     fn refusal(bytes: &[u8]) -> String {
@@ -362,7 +374,7 @@ mod tests {
 
     fn unpack(bytes: &[u8], target: &Path) -> Result<Listing, Stopped> {
         let mut reader = open(Cursor::new(bytes))?;
-        let listing = list(&reader, &AtomicBool::new(false))?;
+        let listing = list(&reader, bytes.len() as u64, &AtomicBool::new(false))?;
         extract(
             &mut reader,
             &listing,
@@ -527,16 +539,33 @@ mod tests {
         let bytes = seven_z(vec![(link, Some(&zeros)), (file("a.txt"), Some(b"a"))]);
         let reader = open(Cursor::new(&bytes[..])).unwrap();
         let archive = reader.archive();
+        let held = bytes.len() as u64;
+        let refused = |result: Result<(), Stopped>| matches!(result, Err(Stopped::Failed(message)) if message.contains("far more than it could hold"));
         // Only one byte would be written, but 4 MiB would be decoded.
-        assert!(matches!(
-            check_ratio(&archive.blocks, archive.pack_sizes(), 10),
-            Err(Stopped::Failed(message)) if message.contains("far more than it could hold")
-        ));
+        assert!(refused(check_ratio(
+            &archive.blocks,
+            archive.pack_sizes(),
+            held,
+            10
+        )));
         assert_eq!(
-            check_ratio(&archive.blocks, archive.pack_sizes(), MAX_RATIO),
+            check_ratio(&archive.blocks, archive.pack_sizes(), held, MAX_RATIO),
             Ok(())
         );
-        let listing = list(&reader, &AtomicBool::new(false)).unwrap();
+        // A header that claims more packed data than the file has gains nothing by it.
+        assert!(refused(check_ratio(&archive.blocks, &[u64::MAX], held, 10)));
+        assert!(refused(check_ratio(
+            &archive.blocks,
+            archive.pack_sizes(),
+            100,
+            MAX_RATIO
+        )));
+        // Sizes and a ratio at the u64 limit do not overflow.
+        assert_eq!(
+            check_ratio(&archive.blocks, &[u64::MAX, u64::MAX], u64::MAX, u64::MAX),
+            Ok(())
+        );
+        let listing = list(&reader, bytes.len() as u64, &AtomicBool::new(false)).unwrap();
         assert_eq!((listing.total, listing.links), (1, 1));
     }
 
@@ -549,7 +578,7 @@ mod tests {
         link.windows_attributes = UNIX_EXTENSION | (0o120_777 << 16);
         let bytes = seven_z(vec![(link, Some(&payload))]);
         let mut reader = open(Cursor::new(&bytes[..])).unwrap();
-        let listing = list(&reader, &AtomicBool::new(false)).unwrap();
+        let listing = list(&reader, bytes.len() as u64, &AtomicBool::new(false)).unwrap();
         assert!(listing.items.is_empty());
         let target = folder("cancel-skip");
         let result = extract(
@@ -571,10 +600,10 @@ mod tests {
         ]);
         let mut reader = open(Cursor::new(&bytes[..])).unwrap();
         assert_eq!(
-            list(&reader, &AtomicBool::new(true)).unwrap_err(),
+            list(&reader, bytes.len() as u64, &AtomicBool::new(true)).unwrap_err(),
             Stopped::Cancelled
         );
-        let listing = list(&reader, &AtomicBool::new(false)).unwrap();
+        let listing = list(&reader, bytes.len() as u64, &AtomicBool::new(false)).unwrap();
         let target = folder("cancel");
         let result = extract(
             &mut reader,
