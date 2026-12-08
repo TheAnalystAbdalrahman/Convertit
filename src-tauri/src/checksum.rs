@@ -50,7 +50,7 @@ pub enum HashError {
 }
 
 impl HashError {
-    fn message(&self) -> &'static str {
+    pub(crate) fn message(&self) -> &'static str {
         match self {
             Self::Cancelled => "Stopped before this file was finished.",
             Self::OnlineOnly => {
@@ -115,7 +115,7 @@ fn open_plain(path: &Path) -> Result<File, HashError> {
 
 /// Checks the path again as the picker did: on a local drive, below no linked folder. A
 /// folder may have been swapped for a junction since the files were chosen.
-fn still_local(path: &Path) -> Result<(), HashError> {
+pub(crate) fn still_local(path: &Path) -> Result<(), HashError> {
     let checked =
         inputs::classify_any_file(&[path.to_path_buf()]).map_err(|_| HashError::Unreadable)?;
     let skipped = &checked.skipped;
@@ -143,6 +143,25 @@ pub fn sha256_file(
     cancelled: &dyn Fn() -> bool,
     progress: &mut dyn FnMut(u64),
 ) -> Result<String, HashError> {
+    hash_file(path, cancelled, progress).map(|hashed| hashed.sha256)
+}
+
+/// A file's SHA-256, with what its handle showed while it was read.
+pub(crate) struct Hashed {
+    pub(crate) sha256: String,
+    /// Volume serial number and file ID, shared by every hard link of the file.
+    pub(crate) id: Option<(u64, [u8; 16])>,
+    /// Windows file attributes.
+    pub(crate) attributes: u32,
+}
+
+/// [`sha256_file`], also reporting the identity and attributes of the file that was read,
+/// taken from the handle it was read through.
+pub(crate) fn hash_file(
+    path: &Path,
+    cancelled: &dyn Fn() -> bool,
+    progress: &mut dyn FnMut(u64),
+) -> Result<Hashed, HashError> {
     still_local(path)?;
     let before = fs::symlink_metadata(path).map_err(|_| HashError::Unreadable)?;
     if !before.is_file() {
@@ -184,7 +203,21 @@ pub fn sha256_file(
     if read != opened.len() || !same_version(&opened, &after) {
         return Err(HashError::Changed);
     }
-    Ok(hex(&hasher.finalize()))
+    #[cfg(windows)]
+    let (id, attributes) = {
+        use std::os::windows::fs::MetadataExt;
+        (
+            crate::output_file::file_identity(&file).ok(),
+            after.file_attributes(),
+        )
+    };
+    #[cfg(not(windows))]
+    let (id, attributes) = (None, 0);
+    Ok(Hashed {
+        sha256: hex(&hasher.finalize()),
+        id,
+        attributes,
+    })
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -230,7 +263,7 @@ impl ChecksumState {
 }
 
 /// Clears a flag however the command ends.
-struct Flag<'a>(&'a AtomicBool);
+pub(crate) struct Flag<'a>(&'a AtomicBool);
 
 impl Drop for Flag<'_> {
     fn drop(&mut self) {
@@ -238,7 +271,7 @@ impl Drop for Flag<'_> {
     }
 }
 
-fn claim(flag: &AtomicBool) -> Option<Flag<'_>> {
+pub(crate) fn claim(flag: &AtomicBool) -> Option<Flag<'_>> {
     flag.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
         .ok()
         .map(|_| Flag(flag))
