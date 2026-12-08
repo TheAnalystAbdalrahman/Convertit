@@ -1,6 +1,8 @@
 /** Metadata page model (#129): what Rust reads in each chosen image's metadata, and how it
  * reads on the page. */
 import type { Translate } from '../i18n/i18n';
+import { endingText } from '../convert/job';
+import { type Row, tally } from '../convert/queue';
 
 /** What an image's metadata holds, as Rust reports it. */
 export interface Found {
@@ -60,4 +62,22 @@ export function metadataBlocker(finding: Finding | undefined, mode: Mode, t: Tra
   if (mode === 'location' && !finding.found.location) return t('metadata.noLocation');
   if (mode === 'all' && !finding.found.personal) return t('metadata.noPersonal');
   return null;
+}
+
+/** The status line: progress while metadata is removed, then what happened, such as "Done:
+ * 2 cleaned, 1 had nothing to remove." One file reads as its own ending. */
+export function metadataStatus(rows: Row[], done: boolean, t: Translate): string {
+  if (rows.length === 1 && rows[0].state.stage !== 'skipped') {
+    const [{ name, state }] = rows;
+    return state.stage === 'ended' ? endingText(state.ending, t) : t('metadata.removingFrom', { name });
+  }
+  const counts = tally(rows);
+  const items = rows.length - counts.skipped;
+  if (!done) return t('metadata.running', { count: items, done: items - counts.active });
+  const parts = [t('metadata.cleaned', { count: counts.converted })];
+  if (counts.kept) parts.push(t('metadata.nothingCount', { count: counts.kept }));
+  if (counts.failed) parts.push(t('queue.failed', { count: counts.failed }));
+  if (counts.cancelled) parts.push(t('queue.cancelled', { count: counts.cancelled }));
+  if (counts.skipped) parts.push(t('queue.skippedCount', { count: counts.skipped }));
+  return t('queue.done', { parts: parts.join(t('queue.separator')) });
 }

@@ -156,6 +156,10 @@ button {
   --accent: var(--sky);
 }
 
+[data-tool='metadata'] {
+  --accent: var(--violet);
+}
+
 [data-tool='rename'] {
   --accent: var(--violet);
 }
