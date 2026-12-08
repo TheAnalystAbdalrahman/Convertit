@@ -1,5 +1,6 @@
 import { assert, test } from 'vitest';
 import { describeFinding, findingOf, type Found, metadataBlocker, takenText } from './model';
+import { say } from '../i18n/i18n';
 import { t } from '../testing/english';
 
 const NONE: Found = { location: false, camera: null, taken: null, personal: false };
@@ -24,14 +25,20 @@ test('updates become findings', () => {
   assert.deepStrictEqual(findingOf({ found: null, error: 'Damaged.' }), { error: 'Damaged.' });
 });
 
+/** The blocker as the page shows it, in English. */
+const blocker = (...args: Parameters<typeof metadataBlocker>) => {
+  const reason = metadataBlocker(...args);
+  return reason === null ? null : say(reason, t);
+};
+
 test('each mode says when a file has nothing for it to remove', () => {
   const located = { found: { ...NONE, location: true, personal: true } };
   const camera = { found: { ...NONE, camera: 'Canon EOS R5', personal: true } };
-  assert.strictEqual(metadataBlocker(located, 'location', t), null);
-  assert.strictEqual(metadataBlocker(located, 'all', t), null);
-  assert.strictEqual(metadataBlocker(camera, 'location', t), 'Nothing to remove: it holds no location.');
-  assert.strictEqual(metadataBlocker(camera, 'all', t), null);
-  assert.strictEqual(metadataBlocker({ found: NONE }, 'all', t), 'Nothing to remove: it holds no personal data.');
-  assert.strictEqual(metadataBlocker(undefined, 'all', t), 'Wait until this file has been read.');
-  assert.strictEqual(metadataBlocker({ error: 'Damaged.' }, 'location', t), 'Damaged.');
+  assert.strictEqual(blocker(located, 'location'), null);
+  assert.strictEqual(blocker(located, 'all'), null);
+  assert.strictEqual(blocker(camera, 'location'), 'Nothing to remove: it holds no location.');
+  assert.strictEqual(blocker(camera, 'all'), null);
+  assert.strictEqual(blocker({ found: NONE }, 'all'), 'Nothing to remove: it holds no personal data.');
+  assert.strictEqual(blocker(undefined, 'all'), 'Wait until this file has been read.');
+  assert.strictEqual(blocker({ error: 'Damaged.' }, 'location'), 'Damaged.');
 });

@@ -2,6 +2,7 @@
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, assert, beforeEach, test, vi } from 'vitest';
+import { I18nProvider, type Locale } from '../i18n/i18n';
 import { axeProblems } from '../testing/axe';
 import type { GroupView, ScanUpdate, Skipped } from './model';
 
@@ -218,6 +219,31 @@ test('copies move only after confirming, and each says what happened', async () 
   assert.strictEqual(boxes().length, 4);
   assert.deepEqual(ticked(), [false, false, false, false]);
   assert.strictEqual(document.activeElement, container.querySelectorAll('[role="status"]')[2]);
+});
+
+test('the chosen folders and the move summary follow a change of language', async () => {
+  const page = (locale: Locale) => (
+    <I18nProvider locale={locale}>
+      <DuplicatesPanel desktop />
+    </I18nProvider>
+  );
+  act(() => root.render(page('en')));
+  await click('Choose folders');
+  await click('Find duplicates');
+  emit({ kind: 'done', groups: GROUPS, skipped: NOTHING_SKIPPED });
+  await act(async () => finishScan());
+  await click(boxes()[2]);
+  await click(boxes()[4]);
+  await click('Move 2 copies to the Recycle Bin');
+  await click('Move to the Recycle Bin');
+  assert.include(statuses(), 'Moved 1 copy to the Recycle Bin. 1 was left in place.');
+
+  act(() => root.render(page('ar')));
+  assert.include(
+    statuses(),
+    'اختير مجلدان: Photos، Backup. استُبعد مجلد واحد: ليس على قرص محلي، أو يُوصل إليه عبر رابط، أو هو مجلد نظام.',
+  );
+  assert.include(statuses(), 'نُقلت نسخة واحدة إلى سلة المحذوفات. بقيت نسخة واحدة في مكانها.');
 });
 
 test('the summary says when a file that is not a copy needs restoring from the Recycle Bin', async () => {

@@ -155,6 +155,7 @@ test('images take image formats, and media files take audio formats', () => {
   assert.strictEqual(presetLabel({ pdfPages: { first: 1, last: 3 } }, t), 'Pages 1-3');
   assert.strictEqual(presetLabel({ pdfPages: { first: 5, last: 5 } }, t), 'Page 5');
   assert.strictEqual(presetLabel({ pdfPages: { first: 8, last: null } }, t), 'Pages 8 to the end');
+  assert.strictEqual(presetLabel({ pdfPages: { first: 1000, last: 1005 } }, t), 'Pages 1000-1005');
   assert.strictEqual(presetLabel({ pdfEdit: { rotate: 270 } }, t), 'Rotate pages 270°');
   assert.strictEqual(presetLabel({ pdfEdit: 'delete' }, t), 'Delete pages');
   assert.strictEqual(presetLabel({ pdfEdit: 'extract' }, t), 'Extract pages');
@@ -184,7 +185,8 @@ test("the model's text comes from the chosen language, and falls back to English
     queue: { kept: { zero: 'لا شيء', one: 'ملف واحد', two: 'ملفان', few: '{count} ملفات', many: '{count} ملفًا', other: '{count} ملف' } },
   });
   assert.strictEqual(presetLabel('merge', other), 'دمج');
-  assert.strictEqual(presetLabel({ pdfPages: { first: 3, last: 3 } }, other), `الصفحة ${new Intl.NumberFormat('ar').format(3)}`);
+  // Page numbers in a range are written as typed, as the range fields show them.
+  assert.strictEqual(presetLabel({ pdfPages: { first: 3, last: 3 } }, other), 'الصفحة 3');
   assert.strictEqual(presetLabel('pdfOptimize', other), 'Optimize PDF');
   // Two files left as they were take the Arabic dual, through the queue's own summary.
   const keptRow: Row = {

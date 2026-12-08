@@ -131,8 +131,11 @@ export function presetLabel(preset: JobPreset, t: Translate): string {
   }
   if (isPdfPagesPreset(preset)) {
     const { first, last } = preset.pdfPages;
-    if (last === null) return t('preset.pagesToEnd', { first });
-    return first === last ? t('preset.page', { first }) : t('preset.pages', { first, last });
+    // Page numbers in a range are written as typed, never grouped ("1000", not "1,000").
+    if (last === null) return t('preset.pagesToEnd', { first: String(first) });
+    return first === last
+      ? t('preset.page', { first: String(first) })
+      : t('preset.pages', { first: String(first), last: String(last) });
   }
   if (isCutPreset(preset)) {
     const { part, cut } = preset;

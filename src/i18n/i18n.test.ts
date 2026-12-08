@@ -96,6 +96,28 @@ test('the Arabic catalogue counts files in each of its six forms', () => {
   assert.strictEqual(t('shell.reading', { count: 2 }), 'جارٍ قراءة ملفين…');
 });
 
+test('Arabic counted lines keep their number, take the right case, and say آخر once', () => {
+  const { t } = createI18n('ar', ar);
+  const digits = new Intl.NumberFormat('ar');
+  // The dual after a preposition or a verbal noun takes its other form.
+  assert.strictEqual(t('merge.total', { count: 2 }), 'سيحتوي ملف PDF المدمج على صفحتين.');
+  assert.strictEqual(t('pages.makes', { count: 2, name: 'a.pdf' }), 'يُنشئ a.pdf من صفحتين.');
+  assert.strictEqual(t('rename.renamed', { count: 2 }), 'أُعيدت تسمية ملفين. يمكنك التراجع عن ذلك.');
+  assert.include(t('rename.unlisted', { count: 2 }), 'فحص مجلدين');
+  // "Merged with other files": آخر once, agreeing with its noun.
+  assert.strictEqual(t('history.mergeWith', { count: 1 }), 'دمج مع ملف آخر');
+  assert.strictEqual(t('history.mergeWith', { count: 2 }), 'دمج مع ملفين آخرين');
+  assert.strictEqual(t('history.mergeWith', { count: 3 }), `دمج مع ${digits.format(3)} ملفات أخرى`);
+  assert.strictEqual(t('history.mergeWith', { count: 11 }), `دمج مع ${digits.format(11)} ملفًا آخر`);
+  // The batch size is the files examined, not the files read.
+  assert.strictEqual(
+    t('inspect.someUnreadable', { count: 5, failed: 2 }),
+    `فُحصت الملفات (${digits.format(5)}). تعذّرت قراءة ${digits.format(2)} منها؛ والبقية جاهزة.`,
+  );
+  assert.strictEqual(t('duplicates.leftInPlace', { count: 2 }), 'بقيت نسختان في مكانهما.');
+  assert.strictEqual(t('job.notAac', { codec: t('job.unknownCodec') }).split('،')[0], 'هذا المسار بصيغة غير معروفة وليس AAC');
+});
+
 test('every Arabic message keeps the placeholders of its English one', () => {
   const placeholders = (text: string) => [...text.matchAll(/\{(\w+)\}/g)].map((match) => match[1]).sort();
   const walk = (english: unknown, arabic: unknown, path: string) => {

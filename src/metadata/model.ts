@@ -1,6 +1,6 @@
 /** Metadata page model (#129): what Rust reads in each chosen image's metadata, and how it
  * reads on the page. */
-import type { Translate } from '../i18n/i18n';
+import { type Message, say, type Translate } from '../i18n/i18n';
 import { endingText } from '../convert/job';
 import { type Row, tally } from '../convert/queue';
 
@@ -24,7 +24,7 @@ export type MetadataUpdate =
   | { kind: 'superseded' };
 
 /** One file's metadata as read: what it holds, or why it could not be read. */
-export type Finding = { found: Found } | { error: string };
+export type Finding = { found: Found } | { error: string | Message };
 
 /** What removal takes away: only the location, or all personal data. */
 export type Mode = 'location' | 'all';
@@ -44,7 +44,7 @@ export function takenText(taken: string): string {
 /** What a file holds, such as "Location · Canon EOS R5 · Taken 2024-05-01 12:30", "Other
  * personal data" or "Nothing personal", or why it could not be read. */
 export function describeFinding(finding: Finding, t: Translate): string {
-  if ('error' in finding) return finding.error;
+  if ('error' in finding) return say(finding.error, t);
   const { found } = finding;
   const parts: string[] = [];
   if (found.location) parts.push(t('metadata.location'));
@@ -55,12 +55,12 @@ export function describeFinding(finding: Finding, t: Translate): string {
 }
 
 /** Why `mode` has nothing to remove from a file, or cannot read it, or `null` when it
- * can. */
-export function metadataBlocker(finding: Finding | undefined, mode: Mode, t: Translate): string | null {
-  if (!finding) return t('metadata.wait');
+ * can. Kept as a message, so it follows a change of language. */
+export function metadataBlocker(finding: Finding | undefined, mode: Mode): string | Message | null {
+  if (!finding) return { key: 'metadata.wait' };
   if ('error' in finding) return finding.error;
-  if (mode === 'location' && !finding.found.location) return t('metadata.noLocation');
-  if (mode === 'all' && !finding.found.personal) return t('metadata.noPersonal');
+  if (mode === 'location' && !finding.found.location) return { key: 'metadata.noLocation' };
+  if (mode === 'all' && !finding.found.personal) return { key: 'metadata.noPersonal' };
   return null;
 }
 
