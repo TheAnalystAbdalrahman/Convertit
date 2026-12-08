@@ -1,7 +1,7 @@
 # Licensing and distribution obligations
 
 - Status: the app licence is decided. Each engine's obligations are recorded here as its build is chosen.
-- Tracking: GitHub issue #5. FFmpeg: #10. PDF engine: #9.
+- Tracking: GitHub issue #5. FFmpeg: #10. PDF engine: #9. HEIC and AVIF: #130.
 - Scope: what Convertit's Windows build contains, under which licences, and what a release must ship alongside it. This document makes no legal determination.
 
 ## 1. Convertit itself
@@ -110,6 +110,23 @@ The library versions above are the ones `qpdf30.dll` reports: OpenSSL 3.5.10, zl
 Before a release can include qpdf:
 - confirm the Microsoft runtime terms for Visual Studio 2026, and whether they ask for more than the notice the installer ships;
 - after any change to the qpdf pin, read the library versions and notices again: the notices script stops until `notices/engines.json` matches the new lock.
+
+### HEIC and AVIF helper (#130)
+
+Decided on 2026-12-08: Convertit reads HEIC and AVIF photos with `convertit-heif.exe`, a small helper written for Convertit under the MIT licence and built from source in CI. [heif-avif-decoding.md](architecture/heif-avif-decoding.md) has the spike, the options and how the app runs it. It is not built yet; this section names what it will contain.
+
+| Part | Licence | Notices a release must ship |
+|---|---|---|
+| The helper's own code | MIT | Convertit's `LICENSE`. |
+| libheif 1.23.7, linked statically | LGPL-3.0 | libheif's `COPYING`, and the GPL-3.0 text, which LGPL-3.0 asks to go with it. |
+| dav1d 1.5.5, linked statically | BSD-2-Clause | dav1d's `COPYING`. |
+| FFmpeg 9.1's `libavcodec` and `libavutil`, with only the `hevc` decoder, linked statically | LGPL-2.1-or-later | As for the FFmpeg engine above, for the parts this build compiles. |
+| The MinGW runtime and libgcc, linked statically | As for the FFmpeg engine above | As for the FFmpeg engine above. |
+
+- **Source offer.** libheif and FFmpeg are LGPL and linked statically. As for the FFmpeg engine, each build is published as a prerelease in this repository with the exact source tarballs, the helper's source and the build script, so anyone can rebuild and relink it. LGPL-3.0's extra rule on installation information applies only to software shipped in or with a consumer device, which Convertit is not.
+- **Size.** Recorded here when the helper is first built.
+- **Patents.** HEVC is patented, and distributing an HEVC decoder may need a licence in some countries. Convertit's FFmpeg engine already ships one. The codec patent review in [ffmpeg-packaging.md](architecture/ffmpeg-packaging.md) section 8 must cover this helper too before a release includes it. If HEVC cannot ship, the helper is built for AVIF only.
+- **Not chosen:** extending the FFmpeg engine, which would need Convertit's own HEIF container reader; Windows' own codecs, which many PCs lack; and libde265 as the HEVC decoder, which stays the fallback.
 
 ## 5. What a release must ship
 
