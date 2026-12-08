@@ -266,4 +266,9 @@ test('image jobs name their format and quality', () => {
     output: 'report protected.pdf',
   });
   assert.strictEqual(describeJob(locked, t), 'Protect with a password · Saved to report protected.pdf');
+  const unlocked = job({ name: 'report protected.pdf', preset: 'pdfUnlock', output: 'report protected unlocked.pdf' });
+  assert.strictEqual(
+    describeJob(unlocked, t),
+    'Remove the password · Saved to report protected unlocked.pdf',
+  );
 });

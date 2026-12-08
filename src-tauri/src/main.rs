@@ -862,6 +862,15 @@ fn run_preset(
                 cleaned: true,
             },
         },
+        job_store::JobPreset::PdfUnlock(_) => match pdf_engine() {
+            Ok(qpdf) => {
+                pdf_password::unlock::run(&qpdf, source, password, cancel, reserved, report)
+            }
+            Err(message) => convert_job::JobEnd::Failed {
+                message,
+                cleaned: true,
+            },
+        },
         job_store::JobPreset::PdfEdit(preset) => match pdf_engine() {
             Ok(qpdf) => {
                 let typed = pages.first().map_or("", String::as_str);
@@ -1190,6 +1199,9 @@ fn batch_sources(
     }
     if matches!(preset, job_store::JobPreset::PdfProtect(_)) {
         return Err("PDFs are protected one at a time, not converted as a batch.".into());
+    }
+    if matches!(preset, job_store::JobPreset::PdfUnlock(_)) {
+        return Err("Passwords are removed one PDF at a time, not converted as a batch.".into());
     }
     if items.is_empty() {
         return Err("Choose at least one file to convert.".into());
@@ -1860,6 +1872,7 @@ fn main() -> Result<(), tauri::Error> {
             pdf_edit::start_pdf_edit,
             image_metadata::command::inspect_image_metadata,
             pdf_password::start_pdf_protect,
+            pdf_password::unlock::start_pdf_unlock,
             cancel_batch_item,
             show_batch_output,
             cancel_conversion,
@@ -2416,6 +2429,12 @@ mod tests {
             batch_sources(&selection, generation, &items(&[0]), protect)
                 .unwrap_err()
                 .contains("one at a time")
+        );
+        let unlock = job_store::JobPreset::PdfUnlock(job_store::UnlockPreset::PdfUnlock);
+        assert!(
+            batch_sources(&selection, generation, &items(&[0]), unlock)
+                .unwrap_err()
+                .contains("one PDF at a time")
         );
     }
 

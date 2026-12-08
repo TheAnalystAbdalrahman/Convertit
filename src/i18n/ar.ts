@@ -116,6 +116,7 @@ export const ar: Catalogue = {
     merge: 'دمج',
     optimizePdf: 'تحسين PDF',
     protectPdf: 'حماية بكلمة مرور',
+    unlockPdf: 'إزالة كلمة المرور',
     deletePages: 'حذف صفحات',
     extractPages: 'استخراج صفحات',
     rotatePages: 'تدوير الصفحات {degrees}°',
