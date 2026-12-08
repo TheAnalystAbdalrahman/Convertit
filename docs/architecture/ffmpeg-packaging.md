@@ -51,7 +51,7 @@ Decided on 2026-12-07 by the project owner: **Convertit ships its own minimal LG
 | Source | FFmpeg 9.1 release tarball `ffmpeg-9.1.tar.xz` from https://ffmpeg.org/releases/, pinned by SHA-256 and checked against its `.asc` signature from the FFmpeg release key. |
 | MP3 encoder | LAME 3.100 (`lame-3.100.tar.gz`), pinned by SHA-256. |
 | Licence | LGPL-2.1-or-later. Not `--enable-gpl`, `--enable-version3` or `--enable-nonfree`; LAME is LGPL-2.0-or-later. |
-| Scope | Audio, as Convertit does today: the formats in section 5. Video encoders are added when #23 starts, after its own licensing and patent review. |
+| Scope | Audio, and since build 2 video to H.264 through Windows Media Foundation (#23, docs/architecture/video-encoding.md): the formats in section 5. |
 | Network | None: `--disable-network`, and only the `file` and `pipe` protocols. |
 | Linking | Static `ffmpeg.exe` and `ffprobe.exe`, with no DLLs. FFmpeg and LAME are LGPL, and their complete corresponding source and build recipe are offered (section 6), so anyone can rebuild and relink them. The MinGW runtime is linked in too, under its own permissive terms, and so is libgcc, which is GPL-3.0 with the GCC Runtime Library Exception (section 7). |
 | Toolchain | Cross-compiled on GitHub's `ubuntu-24.04` runner with the distribution's mingw-w64 GCC (`x86_64-w64-mingw32-`). The package versions are recorded with each build. |
@@ -70,10 +70,10 @@ FFmpeg is configured with `--disable-everything`, then only these are enabled:
 | Demuxers | `mov` (MP4, M4A), `wav`, `mp3`, `aac`, `ac3`, `eac3`, `concat`, `flac`, `matroska` (WebM) | Inputs, checking outputs, Merge's file list, test fixtures. |
 | Muxers | `mp4`, `ipod`, `mov`, `mp3`, `wav`, `null`, `pcm_s16le` (`-f s16le`), `flac`, `webm` | Outputs and checks; `flac` and `webm` for test fixtures. |
 | Audio decoders | `aac`, `mp3`, `mp3float`, `alac`, `flac`, `opus`, `vorbis`, `ac3`, `eac3`, and `pcm_u8`, `pcm_s16le`, `pcm_s16be`, `pcm_s24le`, `pcm_s24be`, `pcm_s32le`, `pcm_s32be`, `pcm_f32le`, `pcm_f32be`, `pcm_f64le`, `pcm_f64be`, `pcm_alaw`, `pcm_mulaw`, `adpcm_ms`, `adpcm_ima_wav` | Every audio codec Merge accepts (`JOINABLE_AUDIO` in `media_join.rs`), plus what WAV files commonly hold. Convert and accurate cuts decode them. |
-| Video decoders | `h264`, `hevc`, `mpeg4`, `vp9`, `wrapped_avframe` | Reading video tracks' details, and lavfi's frames in tests. Video is copied, never re-encoded. FFmpeg's own `av1` decoder needs a hardware accelerator, so AV1 tracks are read through the `av1` parser and container only. |
+| Video decoders | `h264`, `hevc`, `mpeg4`, `vp8`, `vp9`, `wrapped_avframe` | Reading video tracks' details, converting video (#23; `vp8` since build 2, for WebM inputs), and lavfi's frames in tests. FFmpeg's own `av1` decoder needs a hardware accelerator, so AV1 tracks are read through the `av1` parser and container only. |
 | Parsers | `aac`, `ac3` (also E-AC-3), `mpegaudio`, `h264`, `hevc`, `mpeg4video`, `vp9`, `av1`, `opus`, `flac`, `vorbis` | Stream details and copying. |
 | Bitstream filters | `aac_adtstoasc`, `h264_mp4toannexb`, `hevc_mp4toannexb`, `extract_extradata`, `vp9_superframe` | Stream copy between containers. |
-| Encoders | `libmp3lame`, `aac`, `pcm_s16le`, `flac`, `mpeg4` | MP3 and M4A outputs; `flac` and `mpeg4` only make test fixtures. |
+| Encoders | `libmp3lame`, `aac`, `pcm_s16le`, `flac`, `mpeg4`, `h264_mf` | MP3 and M4A outputs; `h264_mf` (since build 2, with `--enable-mediafoundation`) hands H.264 encoding to Windows' own encoder for video outputs; `flac` and `mpeg4` only make test fixtures. |
 | Filters | `aresample`, `aformat`, `anull`, `null`, `format`, `scale`, `atrim`, `trim`, `asetpts`, `setpts`, and the sources `sine`, `aevalsrc`, `anoisesrc`, `testsrc`, `testsrc2`, `color` | Conversions and cuts FFmpeg sets up itself; the sources make test fixtures. The buffer sources and sinks every filter graph uses are always built, so they are not named. |
 
 configure also turns on what these components need: the H.263 decoder and encoder, on which MPEG-4's are built; the `vp9_superframe_split` bitstream filter, which the VP9 decoder uses; and the `alphamerge`, `crop`, `hflip`, `rotate`, `transpose` and `vflip` filters, which the `ffmpeg` program needs. The build checks that the enabled components are exactly this table and those, and nothing else.

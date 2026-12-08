@@ -94,6 +94,13 @@ jobs:
               *) echo "::error::$file has codec $codec"; exit 1 ;;
             esac
           done
+          # Video: H.264 from Windows' own encoder in software mode, at the size asked for.
+          "$bin/ffmpeg.exe" -hide_banner -loglevel error -f lavfi -i "testsrc2=size=322x180:rate=30:duration=2" \
+            -c:v h264_mf -hw_encoding 0 -rate_control u_vbr -b:v 500k -pix_fmt nv12 -f mp4 clip.mp4
+          video=$("$bin/ffprobe.exe" -v error -protocol_whitelist file -select_streams v:0 \
+            -show_entries stream=codec_name,width,height -of csv=p=0 clip.mp4)
+          echo "clip.mp4: $video"
+          [ "$video" = "h264,322,180" ] || { echo "::error::clip.mp4 has $video"; exit 1; }
 
   publish:
     name: Publish the prerelease
