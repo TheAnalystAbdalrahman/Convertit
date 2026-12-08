@@ -2,8 +2,9 @@
 //!
 //! The store opens at launch, or on first use if another window held it then. Opening it
 //! recovers the last session: jobs left queued or running become interrupted, and the
-//! unfinished outputs they reserved are removed if they are still the files Convertit
-//! created. One that cannot be removed now stays recorded and is tried again next launch.
+//! unfinished outputs they reserved, or that were reserved outside any job, are removed if
+//! they are still the files Convertit created. One that cannot be removed now stays recorded
+//! and is tried again next launch.
 
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -140,6 +141,12 @@ impl JobHistory {
                 let _ = store.forget_partial(&id);
             }
         }
+        for partial in opened.loose {
+            let identity = (partial.volume, partial.file);
+            if output_file::remove_unsettled(&partial.path, identity).unwrap_or(false) {
+                let _ = store.forget_loose(&partial);
+            }
+        }
         Ok(store)
     }
 }
@@ -264,6 +271,40 @@ mod tests {
             assert_eq!(job.state, JobState::Interrupted);
             assert_eq!(job.partial, None);
         }
+    }
+
+    #[test]
+    fn opening_removes_what_a_crash_left_of_outputs_reserved_outside_a_job() {
+        let dir = Dir::new();
+        let history = dir.history();
+        // Recorded and kept, then the process ends: its handles close, no cleanup runs.
+        let left = |text: &str| {
+            let mut reserved = ReservedOutput::create(&dir.0).unwrap();
+            let temp = reserved.temp_path().to_path_buf();
+            let partial = Partial::reserved(&reserved);
+            history
+                .with(|store| store.record_loose(partial.clone()))
+                .unwrap();
+            reserved.keep().unwrap();
+            fs::write(&temp, text).unwrap();
+            reserved.abandon();
+            (temp, partial)
+        };
+        let (temp, _) = left("half a copy");
+        let (taken, _) = left("half another");
+        // Someone else's file took the second reservation's name.
+        fs::remove_file(&taken).unwrap();
+        fs::write(&taken, "not Convertit's").unwrap();
+        drop(history);
+
+        let history = dir.history();
+        history.with(|_| Ok(())).unwrap();
+        assert!(!temp.exists());
+        assert_eq!(fs::read_to_string(&taken).unwrap(), "not Convertit's");
+        drop(history);
+        // Both records are gone: neither is handed back again.
+        let (_, opened) = crate::job_store::JobStore::open(&dir.0.join("jobs")).unwrap();
+        assert!(opened.loose.is_empty());
     }
 
     #[test]
