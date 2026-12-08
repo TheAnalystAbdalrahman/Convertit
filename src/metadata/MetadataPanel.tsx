@@ -280,7 +280,12 @@ export function MetadataPanel({
         <legend>{t('metadata.remove')}</legend>
         {(['location', 'all'] as const).map((value) => (
           <label key={value} className="preset">
-            <input type="radio" name={`${id}-mode`} checked={mode === value} onChange={() => setMode(value)} />
+            <input type="radio" name={`${id}-mode`} checked={mode === value} onChange={() => {
+                // A finished batch's results belong to the mode it ran in.
+                setMode(value);
+                if (batch?.done) setBatch(null);
+              }}
+            />
             <span>
               {value === 'location' ? t('metadata.modeLocation') : t('metadata.modeAll')}
               <small>{value === 'location' ? t('metadata.locationHint') : t('metadata.allHint')}</small>

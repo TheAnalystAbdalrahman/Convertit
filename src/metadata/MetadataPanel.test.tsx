@@ -127,6 +127,11 @@ test('shows what each photo holds, then removes the location from those that hav
   assert.equal(rows()[0], 'a.jpgSaved a no location.jpg next to the original.Show in folder');
   await act(async () => button('Show a.jpg in folder')!.click());
   assert.deepEqual(invoke.mock.calls.at(-1), ['show_batch_output', { job: 9, item: 0 }]);
+  // Choosing the other mode afterwards shows what it would remove, not the finished run.
+  act(() => radio('All personal data').click());
+  assert.equal(rows()[1], 'b.pngCanon EOS R5 · Will be removed');
+  assert.deepEqual(hints(), ['2 of 4 files have something to remove. The rest are skipped, with the reason shown.']);
+  assert.equal(status(), '');
 });
 
 test('all personal data takes every file holding any, and says when one had nothing', async () => {
