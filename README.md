@@ -16,18 +16,18 @@ Convert · Compress · Merge · Split · Rename
 
 ## Why
 
-Converting, shrinking and renaming files shouldn't need a subscription, an account or an upload to someone else's server. Convertit is a free desktop app being built to do this everyday file work on your own computer. Today you can save the audio of MP4, M4A and WAV files as MP3, M4A, WAV or FLAC, or keep it as it is where the format allows, convert and shrink JPEG, PNG and WebP images, many files at a time, join MP4 and M4A files, or WAV files, into one in the order you choose, cut parts out of them by time, merge, split and slim down PDFs, rotate, delete or extract their pages, and rename many files at once with undo. Video is still being built. It is the first in a series of free, open-source apps built to replace software people are used to paying for every month.
+Converting, shrinking and renaming files shouldn't need a subscription, an account or an upload to someone else's server. Convertit is a free desktop app being built to do this everyday file work on your own computer. Today you can save the audio of MP4, M4A and WAV files as MP3, M4A, WAV or FLAC, or keep it as it is where the format allows, convert and shrink JPEG, PNG and WebP images, many files at a time, join MP4 and M4A files, or WAV files, into one in the order you choose, cut parts out of them by time, merge, split and slim down PDFs, rotate, delete or extract their pages, rename many files at once with undo, check files against SHA-256 checksums, and find duplicate files and move the extra copies to the Recycle Bin. Video is still being built. It is the first in a series of free, open-source apps built to replace software people are used to paying for every month.
 
 ## Principles
 
 - **Offline.** No account, no upload, no telemetry. Your files never leave your computer.
-- **Safe.** Convert, Compress, Merge, Split and Pages never change the originals: they save a new file next to them and never replace an existing file. Rename changes only the names of the files you chose, never takes the name of a file outside that batch, and can undo its last batch, leaving alone any file edited or moved since.
+- **Safe.** Convert, Compress, Merge, Split and Pages never change the originals: they save a new file next to them and never replace an existing file. Rename changes only the names of the files you chose, never takes the name of a file outside that batch, and can undo its last batch, leaving alone any file edited or moved since. Checksums only reads files. Duplicates moves files only to the Recycle Bin, where they can be restored, and never deletes a file permanently. It moves the copies you confirm, checks each one again just before it moves, and always keeps one copy of each file.
 - **One workflow.** Tools designed to share the same steps: choose files, preview, run, check the result.
 - **Free and open source.** No price and no subscription. The source is public on GitHub under the MIT licence.
 
 ## Status
 
-**Version 0.1.0 · in development.** The desktop app opens with its Convert, Compress, Merge, Split, Pages, Rename and Checksums sections.
+**Version 0.1.0 · in development.** The desktop app opens with its Convert, Compress, Merge, Split, Pages, Rename, Checksums, Tags and Duplicates sections.
 
 - **Convert.** Choose or drop MP4, M4A or WAV files and see each one's length and tracks. Convert them all at once into MP3, a smaller MP3, M4A at 128 kbit/s, 16-bit WAV or FLAC, or choose Keep original. Keep original copies the audio as it is, without re-encoding: AAC and ALAC into M4A, MP3 into MP3, FLAC into FLAC, and 8-bit or little-endian PCM, A-law, μ-law and WAV's ADPCM into WAV. Audio no such file can hold, such as AC-3, Opus or big-endian PCM, is converted instead (other PCM to FLAC, the rest to MP3), and the result says so.
 - **Images.** Choose or drop JPEG, PNG or WebP images and see each one's type and size. Convert them to JPEG, PNG or WebP at high quality, balanced or small size. The picture is turned the way it is meant to be shown. Location and other photo details are removed, and transparent areas become white in JPEG. A few run at a time, and each file shows its own progress, result, Cancel and Show in folder. Files that cannot be converted are skipped, with the reason shown.
@@ -45,12 +45,14 @@ Audio and images both run in the same list. A mixed selection converts the files
   Each part shows its progress, can be cancelled and offers Show in folder. Its result is checked before it is saved.
 - **Recent conversions.** Convert keeps a list of past conversions, merges, cuts, PDF splits, PDF page changes and compressed PDFs, even after a crash, with Retry for one that failed, was cancelled or was interrupted, if its originals are unchanged.
 - **Rename.** Preview every new name, then rename the files and undo the last rename if you change your mind. Undo leaves alone any file edited or moved since.
+- **Checksums.** Choose files to calculate their SHA-256, with progress and Stop. Compare each file with a pasted checksum; case and spaces around it are ignored. Or open a checksum file, in the forms `sha256sum` and many download pages use, to check every file it lists. Save the checksums as a checksum list, which never replaces an existing file. Files are only read. Links are not followed, and OneDrive files that are only online are skipped, not downloaded.
+- **Duplicates.** Choose folders to find files with the same content, compared by size and then by SHA-256. A file with several hard links counts once. Links, system folders and OneDrive files that are only online are skipped, and the page says how many. Keep the newest copy, the oldest or the one with the shortest path, or tick copies by hand. Then confirm to move the ticked copies to the Recycle Bin, where they can be restored. Each file always keeps one copy where it is. Just before a copy moves, it and a kept copy are checked again by SHA-256, and afterwards each copy says where it is. If another file takes a copy's place at the last moment and goes to the Recycle Bin instead, Convertit puts it back if it can, and otherwise says it needs restoring from there. When Windows doesn't say where in the Recycle Bin a copy went, the page says it could not be checked there; it can be restored from there too. Nothing is deleted permanently: on a drive with no Recycle Bin, the copies stay where they are.
 
 Compress takes only PDFs so far. To save space with audio or images, use the smaller MP3 or the 128 kbit/s M4A for audio, or the small-size quality for images, in Convert.
 
 | Feature | Status |
 |---|---|
-| Desktop app with navigation between Convert, Compress, Merge, Split, Pages, Rename and Checksums sections | ✅ Available |
+| Desktop app with navigation between Convert, Compress, Merge, Split, Pages, Rename, Checksums, Tags and Duplicates sections | ✅ Available |
 | Choose MP4, M4A and WAV files and JPEG, PNG and WebP images in Convert (up to 1,000 at once) | ✅ Available |
 | Drag and drop files into Convert, Compress, Merge, Split and Pages | ✅ Available |
 | Open files with Convertit from File Explorer's right-click menu | 🚧 In progress |
@@ -65,6 +67,9 @@ Compress takes only PDFs so far. To save space with audio or images, use the sma
 | Converted files never replace existing ones | ✅ Available |
 | Preview a bulk rename and spot name clashes before anything changes | ✅ Available |
 | Apply a bulk rename and undo it | ✅ Available |
+| Calculate SHA-256 checksums and compare them with an expected one | ✅ Available |
+| Check files against a checksum file, and save checksums as one | ✅ Available |
+| Find duplicate files and move the extra copies to the Recycle Bin | ✅ Available |
 | Convert and compress JPEG, PNG and WebP images | ✅ Available |
 | See the page count of each chosen PDF | ✅ Available |
 | Merge PDFs in the order you choose | ✅ Available |
@@ -90,7 +95,7 @@ Compress takes only PDFs so far. To save space with audio or images, use the sma
 
 ### 0.1.0 (in development, not released)
 
-- The desktop app opens with navigation between its sections: Convert, Compress, Merge, Split, Pages, Rename and Checksums.
+- The desktop app opens with navigation between its sections: Convert, Compress, Merge, Split, Pages, Rename, Checksums, Tags and Duplicates.
 - Convert lets you choose MP4, M4A and WAV files with the Windows file dialog, or drop them onto the window.
 - Rename previews bulk renames: find and replace, prefix, suffix, numbering and case rules, with every new name shown and clashes, invalid names and swaps flagged before anything changes.
 - Convert shows the length and the audio and video tracks of each chosen MP4, M4A or WAV file.
@@ -107,6 +112,8 @@ Compress takes only PDFs so far. To save space with audio or images, use the sma
 - Split splits a PDF into new PDFs by page ranges, or one per page, next to the original and named after their pages. Each is checked to have exactly its pages and never replaces an existing file. PDF splits are listed in Recent conversions with Retry.
 - Compress makes PDFs smaller without changing what their pages show, and shows each file's size before and after. Only a smaller copy is kept. Signed, encrypted and damaged PDFs, and any that would not get smaller, are left as they are, with the reason.
 - Pages rotates, deletes or extracts the pages you type from a PDF into a new PDF next to it, copying the pages as they are. Each new PDF is checked to have exactly the expected pages and never replaces an existing file. Page changes are listed in Recent conversions with Retry.
+- Checksums calculates the SHA-256 of chosen files, with progress and Stop, and compares each with a pasted checksum. It also checks files against a checksum file and saves checksums as a checksum list, which never replaces an existing file. Files are only read; links are not followed, and OneDrive files that are only online are skipped, not downloaded.
+- Duplicates finds files with the same content in chosen folders, by size and then SHA-256, counting a file with several hard links once. Keep the newest, the oldest or the shortest path, or tick copies by hand, then confirm to move the others to the Recycle Bin. Each file always keeps one copy, each copy and a kept one are checked again just before the move, each copy then says where it is, and nothing is deleted permanently.
 - Every change to `main` is built and checked on Windows automatically.
 - A per-user Windows installer is built and test-installed for every pull request and every push to `main`. It includes the PDF engine, Convertit's licence and the notices of everything it ships.
 - Convertit builds its own small FFmpeg from source, with only what it uses and no network code, and publishes it with its source. The installer puts it in the `engine` folder, where Convertit looks for it, and its check makes an MP3 with the installed copy. The audio and video tests run against it in CI.
