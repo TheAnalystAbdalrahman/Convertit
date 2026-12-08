@@ -23,6 +23,7 @@
 #![allow(dead_code)]
 
 use std::collections::HashSet;
+use std::ffi::OsString;
 use std::fs::{self, File, Metadata};
 use std::io::{self, Read, Seek, Write};
 use std::path::{Path, PathBuf};
@@ -83,6 +84,11 @@ pub fn plan(sources: &[PathBuf], cancel: &AtomicBool) -> Result<Plan, Stopped> {
     };
     for source in sources {
         let name = simple_name(source)?;
+        // A chosen link is left out before its target is looked for: it may have none.
+        if fs::symlink_metadata(source).is_ok_and(|metadata| is_link(&metadata)) {
+            walk.plan.left_out += 1;
+            continue;
+        }
         let place = fs::canonicalize(source)
             .map_err(|error| Stopped::Failed(format!("\"{name}\" could not be read: {error}.")))?;
         walk.add(source, name, place, 0)?;
@@ -195,30 +201,34 @@ impl Walk<'_> {
             modified,
             place: place.clone(),
         });
-        // The folder listed must be the one planned, before and after: a folder above it
-        // swapped for a link would list another folder's names.
-        let moved = || {
-            Stopped::Failed(format!(
+        // The folder is opened once, checked to be the plain folder planned, and listed
+        // through that same handle. The handle is held while everything inside is added,
+        // and it does not share deletion, so the folder cannot be renamed or swapped for a
+        // link meanwhile: the names listed are its own.
+        let Some(folder) = open_folder(path, &place).map_err(unreadable)? else {
+            return Err(Stopped::Failed(format!(
                 "\"{shown}\" moved, or a folder holding it was replaced by a link, while it was \
                  being listed. Try again."
-            ))
+            )));
         };
-        if !folder_in_place(path, &place).map_err(unreadable)? {
-            return Err(moved());
-        }
         let mut children = Vec::new();
-        for child in fs::read_dir(path).map_err(unreadable)? {
+        let mut stopped = None;
+        list_folder(&folder, &mut |child| {
             if self.cancel.load(Ordering::SeqCst) {
-                return Err(Stopped::Cancelled);
+                stopped = Some(Stopped::Cancelled);
+                return false;
             }
             // A folder too full for the archive is refused before all its names are held.
             if self.plan.entries.len() + children.len() >= MAX_ENTRIES {
-                return Err(too_many());
+                stopped = Some(too_many());
+                return false;
             }
-            children.push(child.map_err(unreadable)?.path());
-        }
-        if !folder_in_place(path, &place).map_err(unreadable)? {
-            return Err(moved());
+            children.push(path.join(child));
+            true
+        })
+        .map_err(unreadable)?;
+        if let Some(stopped) = stopped {
+            return Err(stopped);
         }
         children.sort();
         for child in children {
@@ -226,6 +236,7 @@ impl Walk<'_> {
             let child_place = place.join(&simple);
             self.add(&child, format!("{name}{simple}"), child_place, depth + 1)?;
         }
+        drop(folder);
         Ok(())
     }
 }
@@ -306,21 +317,111 @@ fn in_place(_file: &File, _place: &Path) -> io::Result<bool> {
     Ok(true)
 }
 
-/// Whether the folder at `path` is a plain folder, not a link, and at `place`.
-fn folder_in_place(path: &Path, place: &Path) -> io::Result<bool> {
-    let mut options = fs::OpenOptions::new();
-    options.read(true);
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt;
-        use windows_sys::Win32::Storage::FileSystem::{
-            FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
-        };
-        options.custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT);
-    }
-    let folder = options.open(path)?;
+/// Opens the folder at `path` itself for listing, if it is a plain folder, not a link, and
+/// at `place`. The handle does not share deletion: while it is held, the folder can be
+/// neither renamed nor replaced.
+#[cfg(windows)]
+fn open_folder(path: &Path, place: &Path) -> io::Result<Option<File>> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_LIST_DIRECTORY,
+        FILE_READ_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE, SYNCHRONIZE,
+    };
+    let folder = fs::OpenOptions::new()
+        .access_mode(FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | SYNCHRONIZE)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)?;
     let metadata = folder.metadata()?;
-    Ok(metadata.is_dir() && !is_link(&metadata) && in_place(&folder, place)?)
+    let plain = metadata.is_dir() && !is_link(&metadata) && in_place(&folder, place)?;
+    Ok(plain.then_some(folder))
+}
+
+/// Calls `each` with the name of everything in the open `folder`, through the handle
+/// itself, until `each` returns false.
+#[cfg(windows)]
+fn list_folder(folder: &File, each: &mut dyn FnMut(OsString) -> bool) -> io::Result<()> {
+    use std::mem::offset_of;
+    use std::os::windows::ffi::OsStringExt;
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Foundation::ERROR_NO_MORE_FILES;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_FULL_DIR_INFO, FileFullDirectoryInfo, FileFullDirectoryRestartInfo,
+        GetFileInformationByHandleEx,
+    };
+    let length_at = offset_of!(FILE_FULL_DIR_INFO, FileNameLength);
+    let name_at = offset_of!(FILE_FULL_DIR_INFO, FileName);
+    // 64 KiB as u64s, so each record the system writes at an 8-aligned offset is aligned.
+    let mut buffer = vec![0u64; 8 * 1024];
+    let size = buffer.len() * size_of::<u64>();
+    let damaged = || io::Error::from(io::ErrorKind::InvalidData);
+    let mut class = FileFullDirectoryRestartInfo;
+    loop {
+        // SAFETY: `buffer` is writable for `size` bytes and the handle stays open.
+        let ok = unsafe {
+            GetFileInformationByHandleEx(
+                folder.as_raw_handle(),
+                class,
+                buffer.as_mut_ptr().cast(),
+                size as u32,
+            )
+        };
+        if ok == 0 {
+            let error = io::Error::last_os_error();
+            return match error.raw_os_error() {
+                Some(code) if code == ERROR_NO_MORE_FILES as i32 => Ok(()),
+                _ => Err(error),
+            };
+        }
+        class = FileFullDirectoryInfo;
+        let base = buffer.as_ptr().cast::<u8>();
+        let mut offset = 0;
+        loop {
+            if offset + name_at > size {
+                return Err(damaged());
+            }
+            // SAFETY: `offset + name_at` is inside `buffer`, so both fields read are, and
+            // the system writes them as whole u32s at 4-aligned places.
+            let (next, length) = unsafe {
+                let record = base.add(offset);
+                (
+                    record.cast::<u32>().read() as usize,
+                    record.add(length_at).cast::<u32>().read() as usize,
+                )
+            };
+            if offset + name_at + length > size {
+                return Err(damaged());
+            }
+            // SAFETY: the name's `length` bytes, at a 2-aligned place, are inside `buffer`.
+            let name = unsafe {
+                std::slice::from_raw_parts(base.add(offset + name_at).cast::<u16>(), length / 2)
+            };
+            let dot = u16::from(b'.');
+            if name != [dot] && name != [dot, dot] && !each(OsString::from_wide(name)) {
+                return Ok(());
+            }
+            if next == 0 {
+                break;
+            }
+            offset += next;
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn open_folder(path: &Path, _place: &Path) -> io::Result<Option<PathBuf>> {
+    let metadata = fs::symlink_metadata(path)?;
+    Ok(metadata.is_dir().then(|| path.to_owned()))
+}
+
+#[cfg(not(windows))]
+fn list_folder(folder: &Path, each: &mut dyn FnMut(OsString) -> bool) -> io::Result<()> {
+    for child in fs::read_dir(folder)? {
+        if !each(child?.file_name()) {
+            break;
+        }
+    }
+    Ok(())
 }
 
 /// Packs `plan` into `out` and returns it once the archive is complete. `progress` hears
@@ -837,8 +938,16 @@ mod tests {
             .iter()
             .find(|entry| entry.name == "chosen/sub/")
             .unwrap();
-        assert!(!folder_in_place(&chosen.join("sub"), &planned.place).unwrap());
-        assert!(folder_in_place(&chosen, &plan.entries[0].place).unwrap());
+        assert!(
+            open_folder(&chosen.join("sub"), &planned.place)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            open_folder(&chosen, &plan.entries[0].place)
+                .unwrap()
+                .is_some()
+        );
         fs::remove_dir(chosen.join("sub")).unwrap();
         fs::remove_dir_all(&dir).unwrap();
     }
@@ -923,6 +1032,59 @@ mod tests {
             ];
             assert_eq!(found.as_slice(), expected.as_slice(), "{utc} UTC");
         }
+    }
+
+    /// A folder is listed through the handle it was checked with, and while that handle is
+    /// held the folder can be neither renamed nor swapped for a link.
+    #[cfg(windows)]
+    #[test]
+    fn a_folder_being_listed_cannot_be_moved_or_swapped() {
+        let dir = folder("held");
+        let chosen = dir.join("chosen");
+        fs::create_dir_all(chosen.join("sub")).unwrap();
+        fs::write(chosen.join("a.txt"), "a").unwrap();
+        let place = fs::canonicalize(&chosen).unwrap();
+        let held = open_folder(&chosen, &place).unwrap().unwrap();
+        assert!(fs::rename(&chosen, dir.join("moved")).is_err());
+        let mut names = Vec::new();
+        list_folder(&held, &mut |name| {
+            names.push(name);
+            true
+        })
+        .unwrap();
+        names.sort();
+        assert_eq!(names, ["a.txt", "sub"]);
+        drop(held);
+        fs::rename(&chosen, dir.join("moved")).unwrap();
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A chosen link whose target is gone is left out and counted, like any link.
+    #[cfg(windows)]
+    #[test]
+    fn a_chosen_link_to_nothing_is_left_out() {
+        let dir = folder("broken-link");
+        let gone = dir.join("gone");
+        fs::create_dir(&gone).unwrap();
+        let made = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(dir.join("door"))
+            .arg(&gone)
+            .output()
+            .unwrap();
+        assert!(made.status.success(), "{made:?}");
+        fs::remove_dir(&gone).unwrap();
+        fs::write(dir.join("kept.txt"), "kept").unwrap();
+        let plan = listed(&[dir.join("door"), dir.join("kept.txt")]).unwrap();
+        assert_eq!(plan.left_out, 1);
+        let names: Vec<&str> = plan
+            .entries
+            .iter()
+            .map(|entry| entry.name.as_str())
+            .collect();
+        assert_eq!(names, ["kept.txt"]);
+        fs::remove_dir(dir.join("door")).unwrap();
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
