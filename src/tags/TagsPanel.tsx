@@ -1,6 +1,7 @@
 import { Channel, invoke } from '@tauri-apps/api/core';
 import { useEffect, useId, useRef, useState } from 'react';
 import { newRunId } from '../checksums/model';
+import { type Message, say, useI18n } from '../i18n/i18n';
 import {
   type Change,
   changes,
@@ -10,9 +11,9 @@ import {
   type Field,
   fieldProblem,
   FIELDS,
-  LABELS,
   LEFTOVER,
   saveSummary,
+  sentences,
   shared,
   type TagFile,
   tagLine,
@@ -21,11 +22,9 @@ import {
   type TagUpdate,
 } from './model';
 
-function errorText(error: unknown, fallback: string) {
+function errorText(error: unknown, fallback: Message): string | Message {
   return typeof error === 'string' ? error : fallback;
 }
-
-const musicFiles = (count: number) => `${count} music file${count === 1 ? '' : 's'}`;
 
 /** A cover the user chose, as Rust checked it. */
 interface ChosenCover {
@@ -41,7 +40,7 @@ interface ChosenCover {
 type CoverPick = ({ kind: 'chosen' } & ChosenCover) | { kind: 'cancelled' };
 
 /** What the save made of one file. */
-type Outcome = { saved: string } | { error: string };
+type Outcome = { saved: string } | { error: string | Message };
 
 /**
  * The Tags tool: choose music files, edit their title, artist, album and other tags, one
@@ -49,6 +48,7 @@ type Outcome = { saved: string } | { error: string };
  * and paths never leave Rust.
  */
 export function TagsPanel({ desktop }: { desktop: boolean }) {
+  const { t } = useI18n();
   const formId = useId();
   const [files, setFiles] = useState<TagFile[]>([]);
   const [version, setVersion] = useState<number | null>(null);
@@ -57,12 +57,12 @@ export function TagsPanel({ desktop }: { desktop: boolean }) {
   const [cover, setCover] = useState<Change<number>>({ change: 'keep' });
   const [chosenCover, setChosenCover] = useState<ChosenCover | null>(null);
   const [picking, setPicking] = useState(false);
-  const [pickStatus, setPickStatus] = useState('');
-  const [coverStatus, setCoverStatus] = useState('');
+  const [pickStatus, setPickStatus] = useState<string | Message>('');
+  const [coverStatus, setCoverStatus] = useState<string | Message>('');
   const [running, setRunning] = useState(false);
   const [cancelling, setCancelling] = useState(false);
   const [outcomes, setOutcomes] = useState<(Outcome | undefined)[]>([]);
-  const [saveStatus, setSaveStatus] = useState('');
+  const [saveStatus, setSaveStatus] = useState<string | Message>('');
   // The current cover of the one ticked file, as a `data:` URL, and which file it is of.
   const [shown, setShown] = useState<{ version: number; index: number; preview: string | null } | null>(null);
   const run = useRef(0);
@@ -82,7 +82,7 @@ export function TagsPanel({ desktop }: { desktop: boolean }) {
   const chosenTags = chosen.map((index) => files[index].tags as Tags);
   const problems = Object.fromEntries(FIELDS.map((field) => [field, fieldProblem(field, draft[field] ?? '')])) as Record<
     Field,
-    string | null
+    Message | null
   >;
   const edit = editOf(draft, cover);
   const single = chosen.length === 1 && files[chosen[0]].tags?.cover ? chosen[0] : null;
@@ -116,11 +116,11 @@ export function TagsPanel({ desktop }: { desktop: boolean }) {
   async function chooseFiles() {
     if (busy) return;
     setPicking(true);
-    setPickStatus('Waiting for the file dialog…');
+    setPickStatus({ key: 'tags.waiting' });
     try {
       const pick = await invoke<TagPick>('choose_tag_files');
       if (pick.kind === 'cancelled') {
-        setPickStatus(version === null ? 'Dialog cancelled. No files chosen.' : 'Dialog cancelled. Previous files kept.');
+        setPickStatus({ key: version === null ? 'tags.noneChosen' : 'tags.keptCancelled' });
         return;
       }
       setFiles(pick.files);
@@ -136,11 +136,13 @@ export function TagsPanel({ desktop }: { desktop: boolean }) {
       // Updates from an earlier save, however late, no longer change the page.
       run.current = 0;
       const unreadable = pick.files.filter((file) => !file.tags).length;
-      const notRead = unreadable ? ` ${unreadable} could not be read; each says why.` : '';
-      setPickStatus(`${musicFiles(pick.files.length)} chosen.${notRead}${pick.skipped ? ` ${pick.skipped}.` : ''}`);
+      const parts: Message[] = [{ key: 'tags.chosen', params: { count: pick.files.length } }];
+      if (unreadable) parts.push({ key: 'tags.notRead', params: { count: unreadable } });
+      if (pick.skipped) parts.push({ key: 'tags.skipped', params: { reason: pick.skipped } });
+      setPickStatus(sentences(parts[0], ...parts.slice(1)));
     } catch (error) {
-      const kept = version === null ? '' : ' Previous files kept.';
-      setPickStatus(`${errorText(error, 'Could not choose files.')}${kept}`);
+      const failed = errorText(error, { key: 'tags.chooseFailed' });
+      setPickStatus(version === null ? failed : { key: 'tags.kept', params: { error: failed } });
     } finally {
       setPicking(false);
     }
@@ -149,11 +151,11 @@ export function TagsPanel({ desktop }: { desktop: boolean }) {
   async function chooseCover() {
     if (busy) return;
     setPicking(true);
-    setCoverStatus('Waiting for the file dialog…');
+    setCoverStatus({ key: 'tags.waiting' });
     try {
       const pick = await invoke<CoverPick>('choose_cover_image');
       if (pick.kind === 'cancelled') {
-        setCoverStatus('Dialog cancelled.');
+        setCoverStatus({ key: 'tags.coverCancelled' });
         return;
       }
       const { kind: _, ...image } = pick;
@@ -161,7 +163,7 @@ export function TagsPanel({ desktop }: { desktop: boolean }) {
       setCover({ change: 'set', value: image.id });
       setCoverStatus('');
     } catch (error) {
-      setCoverStatus(errorText(error, 'The cover image could not be chosen.'));
+      setCoverStatus(errorText(error, { key: 'tags.coverFailed' }));
     } finally {
       setPicking(false);
     }
@@ -174,7 +176,7 @@ export function TagsPanel({ desktop }: { desktop: boolean }) {
     setRunning(true);
     setCancelling(false);
     setOutcomes([]);
-    setSaveStatus('Saving…');
+    setSaveStatus({ key: 'tags.saving' });
     let saved = 0;
     let failed = 0;
     let leftover = false;
@@ -187,13 +189,13 @@ export function TagsPanel({ desktop }: { desktop: boolean }) {
       if (id !== run.current) return;
       switch (update.kind) {
         case 'started':
-          setSaveStatus(`Saving ${update.count === 1 ? 'a tagged copy' : `${update.count} tagged copies`}…`);
+          setSaveStatus({ key: 'tags.savingCopies', params: { count: update.count } });
           break;
         case 'file': {
-          const error = update.error ?? 'Not saved.';
+          const error: string | Message = update.error ?? { key: 'tags.notSaved' };
           const outcome: Outcome = update.saved
             ? { saved: update.saved }
-            : { error: update.cleaned ? error : `${error} ${LEFTOVER}` };
+            : { error: update.cleaned ? error : sentences(error, LEFTOVER) };
           if (update.saved) saved += 1;
           else failed += 1;
           if (!update.cleaned) leftover = true;
@@ -220,7 +222,7 @@ export function TagsPanel({ desktop }: { desktop: boolean }) {
       await invoke('save_tagged_copies', { version, run: id, files: chosen, edit, channel });
     } catch (error) {
       if (id === run.current) {
-        setSaveStatus(errorText(error, 'The tagged copies could not be saved.'));
+        setSaveStatus(errorText(error, { key: 'tags.saveFailed' }));
         end();
       }
     }
@@ -253,31 +255,40 @@ export function TagsPanel({ desktop }: { desktop: boolean }) {
   /** The current cover of the chosen files, in words. */
   function currentCover(): string {
     if (chosenTags.length === 0) return '';
-    const lines = new Set(chosenTags.map((tags) => coverLine(tags.cover)));
-    if (lines.size > 1) return 'The chosen files have different covers.';
+    const lines = new Set(
+      chosenTags.map((tags) => {
+        const line = coverLine(tags.cover);
+        return line ? say(line, t) : null;
+      }),
+    );
+    if (lines.size > 1) return t('tags.differentCovers');
     const [line] = lines;
-    return line ? `Now: ${line}.` : 'Now: no cover.';
+    return line ? t('tags.now', { cover: line }) : t('tags.noCover');
   }
 
   const coverChange =
     cover.change === 'set' && chosenCover
-      ? `New cover: ${chosenCover.name}, ${chosenCover.width} × ${chosenCover.height}.`
+      ? t('tags.newCover', {
+          name: chosenCover.name,
+          width: String(chosenCover.width),
+          height: String(chosenCover.height),
+        })
       : cover.change === 'clear'
-        ? 'The cover will be removed.'
+        ? t('tags.coverRemoved')
         : '';
 
   return (
     <div className="tags">
       <section className="panel" aria-labelledby="tags-files-title" aria-busy={picking}>
-        <h3 id="tags-files-title">Music files</h3>
+        <h3 id="tags-files-title">{t('tags.filesTitle')}</h3>
         <div className="row">
           <button type="button" className="btn" disabled={!desktop || busy} onClick={() => void chooseFiles()}>
-            {picking ? 'Choosing…' : 'Choose music files'}
+            {t(picking ? 'tags.choosing' : 'tags.choose')}
           </button>
-          <p role="status">{pickStatus}</p>
+          <p role="status">{say(pickStatus, t)}</p>
         </div>
         {files.length > 0 ? (
-          <ul className="tag-files" aria-label={musicFiles(files.length)}>
+          <ul className="tag-files" aria-label={t('tags.files', { count: files.length })}>
             {files.map((file, index) => {
               const outcome = outcomes[index];
               return (
@@ -295,11 +306,15 @@ export function TagsPanel({ desktop }: { desktop: boolean }) {
                     <span className="file-name">{file.name}</span>
                   </label>
                   <span className="file-detail" data-error={file.error ? true : undefined}>
-                    {file.tags ? [tagLine(file.tags), coverLine(file.tags.cover)].filter(Boolean).join(' · ') : file.error}
+                    {file.tags
+                      ? [tagLine(file.tags), coverLine(file.tags.cover)]
+                          .flatMap((part) => (part ? [say(part, t)] : []))
+                          .join(' · ')
+                      : file.error}
                   </span>
                   {outcome && (
                     <span className="file-detail" data-error={'error' in outcome || undefined}>
-                      {'saved' in outcome ? `Saved ${outcome.saved}` : outcome.error}
+                      {'saved' in outcome ? t('tags.savedName', { name: outcome.saved }) : say(outcome.error, t)}
                     </span>
                   )}
                 </li>
@@ -307,18 +322,18 @@ export function TagsPanel({ desktop }: { desktop: boolean }) {
             })}
           </ul>
         ) : (
-          <p className="hint">Choose MP3, M4A, FLAC, OGG or OPUS files to see and edit their tags.</p>
+          <p className="hint">{t('tags.empty')}</p>
         )}
       </section>
 
       <section className="panel" aria-labelledby="tags-edit-title" aria-busy={running}>
-        <h3 id="tags-edit-title">Tags</h3>
+        <h3 id="tags-edit-title">{t('tags.editTitle')}</h3>
         <p className="hint">
           {chosen.length === 0
-            ? 'Tick the files to edit.'
+            ? t('tags.tickFiles')
             : chosen.length === 1
-              ? 'Change a field to set it; empty it to remove it.'
-              : `A field you change is set in all ${chosen.length} files; the others stay as each file has them. Empty a field to remove it.`}
+              ? t('tags.editOne')
+              : t('tags.editMany', { count: chosen.length })}
         </p>
         <div className="tag-form">
           {FIELDS.map((field) => {
@@ -329,7 +344,7 @@ export function TagsPanel({ desktop }: { desktop: boolean }) {
             const hintId = `${formId}-${field}`;
             return (
               <div className="field tag-field" key={field}>
-                <label htmlFor={`${formId}-${field}-input`}>{LABELS[field]}</label>
+                <label htmlFor={`${formId}-${field}-input`}>{t(`tags.field.${field}`)}</label>
                 <input
                   id={`${formId}-${field}-input`}
                   type="text"
@@ -338,7 +353,7 @@ export function TagsPanel({ desktop }: { desktop: boolean }) {
                   autoComplete="off"
                   disabled={chosen.length === 0 || running}
                   value={changed ? draft[field] : mixed ? '' : (current ?? '')}
-                  placeholder={mixed && !changed ? 'Different in each file' : undefined}
+                  placeholder={mixed && !changed ? t('tags.different') : undefined}
                   aria-invalid={problem ? true : undefined}
                   aria-describedby={changed || problem ? hintId : undefined}
                   onChange={(event) => type(field, event.target.value)}
@@ -346,16 +361,16 @@ export function TagsPanel({ desktop }: { desktop: boolean }) {
                 {(changed || problem) && (
                   <span className="tag-change" id={hintId}>
                     <span className="hint" data-error={problem ? true : undefined}>
-                      {problem ?? (draft[field]?.trim() === '' ? 'Will be removed.' : 'Will be set.')}
+                      {problem ? say(problem, t) : t(draft[field]?.trim() === '' ? 'tags.willRemove' : 'tags.willSet')}
                     </span>
                     <button
                       type="button"
                       className="btn btn-quiet"
                       disabled={running}
-                      aria-label={`Keep ${LABELS[field].toLowerCase()} as it is`}
+                      aria-label={t(`tags.keepField.${field}`)}
                       onClick={() => keep(field)}
                     >
-                      Keep as it is
+                      {t('tags.keep')}
                     </button>
                   </span>
                 )}
@@ -365,24 +380,24 @@ export function TagsPanel({ desktop }: { desktop: boolean }) {
         </div>
         <div className="tag-cover">
           <p>
-            Cover. {currentCover()} {coverChange}
+            {t('tags.coverTitle')} {currentCover()} {coverChange}
           </p>
           <div className="tag-covers">
             {single !== null &&
               cover.change === 'keep' &&
               (singlePreview ? (
-                <img src={singlePreview} alt={`The cover of ${files[single].name}`} />
+                <img src={singlePreview} alt={t('tags.coverOf', { name: files[single].name })} />
               ) : (
                 <p className="hint">
-                  {singlePreview === undefined ? 'Loading the cover preview…' : 'No preview of this cover can be shown.'}
+                  {t(singlePreview === undefined ? 'tags.loadingPreview' : 'tags.noPreview')}
                 </p>
               ))}
             {cover.change === 'set' &&
               chosenCover &&
               (chosenCover.preview ? (
-                <img src={chosenCover.preview} alt={`The new cover, ${chosenCover.name}`} />
+                <img src={chosenCover.preview} alt={t('tags.newCoverAlt', { name: chosenCover.name })} />
               ) : (
-                <p className="hint">No preview of the new cover can be shown.</p>
+                <p className="hint">{t('tags.noNewPreview')}</p>
               ))}
           </div>
           <div className="row">
@@ -393,7 +408,7 @@ export function TagsPanel({ desktop }: { desktop: boolean }) {
               disabled={!desktop || busy || chosen.length === 0}
               onClick={() => void chooseCover()}
             >
-              Choose a JPEG or PNG
+              {t('tags.chooseCover')}
             </button>
             <button
               type="button"
@@ -405,7 +420,7 @@ export function TagsPanel({ desktop }: { desktop: boolean }) {
                 focusNext.current = () => keepCoverButton.current;
               }}
             >
-              Remove the cover
+              {t('tags.removeCover')}
             </button>
             {cover.change !== 'keep' && (
               <button
@@ -418,23 +433,23 @@ export function TagsPanel({ desktop }: { desktop: boolean }) {
                   focusNext.current = () => chooseCoverButton.current;
                 }}
               >
-                Keep the cover as it is
+                {t('tags.keepCover')}
               </button>
             )}
           </div>
-          <p role="status">{coverStatus}</p>
+          <p role="status">{say(coverStatus, t)}</p>
         </div>
         <div className="row">
           <button type="button" className="btn" disabled={!canSave} onClick={() => void save()}>
-            {running ? 'Saving…' : chosen.length > 1 ? `Save ${chosen.length} tagged copies` : 'Save a tagged copy'}
+            {running ? t('tags.saving') : t('tags.save', { count: Math.max(chosen.length, 1) })}
           </button>
           {running && (
             <button type="button" className="btn btn-quiet" disabled={cancelling} onClick={() => void stop()}>
-              {cancelling ? 'Stopping…' : 'Stop'}
+              {t(cancelling ? 'tags.stopping' : 'tags.stop')}
             </button>
           )}
         </div>
-        <p role="status">{saveStatus}</p>
+        <p role="status">{say(saveStatus, t)}</p>
       </section>
     </div>
   );
