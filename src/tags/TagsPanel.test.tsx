@@ -382,13 +382,17 @@ test('a preview being read, or one that cannot be shown, says so', async () => {
   assert.notInclude(text(), 'Loading the cover preview…');
   assert.isNotNull(container.querySelector('img'));
   // Refused, or none can be made: it says no preview can be shown.
-  // Ticking the second file and unticking it again asks anew.
+  // Ticking the second file and unticking it again asks anew, and says so until answered.
   await act(async () => boxes()[1].click());
   await act(async () => boxes()[1].click());
+  assert.include(text(), 'Loading the cover preview…');
+  assert.isNull(container.querySelector('img'));
   await act(async () => refuse('The cover could not be shown.'));
   assert.include(text(), 'No preview of this cover can be shown.');
   await act(async () => boxes()[1].click());
   await act(async () => boxes()[1].click());
+  assert.include(text(), 'Loading the cover preview…');
+  assert.notInclude(text(), 'No preview of this cover can be shown.');
   await act(async () => answer(null));
   assert.include(text(), 'No preview of this cover can be shown.');
   assert.isNull(container.querySelector('img'));

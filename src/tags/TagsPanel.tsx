@@ -94,6 +94,8 @@ export function TagsPanel({ desktop }: { desktop: boolean }) {
   useEffect(() => {
     if (!desktop || version === null || single === null) return;
     let current = true;
+    // An earlier answer for the same file is not shown while it is asked for again.
+    setShown(null);
     invoke<string | null>('cover_preview', { version, index: single })
       .then((preview) => {
         if (current) setShown({ version, index: single, preview });
