@@ -257,6 +257,10 @@ pub struct JobRecord {
 struct StoreFile {
     version: u32,
     jobs: Vec<JobRecord>,
+    /// Outputs reserved outside any job, such as a tagged copy (#133). A store written before
+    /// these existed has none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    loose: Vec<Partial>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -300,11 +304,15 @@ pub struct Opened {
     /// Reserved outputs still recorded, for the caller to remove. Each stays recorded, and
     /// is handed back at every launch, until [`JobStore::forget_partial`] confirms it is gone.
     pub partials: Vec<(String, Partial)>,
+    /// Outputs reserved outside any job and still recorded, for the caller to remove. Each is
+    /// handed back at every launch until [`JobStore::forget_loose`] confirms it is gone.
+    pub loose: Vec<Partial>,
 }
 
 pub struct JobStore {
     path: PathBuf,
     jobs: Vec<JobRecord>,
+    loose: Vec<Partial>,
     /// Open without sharing for the store's lifetime: one owner at a time, so no other
     /// Convertit process reads stale records, interrupts live jobs or overwrites changes.
     _lock: File,
@@ -336,9 +344,9 @@ impl JobStore {
             })?;
         let path = dir.join(STORE_FILE);
         let mut opened = Opened::default();
-        let jobs = match fs::read(&path) {
+        let (jobs, loose) = match fs::read(&path) {
             Ok(bytes) => match serde_json::from_slice::<StoreFile>(&bytes) {
-                Ok(file) if file.version == STORE_VERSION => file.jobs,
+                Ok(file) if file.version == STORE_VERSION => (file.jobs, file.loose),
                 parsed => {
                     let why = match parsed {
                         Ok(file) => format!("version {}", file.version),
@@ -350,15 +358,17 @@ impl JobStore {
                         "The job history could not be read and was set aside as \"{}\".",
                         aside.file_name().unwrap_or_default().to_string_lossy()
                     ));
-                    Vec::new()
+                    (Vec::new(), Vec::new())
                 }
             },
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Vec::new(),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => (Vec::new(), Vec::new()),
             Err(error) => return Err(error),
         };
+        opened.loose = loose.clone();
         let mut store = Self {
             path,
             jobs,
+            loose,
             _lock: lock,
         };
         let now = now_ms();
@@ -555,6 +565,39 @@ impl JobStore {
         })
     }
 
+    /// Records an output reserved outside any job, before anything is written to it, so one
+    /// that a crash leaves behind is removed at the next launch.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "the Tags tool's copies are its first user (#133)")
+    )]
+    pub fn record_loose(&mut self, partial: Partial) -> Result<(), JobError> {
+        if self.loose.contains(&partial) {
+            return Ok(());
+        }
+        let mut loose = self.loose.clone();
+        loose.push(partial);
+        let jobs = self.jobs.clone();
+        self.save(jobs, loose)
+            .map_err(|error| JobError::Write(error.kind()))
+    }
+
+    /// Records that an output reserved outside any job was published or removed.
+    pub fn forget_loose(&mut self, partial: &Partial) -> Result<(), JobError> {
+        if !self.loose.contains(partial) {
+            return Ok(());
+        }
+        let loose = self
+            .loose
+            .iter()
+            .filter(|kept| *kept != partial)
+            .cloned()
+            .collect();
+        let jobs = self.jobs.clone();
+        self.save(jobs, loose)
+            .map_err(|error| JobError::Write(error.kind()))
+    }
+
     fn update(
         &mut self,
         id: &str,
@@ -587,12 +630,19 @@ impl JobStore {
 
     /// Writes `jobs` and then keeps them. On a failed write, nothing changes.
     fn commit(&mut self, jobs: Vec<JobRecord>) -> io::Result<()> {
+        let loose = self.loose.clone();
+        self.save(jobs, loose)
+    }
+
+    /// Writes `jobs` and `loose` and, once they are on disk, keeps them.
+    fn save(&mut self, jobs: Vec<JobRecord>, loose: Vec<Partial>) -> io::Result<()> {
         let staging = self.path.with_extension("json.tmp");
         let written = (|| {
             let mut file = File::create(&staging)?;
             let body = serde_json::to_vec_pretty(&StoreFile {
                 version: STORE_VERSION,
                 jobs: jobs.clone(),
+                loose: loose.clone(),
             })
             .map_err(io::Error::other)?;
             file.write_all(&body)?;
@@ -605,6 +655,7 @@ impl JobStore {
             return Err(error);
         }
         self.jobs = jobs;
+        self.loose = loose;
         Ok(())
     }
 }
@@ -1032,6 +1083,62 @@ mod tests {
     }
 
     #[test]
+    fn outputs_reserved_outside_a_job_are_handed_back_until_forgotten() {
+        let dir = Dir::new();
+        let (mut store, opened) = dir.store();
+        assert!(opened.loose.is_empty());
+        let id = store
+            .queue(dir.source("a.mp4", "a"), Preset::Mp3, None)
+            .unwrap();
+        let first = dir.0.join(".convertit-1-1.part");
+        let second = dir.0.join(".convertit-1-2.part");
+        fs::write(&first, "half").unwrap();
+        fs::write(&second, "half").unwrap();
+        let (first, second) = (Partial::of(&first).unwrap(), Partial::of(&second).unwrap());
+        store.record_loose(first.clone()).unwrap();
+        store.record_loose(second.clone()).unwrap();
+        // Recording one twice keeps one record.
+        store.record_loose(first.clone()).unwrap();
+        // Changing and clearing jobs keeps them.
+        store
+            .transition(&id, JobState::Cancelled, Details::default())
+            .unwrap();
+        assert_eq!(store.clear_finished().unwrap(), 1);
+        drop(store);
+
+        // Handed back at every launch, and kept, until forgotten.
+        let (store, opened) = dir.store();
+        assert_eq!(opened.loose, [first.clone(), second.clone()]);
+        assert!(opened.partials.is_empty());
+        assert!(store.jobs().is_empty());
+        drop(store);
+        let (mut store, opened) = dir.store();
+        assert_eq!(opened.loose, [first.clone(), second.clone()]);
+        store.forget_loose(&first).unwrap();
+        // Forgetting one that is not recorded writes nothing and fails nothing.
+        store.forget_loose(&first).unwrap();
+        drop(store);
+        let (_, opened) = dir.store();
+        assert_eq!(opened.loose, [second]);
+    }
+
+    #[test]
+    fn a_store_written_before_loose_outputs_opens_with_none() {
+        let dir = Dir::new();
+        let (mut store, _) = dir.store();
+        store
+            .queue(dir.source("a.mp4", "a"), Preset::Mp3, None)
+            .unwrap();
+        drop(store);
+        // With none recorded the field is left out, as a store from before it was.
+        let text = fs::read_to_string(dir.0.join("store").join(STORE_FILE)).unwrap();
+        assert!(!text.contains("loose"), "{text}");
+        let (store, opened) = dir.store();
+        assert_eq!(opened, Opened::default());
+        assert_eq!(store.jobs().len(), 1);
+    }
+
+    #[test]
     fn retry_runs_only_on_an_unchanged_source() {
         let dir = Dir::new();
         let (mut store, _) = dir.store();
@@ -1324,12 +1431,23 @@ mod tests {
                 .queue(dir.source("b.mp4", "b"), Preset::Mp3, None)
                 .is_err()
         );
+        let loose = Partial::of(&dir.source("b.mp4", "b").path).unwrap();
+        assert!(matches!(
+            store.record_loose(loose.clone()),
+            Err(JobError::Write(_))
+        ));
         assert_eq!(store.jobs(), &before[..]);
         assert_eq!(
             fs::read(dir.0.join("store").join(STORE_FILE)).unwrap(),
             on_disk
         );
         fs::remove_dir(&staging).unwrap();
+        // The failed record was not kept: forgetting it writes nothing.
+        store.forget_loose(&loose).unwrap();
+        assert_eq!(
+            fs::read(dir.0.join("store").join(STORE_FILE)).unwrap(),
+            on_disk
+        );
         store
             .transition(&id, JobState::Running, Details::default())
             .unwrap();
