@@ -268,9 +268,12 @@ fn open(entry: &Entry) -> io::Result<File> {
 }
 
 /// Whether the open `file` is at `place`, every link resolved: so it was reached through no
-/// link put in its path since it was planned.
+/// link put in its path since it was planned. Both paths hold each name as the disk does, so
+/// they are compared exactly: in a case-sensitive folder `Selected` and `selected` are two
+/// folders.
 #[cfg(windows)]
 fn in_place(file: &File, place: &Path) -> io::Result<bool> {
+    use std::os::windows::ffi::OsStrExt;
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Storage::FileSystem::{
         FILE_NAME_NORMALIZED, GetFinalPathNameByHandleW, VOLUME_NAME_DOS,
@@ -290,9 +293,8 @@ fn in_place(file: &File, place: &Path) -> io::Result<bool> {
             return Err(io::Error::last_os_error());
         }
         if written < buffer.len() {
-            let found = String::from_utf16_lossy(&buffer[..written]);
-            let fold = crate::archive_name::fold;
-            return Ok(fold(&found) == fold(&place.to_string_lossy()));
+            let place: Vec<u16> = place.as_os_str().encode_wide().collect();
+            return Ok(buffer[..written] == *place);
         }
         // Too small: `written` is the size needed, including the terminating NUL.
         buffer.resize(written + 1, 0);
@@ -407,8 +409,10 @@ pub fn write<W: Write + Seek>(
 /// the years a zip can hold (1980 to 2107).
 #[cfg(windows)]
 fn dos_time(time: SystemTime) -> Option<DateTime> {
-    use windows_sys::Win32::Foundation::FILETIME;
-    use windows_sys::Win32::Storage::FileSystem::FileTimeToLocalFileTime;
+    use windows_sys::Win32::Foundation::{FILETIME, SYSTEMTIME};
+    use windows_sys::Win32::System::Time::{
+        FileTimeToSystemTime, SystemTimeToTzSpecificLocalTimeEx,
+    };
 
     // FILETIME counts 100 ns intervals since 1601; Unix time starts 11,644,473,600 s later.
     const UNIX_FROM_1601: u64 = 11_644_473_600;
@@ -421,16 +425,28 @@ fn dos_time(time: SystemTime) -> Option<DateTime> {
         dwLowDateTime: ticks as u32,
         dwHighDateTime: (ticks >> 32) as u32,
     };
-    let mut local = FILETIME {
-        dwLowDateTime: 0,
-        dwHighDateTime: 0,
+    // SAFETY: an all-zero SYSTEMTIME is valid.
+    let mut universal: SYSTEMTIME = unsafe { std::mem::zeroed() };
+    // SAFETY: as above.
+    let mut local: SYSTEMTIME = unsafe { std::mem::zeroed() };
+    // SAFETY: the pointers are to live FILETIME and SYSTEMTIME values. A null zone means
+    // the current one, with its rules for that date, daylight saving included.
+    let converted = unsafe {
+        FileTimeToSystemTime(&utc, &mut universal) != 0
+            && SystemTimeToTzSpecificLocalTimeEx(std::ptr::null(), &universal, &mut local) != 0
     };
-    // SAFETY: both pointers are to live FILETIME values.
-    if unsafe { FileTimeToLocalFileTime(&utc, &mut local) } == 0 {
+    if !converted {
         return None;
     }
-    let ticks = (u64::from(local.dwHighDateTime) << 32) | u64::from(local.dwLowDateTime);
-    civil((ticks / 10_000_000).checked_sub(UNIX_FROM_1601)?)
+    DateTime::from_date_and_time(
+        local.wYear,
+        u8::try_from(local.wMonth).ok()?,
+        u8::try_from(local.wDay).ok()?,
+        u8::try_from(local.wHour).ok()?,
+        u8::try_from(local.wMinute).ok()?,
+        u8::try_from(local.wSecond).ok()?,
+    )
+    .ok()
 }
 
 #[cfg(not(windows))]
@@ -440,6 +456,7 @@ fn dos_time(time: SystemTime) -> Option<DateTime> {
 
 /// The date and time `seconds` after 1970-01-01 00:00, or `None` outside the years a zip
 /// can hold.
+#[cfg(any(not(windows), test))]
 fn civil(seconds: u64) -> Option<DateTime> {
     let days = seconds / 86_400;
     let rest = seconds % 86_400;
@@ -742,18 +759,24 @@ mod tests {
                     .into()
             )
         );
-        // Windows compares by upper case, so final and medial sigma are one name.
+        // Windows compares by its own upper case, so U+1F80 and U+1F88 are one name,
+        // though Rust's upper case of each is two characters.
+        fs::write(dir.join("a").join("\u{1F80}.txt"), "6").unwrap();
+        fs::write(dir.join("b").join("\u{1F88}.txt"), "7").unwrap();
+        let error = listed(&[
+            dir.join("a").join("\u{1F80}.txt"),
+            dir.join("b").join("\u{1F88}.txt"),
+        ])
+        .unwrap_err();
+        assert!(
+            matches!(&error, Stopped::Failed(message) if message.starts_with("Two chosen items")),
+            "{error:?}"
+        );
+        // But final and medial sigma are two names on Windows, so both are kept.
         fs::write(dir.join("a").join("σ.txt"), "4").unwrap();
         fs::write(dir.join("b").join("ς.txt"), "5").unwrap();
-        let error =
-            listed(&[dir.join("a").join("σ.txt"), dir.join("b").join("ς.txt")]).unwrap_err();
-        assert_eq!(
-            error,
-            Stopped::Failed(
-                "Two chosen items would both be stored as \"ς.txt\". Choose only one of them."
-                    .into()
-            )
-        );
+        let both = listed(&[dir.join("a").join("σ.txt"), dir.join("b").join("ς.txt")]).unwrap();
+        assert_eq!(both.entries.len(), 2);
         fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -818,6 +841,88 @@ mod tests {
         assert!(folder_in_place(&chosen, &plan.entries[0].place).unwrap());
         fs::remove_dir(chosen.join("sub")).unwrap();
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// In a case-sensitive folder, `Selected` and `selected` are two folders, so a planned
+    /// folder swapped for a junction to its namesake in the other is refused too.
+    #[cfg(windows)]
+    #[test]
+    fn a_swap_to_a_folder_differing_only_in_case_is_never_read() {
+        let dir = folder("case-swap");
+        let made = std::process::Command::new("fsutil")
+            .args(["file", "setCaseSensitiveInfo"])
+            .arg(&dir)
+            .arg("enable")
+            .output()
+            .unwrap();
+        if !made.status.success() {
+            eprintln!("skipped: this system cannot make a case-sensitive folder: {made:?}");
+            return;
+        }
+        let chosen = dir.join("Selected");
+        let other = dir.join("selected");
+        for (root, text) in [(&chosen, "planned"), (&other, "secret!")] {
+            fs::create_dir_all(root.join("sub")).unwrap();
+            fs::write(root.join("sub").join("file.txt"), text).unwrap();
+        }
+        let plan = listed(std::slice::from_ref(&chosen)).unwrap();
+
+        fs::rename(chosen.join("sub"), dir.join("sub-before")).unwrap();
+        let made = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(chosen.join("sub"))
+            .arg(other.join("sub"))
+            .output()
+            .unwrap();
+        assert!(made.status.success(), "{made:?}");
+        let result = write(
+            &plan,
+            Cursor::new(Vec::new()),
+            &AtomicBool::new(false),
+            &mut |_| {},
+        );
+        let Err(Stopped::Failed(message)) = result else {
+            panic!("the folder differing only in case was read");
+        };
+        assert!(message.starts_with("\"file.txt\" moved"), "{message}");
+        fs::remove_dir(chosen.join("sub")).unwrap();
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Zip times are local, by the time zone's rules for that date, daylight saving
+    /// included: checked against .NET's own conversion, in winter and in summer.
+    #[cfg(windows)]
+    #[test]
+    fn local_times_follow_the_rules_for_their_date() {
+        for (seconds, utc) in [
+            (1_484_395_200u64, "2017,1,14,12,0,0"),
+            (1_500_033_600, "2017,7,14,12,0,0"),
+        ] {
+            let script = format!(
+                "[TimeZoneInfo]::ConvertTimeFromUtc([DateTime]::new({utc},[DateTimeKind]::Utc),\
+                 [TimeZoneInfo]::Local).ToString('yyyy M d H m s')"
+            );
+            let out = std::process::Command::new("powershell")
+                .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{out:?}");
+            let expected: Vec<u16> = String::from_utf8_lossy(&out.stdout)
+                .split_whitespace()
+                .map(|part| part.parse().unwrap())
+                .collect();
+            let when = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(seconds);
+            let local = dos_time(when).unwrap();
+            let found = [
+                local.year(),
+                u16::from(local.month()),
+                u16::from(local.day()),
+                u16::from(local.hour()),
+                u16::from(local.minute()),
+                u16::from(local.second()),
+            ];
+            assert_eq!(found.as_slice(), expected.as_slice(), "{utc} UTC");
+        }
     }
 
     #[test]

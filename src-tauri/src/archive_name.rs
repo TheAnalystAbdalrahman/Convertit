@@ -49,8 +49,24 @@ fn reserved(part: &str) -> bool {
         && chars.next().is_none()
 }
 
-/// The key Windows compares a name by: each character in upper case, as NTFS's table does
-/// for characters with a single upper-case form. `σ` and `ς` both become `Σ`.
+/// The key Windows compares a name by: each UTF-16 unit put in upper case by the system's
+/// own table, as NTFS looks names up, one unit for one unit. So U+1F80 becomes U+1F88,
+/// while `ß`, `ς`, dotless `ı` and long `ſ` stay themselves: NTFS keeps `ς.txt` and
+/// `σ.txt`, or `ı.txt` and `I.txt`, as two files.
+#[cfg(windows)]
+pub(crate) fn fold(name: &str) -> String {
+    use windows_sys::Wdk::System::SystemServices::RtlUpcaseUnicodeChar;
+    let units: Vec<u16> = name
+        .encode_utf16()
+        // SAFETY: RtlUpcaseUnicodeChar only maps the value.
+        .map(|unit| unsafe { RtlUpcaseUnicodeChar(unit) })
+        .collect();
+    // Surrogates map to themselves, so pairs stay whole.
+    String::from_utf16_lossy(&units)
+}
+
+/// The key Windows compares a name by, as near as Unicode's single upper-case forms give.
+#[cfg(not(windows))]
 pub(crate) fn fold(name: &str) -> String {
     name.chars()
         .map(|c| {
@@ -105,9 +121,47 @@ mod tests {
     #[test]
     fn names_fold_as_windows_compares_them() {
         assert_eq!(fold("Read.txt"), fold("READ.TXT"));
-        assert_eq!(fold("σ.txt"), fold("ς.txt"));
         assert_eq!(fold("Été"), fold("éTÉ"));
+        // Rust's upper case of these is two characters; Windows' is one, the same for both.
+        assert_eq!(fold("\u{1F80}"), fold("\u{1F88}"));
+        assert_eq!(fold("😀a"), fold("😀A"));
         // ß has no single upper-case form, so it stays itself, as on NTFS.
         assert_ne!(fold("ß"), fold("SS"));
+    }
+
+    /// `fold` agrees with the file system itself on which names are one file.
+    #[cfg(windows)]
+    #[test]
+    fn names_fold_as_ntfs_finds_them() {
+        let dir = std::env::temp_dir().join(format!("convertit-fold-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir(&dir).unwrap();
+        for (one, other) in [
+            ("a", "A"),
+            ("é", "É"),
+            ("\u{1F80}", "\u{1F88}"),
+            ("σ", "ς"),
+            ("ß", "SS"),
+            ("ı", "I"),
+            ("ſ", "S"),
+            ("ǅ", "Ǆ"),
+            ("ﬀ", "FF"),
+        ] {
+            let first = dir.join(format!("{one}.txt"));
+            std::fs::write(&first, "x").unwrap();
+            let second = std::fs::File::create_new(dir.join(format!("{other}.txt")));
+            let same_file =
+                matches!(&second, Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists);
+            assert_eq!(
+                fold(&format!("{one}.txt")) == fold(&format!("{other}.txt")),
+                same_file,
+                "{one} and {other}"
+            );
+            drop(second);
+            for name in [one, other] {
+                let _ = std::fs::remove_file(dir.join(format!("{name}.txt")));
+            }
+        }
+        std::fs::remove_dir(&dir).unwrap();
     }
 }
