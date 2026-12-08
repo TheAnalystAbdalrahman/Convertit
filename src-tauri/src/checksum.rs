@@ -747,13 +747,13 @@ fn export_held(
         .unwrap_or_default();
     let mut planner = OutputPlanner::new(folder, existing);
     let candidates = std::iter::from_fn(|| planner.plan(wanted, &extension).ok());
-    let saved = reserved.publish_first_free(candidates);
-    // A list that could not take a name removes itself as it is dropped; one that could not
-    // be removed stays recorded, and the next launch removes it.
-    if saved.is_ok() || fs::symlink_metadata(&partial.path).is_err() {
-        ledger.forget(&partial);
-    }
-    let saved = saved.map_err(saving_failed)?;
+    // A list that could not take a name stays recorded, whether or not it removed itself as
+    // it was dropped: the next launch removes it, or finds it gone and forgets it. Its folder
+    // may be on a drive that was just removed, so its absence cannot be confirmed here.
+    let saved = reserved
+        .publish_first_free(candidates)
+        .map_err(saving_failed)?;
+    ledger.forget(&partial);
     Ok((files.len(), saved))
 }
 
@@ -1271,6 +1271,31 @@ not a line
             .collect();
         entries.sort();
         assert_eq!(entries, ["list.txt", "source.txt"]);
+    }
+
+    /// A list that cannot take its name stays recorded, even when its file is gone: only the
+    /// next launch decides, since a folder on a removed drive cannot show whether it is.
+    #[test]
+    fn a_list_that_cannot_take_its_name_stays_recorded() {
+        let tmp = TempDir::new("export-unpublished");
+        let source = tmp.file("source.txt", b"abc");
+        let hashes = [Some(hash(&source).unwrap())];
+        let book = Book::default();
+        let moved = tmp.0.join("moved.part");
+        let saved = export_held(
+            &tmp.0.join("list.txt"),
+            std::slice::from_ref(&source),
+            &hashes,
+            &book,
+            &mut || {
+                // Another file now stands where the list was written.
+                let temp = book.kept.borrow()[0].path.clone();
+                fs::rename(&temp, &moved).unwrap();
+            },
+        );
+        assert!(saved.is_err(), "{saved:?}");
+        assert_eq!(book.kept.borrow().len(), 1);
+        assert!(!tmp.0.join("list.txt").exists());
     }
 
     /// The process ends after the list's file is kept and before it takes its name: the next
