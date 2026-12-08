@@ -854,6 +854,9 @@ pub enum Moved {
     NoRecycleBin,
     /// Left in place: it could not be moved.
     Failed,
+    /// Moved to the Recycle Bin, but Windows didn't say where, so it could not be checked
+    /// there. It can be restored from the Recycle Bin.
+    Unchecked,
 }
 
 /// Whether `file` still looks as the scan found it: on a local drive below no link, neither
@@ -884,7 +887,8 @@ fn has_content(path: &Path, sha256: &str) -> bool {
 /// still have the group's content; it is then held open, so nobody can change, rename or
 /// delete it until the request is done. Each chosen file is read again and must have that
 /// content too. What lands in the Recycle Bin is read once more: if it isn't a copy (the
-/// file was swapped at the last moment), it is put back. Answers in the order of `chosen`.
+/// file was swapped at the last moment), it is put back; if Windows doesn't say where it
+/// landed, it is reported as unchecked rather than recycled. Answers in the order of `chosen`.
 fn recycle_chosen(
     results: &mut Results,
     chosen: &[Chosen],
@@ -945,9 +949,13 @@ fn recycle_chosen(
                     (bin.put_back)(&recycled, &file.path);
                     Moved::Changed
                 }
-                Ok(_) => {
+                Ok(Some(_)) => {
                     results.gone[pick.group][pick.file] = true;
                     Moved::Recycled
+                }
+                Ok(None) => {
+                    results.gone[pick.group][pick.file] = true;
+                    Moved::Unchecked
                 }
                 Err(RecycleError::NoRecycleBin) => Moved::NoRecycleBin,
                 Err(RecycleError::Failed) => Moved::Failed,
@@ -2029,5 +2037,30 @@ mod tests {
         assert_eq!(fs::read_to_string(&b).unwrap(), "jelly");
         assert_eq!(fs::read_dir(&bin.0).unwrap().count(), 0);
         assert_eq!(results.gone, [[false, false]]);
+    }
+
+    #[test]
+    fn a_move_that_lands_somewhere_unknown_is_not_reported_as_checked() {
+        let tmp = TempDir::new("recycle-unknown");
+        let bin = TempDir::new("recycle-unknown-bin");
+        tmp.file("a.txt", "hello");
+        let b = tmp.file("b.txt", "hello");
+        let mut results = results_of(&tmp.0);
+        let mut move_away = into(&bin.0);
+        let moved = recycle_chosen(
+            &mut results,
+            &[pick(0, 1)],
+            Bin {
+                move_away: &mut |path| {
+                    fs::rename(path, tmp.0.join("b.old")).unwrap();
+                    fs::write(path, "jelly").unwrap();
+                    move_away(path).map(|_| None)
+                },
+                put_back: &mut back,
+            },
+        );
+        assert_eq!(moved, Ok(vec![Moved::Unchecked]));
+        assert!(!b.exists());
+        assert_eq!(results.gone, [[false, true]]);
     }
 }

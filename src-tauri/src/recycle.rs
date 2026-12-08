@@ -21,9 +21,15 @@ pub(crate) enum RecycleError {
 /// Moves the file at `path` to the Recycle Bin, showing no window, and only that file: not
 /// the folder of a web page's pictures that Windows otherwise moves with the page. Returns
 /// where it is in the Recycle Bin, when Windows says.
+///
+/// The shell's file operations need a single-threaded COM apartment, which a thread already
+/// in another kind can't enter, so each move runs on a thread of its own made for it.
 #[cfg(windows)]
 pub(crate) fn to_recycle_bin(path: &Path) -> Result<Option<PathBuf>, RecycleError> {
-    com::recycle(path)
+    let path = path.to_path_buf();
+    std::thread::spawn(move || com::recycle(&path))
+        .join()
+        .unwrap_or(Err(RecycleError::Failed))
 }
 
 #[cfg(not(windows))]
@@ -360,25 +366,23 @@ mod com {
         }
     }
 
-    /// COM on this thread for as long as it lives.
-    struct Apartment(bool);
+    /// A single-threaded COM apartment on this thread for as long as it lives.
+    struct Apartment;
 
     impl Apartment {
-        fn enter() -> Self {
-            // SAFETY: no reserved pointer; a thread already in COM keeps its mode (an error
-            // here) and is used as it is, without a matching uninitialize.
+        /// `None` if this thread can't be in one, such as a thread already in another kind.
+        fn enter() -> Option<Self> {
+            // SAFETY: no reserved pointer.
             let result =
                 unsafe { CoInitializeEx(std::ptr::null(), COINIT_APARTMENTTHREADED as u32) };
-            Self(result == S_OK || result == S_FALSE)
+            (result == S_OK || result == S_FALSE).then_some(Self)
         }
     }
 
     impl Drop for Apartment {
         fn drop(&mut self) {
-            if self.0 {
-                // SAFETY: matches a successful `CoInitializeEx` on this thread.
-                unsafe { CoUninitialize() };
-            }
+            // SAFETY: matches a successful `CoInitializeEx` on this thread.
+            unsafe { CoUninitialize() };
         }
     }
 
@@ -424,7 +428,9 @@ mod com {
 
     /// Moves `path` to the Recycle Bin, and says where it is there.
     pub(super) fn recycle(path: &Path) -> Result<Option<PathBuf>, RecycleError> {
-        let _apartment = Apartment::enter();
+        let Some(_apartment) = Apartment::enter() else {
+            return Err(RecycleError::Failed);
+        };
         let operation = file_operation()?;
         let table = vtbl(&operation);
         let sink = Box::into_raw(Box::new(Sink {
@@ -612,5 +618,36 @@ mod tests {
             .rev()
             .find(|letter| !Path::new(&format!(r"{letter}:\")).exists())
             .expect("a free drive letter")
+    }
+
+    /// A thread already in a multithreaded COM apartment, as a worker may be, can still move a
+    /// file: the move runs on a thread of its own.
+    #[test]
+    fn a_file_is_moved_from_a_thread_in_another_kind_of_apartment() {
+        use windows_sys::Win32::System::Com::{
+            COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize,
+        };
+        let tmp = TempDir::new("mta");
+        let file = tmp.0.join("copy.txt");
+        fs::write(&file, "from a worker").unwrap();
+        let moved = std::thread::spawn({
+            let file = file.clone();
+            move || {
+                // SAFETY: no reserved pointer; undone below on this thread.
+                assert_eq!(
+                    unsafe { CoInitializeEx(std::ptr::null(), COINIT_MULTITHREADED as u32) },
+                    0
+                );
+                let moved = to_recycle_bin(&file);
+                // SAFETY: matches the call above.
+                unsafe { CoUninitialize() };
+                moved
+            }
+        })
+        .join()
+        .unwrap();
+        let recycled = moved.unwrap().unwrap();
+        assert!(put_back(&recycled, &file));
+        assert_eq!(fs::read_to_string(&file).unwrap(), "from a worker");
     }
 }
