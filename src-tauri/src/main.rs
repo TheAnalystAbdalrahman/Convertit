@@ -50,6 +50,7 @@ mod un7z;
 mod unzip;
 mod unzip_job;
 mod unzip_session;
+mod video_convert;
 mod zip_create;
 mod zip_job;
 mod zip_session;
