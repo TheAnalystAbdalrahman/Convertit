@@ -47,6 +47,7 @@ mod rename_preview;
 mod rename_session;
 mod tag_tool;
 mod unzip;
+mod unzip_job;
 mod zip_create;
 mod zip_job;
 mod zip_session;

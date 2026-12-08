@@ -13,7 +13,7 @@ use std::fmt;
 use std::path::{Component, Path, PathBuf};
 
 /// Longest file-name component NTFS accepts, in UTF-16 code units.
-const MAX_COMPONENT_UTF16: usize = 255;
+pub(crate) const MAX_COMPONENT_UTF16: usize = 255;
 /// Highest numbered suffix tried, as in `name (9999).mp3`.
 const MAX_SUFFIX: u32 = 9999;
 const MAX_EXTENSION_LEN: usize = 16;
@@ -162,7 +162,7 @@ fn candidate(stem: &str, n: u32, extension: &str) -> String {
     }
 }
 
-fn truncate_utf16(s: &str, max_units: usize) -> &str {
+pub(crate) fn truncate_utf16(s: &str, max_units: usize) -> &str {
     let mut used = 0;
     for (i, c) in s.char_indices() {
         used += c.len_utf16();
