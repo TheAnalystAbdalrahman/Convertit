@@ -44,9 +44,9 @@ pub fn run(
             }
         }
     };
-    let Some(first) = sources.first() else {
+    if sources.is_empty() {
         return stop("Nothing was chosen to zip.".into());
-    };
+    }
     let plan = match zip_create::plan(sources, cancel) {
         Ok(plan) => plan,
         Err(Stopped::Cancelled) => return JobEnd::Cancelled { cleaned: true },
@@ -55,7 +55,16 @@ pub fn run(
     if cancelled() {
         return JobEnd::Cancelled { cleaned: true };
     }
-    let Some(dir) = first.parent().filter(|dir| !dir.as_os_str().is_empty()) else {
+    // The zip is named after, and saved next to, the first chosen item that is packed: a
+    // link chosen before it is left out, so it says nothing about the zip.
+    let Some(first) = plan.entries.first() else {
+        return stop("Nothing was chosen to zip.".into());
+    };
+    let Some(dir) = first
+        .source
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+    else {
         return stop("The zip cannot be saved next to a whole drive.".into());
     };
     if let Err(message) = crate::free_space::check(dir, Some(estimate(&plan))) {
@@ -81,19 +90,19 @@ pub fn run(
         return convert_job::discard(reservation, cancel, String::new());
     }
     report(JobUpdate::Validating);
-    if let Err(message) = check(&plan, reservation.temp_path()) {
+    if let Err(message) = check(&plan, reservation.temp_path(), cancel) {
         return convert_job::discard(reservation, cancel, message);
     }
     if cancelled() {
         return convert_job::discard(reservation, cancel, String::new());
     }
-    let name = first.file_name().unwrap_or_default().to_string_lossy();
+    let name = first
+        .source
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy();
     // A folder's whole name comes before `.zip`; a file's extension is replaced.
-    let named = if plan
-        .entries
-        .first()
-        .is_some_and(|entry| entry.len.is_none())
-    {
+    let named = if first.len.is_none() {
         format!("{name}.zip")
     } else {
         name.into_owned()
@@ -120,7 +129,7 @@ pub fn run(
 fn estimate(plan: &Plan) -> u64 {
     plan.entries
         .iter()
-        .fold(plan.total + plan.total / 100, |sum, entry| {
+        .fold(plan.total.saturating_add(plan.total / 100), |sum, entry| {
             sum.saturating_add(ENTRY_ROOM + 2 * entry.name.len() as u64)
         })
 }
@@ -141,12 +150,10 @@ fn pack(
         .open(temp)
         .map_err(not_written)?;
     let mut shown = None;
+    // With nothing but empty files and folders, packing is whole only once it is done.
+    let whole = plan.total.max(1);
     let mut progress = |done: u64| {
-        let percent = if plan.total == 0 {
-            100
-        } else {
-            u128::from(done) * 100 / u128::from(plan.total)
-        };
+        let percent = u128::from(done.min(whole)) * 100 / u128::from(whole);
         if shown != Some(percent) {
             shown = Some(percent);
             report(JobUpdate::Progress(Progress {
@@ -157,15 +164,20 @@ fn pack(
         }
     };
     progress(0);
-    match zip_create::write(plan, file, cancel, &mut progress) {
+    let written = match zip_create::write(plan, file, cancel, &mut progress) {
         Ok(file) => file.sync_all().map_err(not_written),
         Err(Stopped::Cancelled) => Err(String::new()),
         Err(Stopped::Failed(message)) => Err(message),
+    };
+    if written.is_ok() {
+        progress(whole);
     }
+    written
 }
 
 /// Checks that the zip at `temp` lists exactly the planned entries, by name and length.
-fn check(plan: &Plan, temp: &Path) -> Result<(), String> {
+/// Setting `cancel` stops it at the next entry, with an empty message, as packing does.
+fn check(plan: &Plan, temp: &Path, cancel: &AtomicBool) -> Result<(), String> {
     let wrong = || "The zip was not written as it should be.".to_string();
     let file = fs::File::open(temp).map_err(|_| "The zip could not be read back.".to_string())?;
     let mut archive = zip::ZipArchive::new(file).map_err(|_| wrong())?;
@@ -173,6 +185,9 @@ fn check(plan: &Plan, temp: &Path) -> Result<(), String> {
         return Err(wrong());
     }
     for (index, entry) in plan.entries.iter().enumerate() {
+        if cancel.load(Ordering::SeqCst) {
+            return Err(String::new());
+        }
         let stored = archive.by_index_raw(index).map_err(|_| wrong())?;
         let matches = stored.name().is_ok_and(|name| name == entry.name)
             && match entry.len {
@@ -296,6 +311,66 @@ mod tests {
         fs::remove_dir(photos.join("other door")).unwrap();
     }
 
+    /// A link chosen first is left out, so the zip takes its name and folder from the first
+    /// item that is packed, whether a file or a folder.
+    #[test]
+    fn a_link_chosen_first_does_not_name_or_place_the_zip() {
+        let dir = TempDir::new("zip-job");
+        let links = dir.0.join("links");
+        let work = dir.0.join("work");
+        fs::create_dir(&links).unwrap();
+        fs::create_dir_all(work.join("Photos")).unwrap();
+        fs::write(work.join("notes.txt"), "notes").unwrap();
+        let door = links.join("my.door");
+        let made = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&door)
+            .arg(&work)
+            .output()
+            .unwrap();
+        assert!(made.status.success(), "{made:?}");
+        let (end, _, _) = zip(
+            &[door.clone(), work.join("notes.txt")],
+            &AtomicBool::new(false),
+        );
+        assert_eq!(finished(&end), work.join("notes.zip"));
+        let (end, _, _) = zip(
+            &[door.clone(), work.join("Photos")],
+            &AtomicBool::new(false),
+        );
+        assert_eq!(finished(&end), work.join("Photos.zip"));
+        assert_eq!(names(&links), ["my.door"]);
+        fs::remove_dir(&door).unwrap();
+    }
+
+    /// Only empty files and folders: progress starts at none and is whole once packed.
+    #[test]
+    fn empty_items_are_whole_only_once_packed() {
+        let dir = TempDir::new("zip-job");
+        let empty = dir.0.join("empty");
+        fs::create_dir(&empty).unwrap();
+        fs::write(empty.join("nothing.txt"), "").unwrap();
+        let (end, updates, _) = zip(std::slice::from_ref(&empty), &AtomicBool::new(false));
+        finished(&end);
+        let fractions: Vec<f64> = updates
+            .iter()
+            .filter_map(|update| match update {
+                JobUpdate::Progress(progress) => progress.fraction,
+                _ => None,
+            })
+            .collect();
+        assert_eq!(fractions, [0.0, 1.0]);
+    }
+
+    #[test]
+    fn the_estimate_never_overflows() {
+        let plan = Plan {
+            total: u64::MAX,
+            ..Plan::default()
+        };
+        assert_eq!(estimate(&plan), u64::MAX);
+    }
+
     #[test]
     fn a_file_gives_its_name_without_its_extension() {
         let dir = TempDir::new("zip-job");
@@ -408,7 +483,12 @@ mod tests {
         let temp = dir.0.join("out.zip");
         fs::File::create(&temp).unwrap();
         pack(&plan, &temp, &AtomicBool::new(false), &mut |_| {}).unwrap();
-        assert_eq!(check(&plan, &temp), Ok(()));
+        assert_eq!(check(&plan, &temp, &AtomicBool::new(false)), Ok(()));
+        // Cancel stops the check with the empty message packing gives on cancel.
+        assert_eq!(
+            check(&plan, &temp, &AtomicBool::new(true)),
+            Err(String::new())
+        );
 
         let mut longer = zip_create::plan(&[dir.0.join("a.txt")], &AtomicBool::new(false)).unwrap();
         longer.entries[0].len = Some(6);
@@ -417,12 +497,12 @@ mod tests {
         renamed.entries[0].name = "b.txt".into();
         for plan in [longer, renamed] {
             assert_eq!(
-                check(&plan, &temp),
+                check(&plan, &temp, &AtomicBool::new(false)),
                 Err("The zip was not written as it should be.".into())
             );
         }
         fs::write(&temp, "not a zip").unwrap();
-        assert!(check(&plan, &temp).is_err());
+        assert!(check(&plan, &temp, &AtomicBool::new(false)).is_err());
     }
 
     #[test]
