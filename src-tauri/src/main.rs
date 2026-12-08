@@ -38,6 +38,7 @@ mod pdf_info;
 mod pdf_merge;
 mod pdf_optimize;
 mod pdf_pages;
+mod pdf_password;
 mod pdf_split;
 mod portable;
 mod recycle;
@@ -684,14 +685,32 @@ fn spawn_job(
     plan: Plan,
     channel: Channel<ConvertEvent>,
 ) -> Result<u64, String> {
+    spawn_job_with_password(window, slot, plan, None, channel)
+}
+
+/// [`spawn_job`] for a job that needs `password`, which is kept only in memory for the run
+/// and never recorded with the job.
+fn spawn_job_with_password(
+    window: tauri::WebviewWindow,
+    slot: convert_job::JobSlot,
+    plan: Plan,
+    password: Option<pdf_password::Password>,
+    channel: Channel<ConvertEvent>,
+) -> Result<u64, String> {
     let id = slot.id;
     std::thread::Builder::new()
         .name("convertit-convert".into())
         .spawn(move || {
             let app = window.app_handle().clone();
-            let end = convert_one(&app, plan, &slot.cancel[0], &mut |update| {
-                let _ = channel.send(ConvertEvent::Update(update));
-            });
+            let end = convert_one(
+                &app,
+                plan,
+                password.as_ref(),
+                &slot.cancel[0],
+                &mut |update| {
+                    let _ = channel.send(ConvertEvent::Update(update));
+                },
+            );
             if let convert_job::JobEnd::Finished { output, .. } = &end
                 && let Ok(mut last) = app.state::<LastOutput>().0.lock()
             {
@@ -710,10 +729,12 @@ fn spawn_job(
 
 /// Runs `plan` until it ends or `cancel` is set, recording it in the job history, and
 /// returns how it ended. `report` hears its progress. A conversion cancelled before it
-/// starts ends at once and is not recorded.
+/// starts ends at once and is not recorded. `password`, for a job that needs one, is not
+/// recorded.
 fn convert_one(
     app: &tauri::AppHandle,
     plan: Plan,
+    password: Option<&pdf_password::Password>,
     cancel: &AtomicBool,
     report: &mut dyn FnMut(convert_job::JobUpdate),
 ) -> convert_job::JobEnd {
@@ -729,6 +750,7 @@ fn convert_one(
             &also,
             &pages,
             track,
+            password,
             cancel,
             &mut |reserved| {
                 let partial = job_store::Partial::reserved(reserved);
@@ -770,6 +792,7 @@ fn run_preset(
     also: &[PathBuf],
     pages: &[String],
     track: Option<u32>,
+    password: Option<&pdf_password::Password>,
     cancel: &AtomicBool,
     reserved: &mut dyn FnMut(&output_file::ReservedOutput) -> Result<(), String>,
     report: &mut dyn FnMut(convert_job::JobUpdate),
@@ -819,6 +842,21 @@ fn run_preset(
         }
         job_store::JobPreset::PdfPages(preset) => match pdf_engine() {
             Ok(qpdf) => pdf_split::run(&qpdf, source, preset.pdf_pages, cancel, reserved, report),
+            Err(message) => convert_job::JobEnd::Failed {
+                message,
+                cleaned: true,
+            },
+        },
+        job_store::JobPreset::PdfProtect(preset) => match pdf_engine() {
+            Ok(qpdf) => pdf_password::run(
+                &qpdf,
+                source,
+                preset.pdf_protect,
+                password,
+                cancel,
+                reserved,
+                report,
+            ),
             Err(message) => convert_job::JobEnd::Failed {
                 message,
                 cleaned: true,
@@ -980,7 +1018,7 @@ fn run_batch(
                     preset,
                     track,
                 };
-                let end = convert_one(&app, plan, &slot.cancel[item], &mut |update| {
+                let end = convert_one(&app, plan, None, &slot.cancel[item], &mut |update| {
                     send(ConvertEvent::Update(update));
                 });
                 let counted = match &end {
@@ -1149,6 +1187,9 @@ fn batch_sources(
     }
     if matches!(preset, job_store::JobPreset::PdfEdit(_)) {
         return Err("PDF pages are changed from the Pages page, not converted as a batch.".into());
+    }
+    if matches!(preset, job_store::JobPreset::PdfProtect(_)) {
+        return Err("PDFs are protected one at a time, not converted as a batch.".into());
     }
     if items.is_empty() {
         return Err("Choose at least one file to convert.".into());
@@ -1818,6 +1859,7 @@ fn main() -> Result<(), tauri::Error> {
             start_pdf_split,
             pdf_edit::start_pdf_edit,
             image_metadata::command::inspect_image_metadata,
+            pdf_password::start_pdf_protect,
             cancel_batch_item,
             show_batch_output,
             cancel_conversion,
@@ -1954,6 +1996,7 @@ mod tests {
             &[],
             &[],
             None,
+            None,
             &AtomicBool::new(false),
             &mut |_| Ok(()),
             &mut |_| panic!("images report no progress"),
@@ -1969,6 +2012,7 @@ mod tests {
             &source,
             &[],
             &[],
+            None,
             None,
             &AtomicBool::new(false),
             &mut |_| Ok(()),
@@ -1988,6 +2032,7 @@ mod tests {
             std::slice::from_ref(&source),
             &[],
             None,
+            None,
             &AtomicBool::new(false),
             &mut |_| Ok(()),
             &mut |_| {},
@@ -2006,6 +2051,7 @@ mod tests {
             &pdf,
             std::slice::from_ref(&source),
             &[],
+            None,
             None,
             &AtomicBool::new(false),
             &mut |_| Ok(()),
@@ -2359,6 +2405,18 @@ mod tests {
                 .unwrap_err()
                 .contains("Pages page")
         );
+        let protect = job_store::JobPreset::PdfProtect(job_store::PdfProtectPreset {
+            pdf_protect: pdf_password::Permissions {
+                print: true,
+                copy: true,
+                edit: true,
+            },
+        });
+        assert!(
+            batch_sources(&selection, generation, &items(&[0]), protect)
+                .unwrap_err()
+                .contains("one at a time")
+        );
     }
 
     #[test]
@@ -2509,6 +2567,7 @@ mod tests {
                 &also,
                 &pages,
                 track,
+                None,
                 &AtomicBool::new(false),
                 &mut |_| Ok(()),
                 &mut |_| {},

@@ -65,6 +65,7 @@ export const en = {
     },
     merge: 'Merge',
     optimizePdf: 'Optimize PDF',
+    protectPdf: 'Protect with a password',
     deletePages: 'Delete pages',
     extractPages: 'Extract pages',
     rotatePages: 'Rotate pages {degrees}°',

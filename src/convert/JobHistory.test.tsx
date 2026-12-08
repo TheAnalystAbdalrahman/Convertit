@@ -260,4 +260,10 @@ test('image jobs name their format and quality', () => {
   assert.strictEqual(describeJob(deleted, t), 'Delete pages · Saved to report pages deleted.pdf');
   const cleaned = job({ name: 'photo.jpg', preset: { metadata: 'location' }, output: 'photo no location.jpg' });
   assert.strictEqual(describeJob(cleaned, t), 'Remove location · Saved to photo no location.jpg');
+  const locked = job({
+    name: 'report.pdf',
+    preset: { pdfProtect: { print: true, copy: true, edit: true } },
+    output: 'report protected.pdf',
+  });
+  assert.strictEqual(describeJob(locked, t), 'Protect with a password · Saved to report protected.pdf');
 });
