@@ -27,7 +27,7 @@ Converting, shrinking and renaming files shouldn't need a subscription, an accou
 
 ## Status
 
-**Version 0.1.0 · in development.** The desktop app opens with its Convert, Compress, Merge, Split, Pages, Rename, Checksums and Duplicates sections.
+**Version 0.1.0 · in development.** The desktop app opens with its Convert, Compress, Merge, Split, Pages, Rename, Checksums, Tags and Duplicates sections.
 
 - **Convert.** Choose or drop MP4, M4A or WAV files and see each one's length and tracks. Convert them all at once into MP3, a smaller MP3, M4A at 128 kbit/s, 16-bit WAV or FLAC, or choose Keep original. Keep original copies the audio as it is, without re-encoding: AAC and ALAC into M4A, MP3 into MP3, FLAC into FLAC, and 8-bit or little-endian PCM, A-law, μ-law and WAV's ADPCM into WAV. Audio no such file can hold, such as AC-3, Opus or big-endian PCM, is converted instead (other PCM to FLAC, the rest to MP3), and the result says so.
 - **Images.** Choose or drop JPEG, PNG or WebP images and see each one's type and size. Convert them to JPEG, PNG or WebP at high quality, balanced or small size. The picture is turned the way it is meant to be shown. Location and other photo details are removed, and transparent areas become white in JPEG. A few run at a time, and each file shows its own progress, result, Cancel and Show in folder. Files that cannot be converted are skipped, with the reason shown.
@@ -52,7 +52,7 @@ Compress takes only PDFs so far. To save space with audio or images, use the sma
 
 | Feature | Status |
 |---|---|
-| Desktop app with navigation between Convert, Compress, Merge, Split, Pages, Rename, Checksums and Duplicates sections | ✅ Available |
+| Desktop app with navigation between Convert, Compress, Merge, Split, Pages, Rename, Checksums, Tags and Duplicates sections | ✅ Available |
 | Choose MP4, M4A and WAV files and JPEG, PNG and WebP images in Convert (up to 1,000 at once) | ✅ Available |
 | Drag and drop files into Convert, Compress, Merge, Split and Pages | ✅ Available |
 | Open files with Convertit from File Explorer's right-click menu | 🚧 In progress |
@@ -95,7 +95,7 @@ Compress takes only PDFs so far. To save space with audio or images, use the sma
 
 ### 0.1.0 (in development, not released)
 
-- The desktop app opens with navigation between its sections: Convert, Compress, Merge, Split, Pages, Rename, Checksums and Duplicates.
+- The desktop app opens with navigation between its sections: Convert, Compress, Merge, Split, Pages, Rename, Checksums, Tags and Duplicates.
 - Convert lets you choose MP4, M4A and WAV files with the Windows file dialog, or drop them onto the window.
 - Rename previews bulk renames: find and replace, prefix, suffix, numbering and case rules, with every new name shown and clashes, invalid names and swaps flagged before anything changes.
 - Convert shows the length and the audio and video tracks of each chosen MP4, M4A or WAV file.
