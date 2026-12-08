@@ -1,5 +1,6 @@
 //! Protects a PDF with a password (#127): a new PDF next to it that needs the password to
 //! open, encrypted with AES-256 (qpdf's 256-bit encryption, revision 6), and nothing weaker.
+//! Removing a password the user knows is in [`unlock`].
 //!
 //! The password never appears in qpdf's arguments. qpdf reads the encryption options,
 //! password included, from stdin through its `@-` argument file, one option per line, and
@@ -50,6 +51,8 @@ use crate::media_split;
 use crate::output_file::{PublishError, ReservedOutput};
 use crate::pdf_engine::PdfEngine;
 use crate::pdf_info::{self, PdfError};
+
+pub mod unlock;
 
 /// The longest password, in UTF-8 bytes. AES-256 PDFs use at most 127 bytes of a password,
 /// and qpdf writes a longer one into a PDF that neither it nor its first 127 bytes opens.
@@ -519,19 +522,19 @@ mod tests {
     use super::*;
     use crate::pdf_info::test_pdf::{self, TempDir, pages_of};
 
-    const ARABIC: &str = "\u{643}\u{644}\u{645}\u{629} \u{633}\u{631}";
-    const ALL: Permissions = Permissions {
+    pub(super) const ARABIC: &str = "\u{643}\u{644}\u{645}\u{629} \u{633}\u{631}";
+    pub(super) const ALL: Permissions = Permissions {
         print: true,
         copy: true,
         edit: true,
     };
-    const NONE: Permissions = Permissions {
+    pub(super) const NONE: Permissions = Permissions {
         print: false,
         copy: false,
         edit: false,
     };
 
-    fn password(text: &str) -> Password {
+    pub(super) fn password(text: &str) -> Password {
         Password::new(text.into()).unwrap()
     }
 
@@ -688,7 +691,7 @@ mod tests {
         assert_eq!(read_shown(b""), Shown::default());
     }
 
-    fn protect(
+    pub(super) fn protect(
         engine: &PdfEngine,
         source: &Path,
         secret: Option<&Password>,
@@ -705,14 +708,14 @@ mod tests {
         )
     }
 
-    fn finished(end: JobEnd) -> PathBuf {
+    pub(super) fn finished(end: JobEnd) -> PathBuf {
         let JobEnd::Finished { output, .. } = end else {
             panic!("{end:?}")
         };
         output
     }
 
-    fn failed(end: JobEnd) -> String {
+    pub(super) fn failed(end: JobEnd) -> String {
         let JobEnd::Failed { message, cleaned } = end else {
             panic!("{end:?}")
         };
@@ -727,7 +730,7 @@ mod tests {
     };
 
     /// Runs qpdf with `args` on `path`, giving it `secret` as its password on stdin.
-    fn qpdf_with(
+    pub(super) fn qpdf_with(
         engine: &PdfEngine,
         args: &[&str],
         path: &Path,
@@ -747,7 +750,7 @@ mod tests {
     }
 
     /// Each page's content stream, decoded, in page order, read with `secret`.
-    fn contents_of(engine: &PdfEngine, path: &Path, secret: &str) -> Vec<String> {
+    pub(super) fn contents_of(engine: &PdfEngine, path: &Path, secret: &str) -> Vec<String> {
         let output = qpdf_with(
             engine,
             &[
@@ -856,7 +859,7 @@ mod tests {
         assert_eq!(pages_of(&engine, &source).len(), 3);
     }
 
-    fn encrypt(engine: &PdfEngine, source: &Path, target: &Path, user: &str) {
+    pub(super) fn encrypt(engine: &PdfEngine, source: &Path, target: &Path, user: &str) {
         let args: Vec<OsString> = vec![
             "--encrypt".into(),
             format!("--user-password={user}").into(),
@@ -871,7 +874,7 @@ mod tests {
         assert_eq!(output.status.code(), Some(0), "{output:?}");
     }
 
-    fn names_in(dir: &Path) -> Vec<String> {
+    pub(super) fn names_in(dir: &Path) -> Vec<String> {
         let mut names: Vec<String> = fs::read_dir(dir)
             .unwrap()
             .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())

@@ -52,8 +52,8 @@ export interface PdfProtectPreset {
 
 /** What a recorded job did: a conversion's preset, `'merge'` for files joined into one, a
  * part cut out of a file, pages copied out of a PDF, `'pdfOptimize'` for a PDF made
- * smaller, a change to a PDF's pages, an image's metadata removed, or a PDF protected
- * with a password. */
+ * smaller, a change to a PDF's pages, an image's metadata removed, a PDF protected with a
+ * password, or `'pdfUnlock'` for a PDF's password removed. */
 export type JobPreset =
   | Preset
   | 'merge'
@@ -62,7 +62,8 @@ export type JobPreset =
   | 'pdfOptimize'
   | PdfEditPreset
   | MetadataPreset
-  | PdfProtectPreset;
+  | PdfProtectPreset
+  | 'pdfUnlock';
 
 export function isCutPreset(preset: JobPreset): preset is CutPreset {
   return typeof preset === 'object' && 'part' in preset;
@@ -136,6 +137,7 @@ export function presetLabel(preset: JobPreset, t: Translate): string {
     return preset.metadata === 'location' ? t('preset.removeLocation') : t('preset.removePersonalData');
   }
   if (isPdfProtectPreset(preset)) return t('preset.protectPdf');
+  if (preset === 'pdfUnlock') return t('preset.unlockPdf');
   if (isPdfEditPreset(preset)) {
     const { pdfEdit } = preset;
     if (pdfEdit === 'delete') return t('preset.deletePages');

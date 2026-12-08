@@ -165,6 +165,7 @@ test('images take image formats, and media files take audio formats', () => {
     presetLabel({ pdfProtect: { print: true, copy: false, edit: false } }, t),
     'Protect with a password',
   );
+  assert.strictEqual(presetLabel('pdfUnlock', t), 'Remove the password');
 });
 
 test('times read as Rust writes them', () => {

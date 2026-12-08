@@ -166,7 +166,8 @@ pub struct Details {
 /// with `pdfPages`, or a PDF made smaller (#22), stored as `"pdfOptimize"`, or a PDF's
 /// pages changed (#128), stored as an object with `pdfEdit`, an image's metadata removed
 /// (#129), stored as an object with `metadata`, or a PDF protected with a password (#127),
-/// stored as an object with `pdfProtect`; the password is never stored.
+/// stored as an object with `pdfProtect`, or a PDF's password removed (#127), stored as
+/// `"pdfUnlock"`; a password is never stored.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum JobPreset {
@@ -179,6 +180,7 @@ pub enum JobPreset {
     PdfEdit(PdfEditPreset),
     Metadata(MetadataPreset),
     PdfProtect(PdfProtectPreset),
+    PdfUnlock(UnlockPreset),
 }
 
 /// Metadata removed from an image into a new file, stored as `{"metadata":"location"}` or
@@ -202,6 +204,14 @@ pub struct PdfProtectPreset {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct PdfEditPreset {
     pub pdf_edit: crate::pdf_edit::PageEdit,
+}
+
+/// A PDF's password removed into a new PDF (#127), stored as `"pdfUnlock"`. The password is
+/// not part of it: a retried job asks for it again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum UnlockPreset {
+    PdfUnlock,
 }
 
 /// A lossless rewrite that makes a PDF smaller (#22), stored as `"pdfOptimize"`.
@@ -879,6 +889,29 @@ mod tests {
             r#"{"part":{"startMs":0,"endMs":100},"cut":"fast","format":"png"}"#,
             r#"{"part":{"startMs":0},"cut":"fast"}"#,
             r#"{"part":{"startMs":0,"endMs":100},"cut":"slow"}"#,
+        ] {
+            assert!(
+                serde_json::from_str::<JobPreset>(refused).is_err(),
+                "{refused}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_removed_password_is_stored_by_name_and_never_the_password() {
+        let unlock = JobPreset::PdfUnlock(UnlockPreset::PdfUnlock);
+        assert_eq!(serde_json::to_string(&unlock).unwrap(), r#""pdfUnlock""#);
+        assert_eq!(
+            serde_json::from_str::<JobPreset>(r#""pdfUnlock""#).unwrap(),
+            unlock
+        );
+        for other in [r#""pdfOptimize""#, r#""merge""#, r#""mp3""#] {
+            assert_ne!(serde_json::from_str::<JobPreset>(other).unwrap(), unlock);
+        }
+        for refused in [
+            r#""pdfunlock""#,
+            r#"{"pdfUnlock":"x"}"#,
+            r#"{"pdfUnlock":{"password":"x"}}"#,
         ] {
             assert!(
                 serde_json::from_str::<JobPreset>(refused).is_err(),
