@@ -416,14 +416,20 @@ fn a_late_stop_for_another_save_never_undoes_or_makes_a_stop() {
     state.start(49).unwrap();
     assert!(!state.stopped());
     state.finish();
-    // Stops for saves never asked for do not push out one kept before them, and one kept
-    // while another save runs still stops its own.
+    // A Stop for the next save, sent while another save runs, still stops it.
+    state.start(51).unwrap();
+    state.cancel(52);
+    assert!(!state.stopped());
+    state.finish();
+    state.start(52).unwrap();
+    assert!(state.stopped());
+    state.finish();
+    // Stops for saves never asked for do not push out one kept before them.
     state.cancel(50);
     for never in 5000..5000 + 2 * EARLY_STOPS as u64 {
         state.cancel(never);
     }
-    state.start(51).unwrap();
-    state.cancel(52);
+    state.start(53).unwrap();
     state.finish();
     state.start(50).unwrap();
     assert!(state.stopped());
