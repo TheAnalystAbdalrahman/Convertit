@@ -39,10 +39,22 @@ export interface PdfEditPreset {
   pdfEdit: { rotate: 90 | 180 | 270 } | 'delete' | 'extract';
 }
 
+/** An image's metadata removed into a new file: only its location, or all personal data. */
+export interface MetadataPreset {
+  metadata: 'location' | 'all';
+}
+
 /** What a recorded job did: a conversion's preset, `'merge'` for files joined into one, a
  * part cut out of a file, pages copied out of a PDF, `'pdfOptimize'` for a PDF made
- * smaller, or a change to a PDF's pages. */
-export type JobPreset = Preset | 'merge' | CutPreset | PdfPagesPreset | 'pdfOptimize' | PdfEditPreset;
+ * smaller, a change to a PDF's pages, or an image's metadata removed. */
+export type JobPreset =
+  | Preset
+  | 'merge'
+  | CutPreset
+  | PdfPagesPreset
+  | 'pdfOptimize'
+  | PdfEditPreset
+  | MetadataPreset;
 
 export function isCutPreset(preset: JobPreset): preset is CutPreset {
   return typeof preset === 'object' && 'part' in preset;
@@ -54,6 +66,10 @@ export function isPdfPagesPreset(preset: JobPreset): preset is PdfPagesPreset {
 
 export function isPdfEditPreset(preset: JobPreset): preset is PdfEditPreset {
   return typeof preset === 'object' && 'pdfEdit' in preset;
+}
+
+export function isMetadataPreset(preset: JobPreset): preset is MetadataPreset {
+  return typeof preset === 'object' && 'metadata' in preset;
 }
 
 /** A time as people read it, as Rust writes it: `0:05`, `1:02:03` or `1:05.25`. */
@@ -100,10 +116,13 @@ const isAudioPreset = (preset: string): preset is (typeof AUDIO_PRESETS)[number]
   (AUDIO_PRESETS as readonly string[]).includes(preset);
 
 /** Such as "MP3", "WebP, small size", "Merge", "Split 0:02.5 to 0:04.5, fast",
- * "Pages 1-3", "Rotate pages 90°" or "Delete pages". */
+ * "Pages 1-3", "Rotate pages 90°", "Delete pages" or "Remove location". */
 export function presetLabel(preset: JobPreset, t: Translate): string {
   if (preset === 'merge') return t('preset.merge');
   if (preset === 'pdfOptimize') return t('preset.optimizePdf');
+  if (isMetadataPreset(preset)) {
+    return preset.metadata === 'location' ? t('preset.removeLocation') : t('preset.removePersonalData');
+  }
   if (isPdfEditPreset(preset)) {
     const { pdfEdit } = preset;
     if (pdfEdit === 'delete') return t('preset.deletePages');

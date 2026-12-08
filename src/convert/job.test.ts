@@ -158,6 +158,8 @@ test('images take image formats, and media files take audio formats', () => {
   assert.strictEqual(presetLabel({ pdfEdit: { rotate: 270 } }, t), 'Rotate pages 270°');
   assert.strictEqual(presetLabel({ pdfEdit: 'delete' }, t), 'Delete pages');
   assert.strictEqual(presetLabel({ pdfEdit: 'extract' }, t), 'Extract pages');
+  assert.strictEqual(presetLabel({ metadata: 'location' }, t), 'Remove location');
+  assert.strictEqual(presetLabel({ metadata: 'all' }, t), 'Remove personal data');
 });
 
 test('times read as Rust writes them', () => {

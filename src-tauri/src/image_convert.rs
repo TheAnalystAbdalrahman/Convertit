@@ -96,8 +96,10 @@ impl Quality {
     }
 }
 
+/// Stored only as its format and quality: a stored object with any other field is some other
+/// preset, never this one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ImagePreset {
     pub format: Format,
     pub quality: Quality,
@@ -1363,7 +1365,7 @@ fn shown(
 }
 
 /// Reads `source`, at most [`MAX_SOURCE_BYTES`] of it.
-fn read_source(source: &Path) -> Result<Vec<u8>, String> {
+pub(crate) fn read_source(source: &Path) -> Result<Vec<u8>, String> {
     let file = fs::File::open(source).map_err(|_| "The image could not be opened.".to_string())?;
     let mut bytes = Vec::new();
     file.take(MAX_SOURCE_BYTES + 1)
@@ -1472,14 +1474,14 @@ pub fn run_image_job(
 
 /// Why the result could not be written to its temporary file: the drive's fault when it
 /// is full or read-only, and otherwise not blamed on anything in particular.
-fn not_written(kind: io::ErrorKind) -> String {
+pub(crate) fn not_written(kind: io::ErrorKind) -> String {
     match drive_full(kind) {
         Some(reason) => format!("The result could not be written. {reason}"),
         None => "The result could not be written.".to_string(),
     }
 }
 
-fn write_all(path: &Path, bytes: &[u8]) -> io::Result<()> {
+pub(crate) fn write_all(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let mut file = fs::OpenOptions::new()
         .write(true)
         .truncate(true)

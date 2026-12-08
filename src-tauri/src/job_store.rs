@@ -164,7 +164,8 @@ pub struct Details {
 /// files (#30), stored as `"merge"`, or a part cut out of a file (#31), stored as an
 /// object with `part` and `cut`, or pages copied out of a PDF (#26), stored as an object
 /// with `pdfPages`, or a PDF made smaller (#22), stored as `"pdfOptimize"`, or a PDF's
-/// pages changed (#128), stored as an object with `pdfEdit`.
+/// pages changed (#128), stored as an object with `pdfEdit`, or an image's metadata
+/// removed (#129), stored as an object with `metadata`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum JobPreset {
@@ -175,6 +176,15 @@ pub enum JobPreset {
     PdfPages(PdfPagesPreset),
     Optimize(OptimizePreset),
     PdfEdit(PdfEditPreset),
+    Metadata(MetadataPreset),
+}
+
+/// Metadata removed from an image into a new file, stored as `{"metadata":"location"}` or
+/// `{"metadata":"all"}`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct MetadataPreset {
+    pub metadata: crate::image_metadata::Mode,
 }
 
 /// A change to a PDF's pages; the pages, as typed, are the job's one `pages` entry.
@@ -863,6 +873,36 @@ mod tests {
             r#"{"pdfPages":{"first":1,"last":3,"step":2}}"#,
             r#"{"pdfPages":{"last":3}}"#,
             r#"{"pdfPages":{"first":-1,"last":3}}"#,
+        ] {
+            assert!(
+                serde_json::from_str::<JobPreset>(refused).is_err(),
+                "{refused}"
+            );
+        }
+    }
+
+    #[test]
+    fn metadata_removal_is_stored_by_its_mode() {
+        use crate::image_metadata::Mode;
+        for (mode, text) in [
+            (Mode::Location, r#"{"metadata":"location"}"#),
+            (Mode::All, r#"{"metadata":"all"}"#),
+        ] {
+            let preset = JobPreset::Metadata(MetadataPreset { metadata: mode });
+            assert_eq!(serde_json::to_string(&preset).unwrap(), text);
+            assert_eq!(serde_json::from_str::<JobPreset>(text).unwrap(), preset);
+        }
+        // An image conversion keeps reading as one.
+        let image = r#"{"format":"jpeg","quality":"balanced"}"#;
+        assert!(matches!(
+            serde_json::from_str::<JobPreset>(image).unwrap(),
+            JobPreset::Image(_)
+        ));
+        for refused in [
+            r#"{"metadata":"gps"}"#,
+            r#"{"metadata":"all","pdfEdit":{"rotate":90}}"#,
+            r#"{"metadata":"location","format":"jpeg","quality":"balanced"}"#,
+            r#""metadata""#,
         ] {
             assert!(
                 serde_json::from_str::<JobPreset>(refused).is_err(),

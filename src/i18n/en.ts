@@ -68,6 +68,8 @@ export const en = {
     deletePages: 'Delete pages',
     extractPages: 'Extract pages',
     rotatePages: 'Rotate pages {degrees}°',
+    removeLocation: 'Remove location',
+    removePersonalData: 'Remove personal data',
     page: 'Page {first}',
     pages: 'Pages {first}-{last}',
     pagesToEnd: 'Pages {first} to the end',
