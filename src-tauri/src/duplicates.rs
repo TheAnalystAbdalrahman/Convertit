@@ -857,6 +857,9 @@ pub enum Moved {
     /// Moved to the Recycle Bin, but Windows didn't say where, so it could not be checked
     /// there. It can be restored from the Recycle Bin.
     Unchecked,
+    /// In the Recycle Bin, but not a copy: another file took its place just before the move,
+    /// and it could not be put back. It needs restoring from the Recycle Bin.
+    PutBackFailed,
 }
 
 /// Whether `file` still looks as the scan found it: on a local drive below no link, neither
@@ -887,8 +890,9 @@ fn has_content(path: &Path, sha256: &str) -> bool {
 /// still have the group's content; it is then held open, so nobody can change, rename or
 /// delete it until the request is done. Each chosen file is read again and must have that
 /// content too. What lands in the Recycle Bin is read once more: if it isn't a copy (the
-/// file was swapped at the last moment), it is put back; if Windows doesn't say where it
-/// landed, it is reported as unchecked rather than recycled. Answers in the order of `chosen`.
+/// file was swapped at the last moment), it is put back, or reported as needing restoring
+/// when it can't be; if Windows doesn't say where it landed, it is reported as unchecked
+/// rather than recycled. Answers in the order of `chosen`.
 fn recycle_chosen(
     results: &mut Results,
     chosen: &[Chosen],
@@ -944,10 +948,14 @@ fn recycle_chosen(
         } else {
             match (bin.move_away)(&file.path) {
                 Ok(Some(recycled)) if !has_content(&recycled, &group.sha256) => {
-                    // Not a copy: put back where it was. If something has taken its place,
-                    // it stays in the Recycle Bin, from where it can be restored.
-                    (bin.put_back)(&recycled, &file.path);
-                    Moved::Changed
+                    // Not a copy: put back where it was. If that fails, as when something
+                    // has taken its place, it stays in the Recycle Bin and is reported so.
+                    if (bin.put_back)(&recycled, &file.path) {
+                        Moved::Changed
+                    } else {
+                        results.gone[pick.group][pick.file] = true;
+                        Moved::PutBackFailed
+                    }
                 }
                 Ok(Some(_)) => {
                     results.gone[pick.group][pick.file] = true;
@@ -2061,6 +2069,32 @@ mod tests {
         );
         assert_eq!(moved, Ok(vec![Moved::Unchecked]));
         assert!(!b.exists());
+        assert_eq!(results.gone, [[false, true]]);
+    }
+
+    #[test]
+    fn a_file_that_is_not_a_copy_and_cannot_be_put_back_is_reported() {
+        let tmp = TempDir::new("recycle-stuck");
+        let bin = TempDir::new("recycle-stuck-bin");
+        tmp.file("a.txt", "hello");
+        let b = tmp.file("b.txt", "hello");
+        let mut results = results_of(&tmp.0);
+        let mut move_away = into(&bin.0);
+        let moved = recycle_chosen(
+            &mut results,
+            &[pick(0, 1)],
+            Bin {
+                move_away: &mut |path| {
+                    fs::rename(path, tmp.0.join("b.old")).unwrap();
+                    fs::write(path, "jelly").unwrap();
+                    move_away(path)
+                },
+                put_back: &mut |_, _| false,
+            },
+        );
+        assert_eq!(moved, Ok(vec![Moved::PutBackFailed]));
+        assert!(!b.exists());
+        assert_eq!(fs::read_to_string(bin.0.join("b.txt")).unwrap(), "jelly");
         assert_eq!(results.gone, [[false, true]]);
     }
 }

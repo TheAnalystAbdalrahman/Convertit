@@ -375,7 +375,8 @@ mod com {
             // SAFETY: no reserved pointer.
             let result =
                 unsafe { CoInitializeEx(std::ptr::null(), COINIT_APARTMENTTHREADED as u32) };
-            (result == S_OK || result == S_FALSE).then_some(Self)
+            // Made only on success, so a refusal is never undone by `drop`.
+            (result == S_OK || result == S_FALSE).then(|| Self)
         }
     }
 
@@ -502,6 +503,37 @@ mod com {
         // SAFETY: allocated by the shell with the COM allocator.
         unsafe { CoTaskMemFree(name as *const c_void) };
         Some(PathBuf::from(path))
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use windows_sys::Win32::System::Com::COINIT_MULTITHREADED;
+
+        /// A thread already in a multithreaded apartment can't enter a single-threaded one,
+        /// and the refusal leaves its apartment as it was.
+        #[test]
+        fn a_refused_apartment_leaves_the_thread_as_it_was() {
+            std::thread::spawn(|| {
+                // SAFETY: no reserved pointer; undone below on this thread.
+                let first =
+                    unsafe { CoInitializeEx(std::ptr::null(), COINIT_MULTITHREADED as u32) };
+                assert_eq!(first, S_OK);
+                assert!(Apartment::enter().is_none());
+                // Still initialised once: a second call only counts again.
+                // SAFETY: as above.
+                let again =
+                    unsafe { CoInitializeEx(std::ptr::null(), COINIT_MULTITHREADED as u32) };
+                assert_eq!(again, S_FALSE);
+                // SAFETY: one for each successful call above.
+                unsafe {
+                    CoUninitialize();
+                    CoUninitialize();
+                }
+            })
+            .join()
+            .unwrap();
+        }
     }
 }
 
