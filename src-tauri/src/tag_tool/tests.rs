@@ -386,6 +386,51 @@ fn a_late_stop_for_another_save_never_undoes_or_makes_a_stop() {
     state.start(45).unwrap();
     assert!(!state.stopped());
     state.finish();
+    // A late Stop for the last save, after an early Stop for the next, keeps the early one.
+    state.cancel(46);
+    state.cancel(45);
+    state.start(46).unwrap();
+    assert!(state.stopped());
+    state.finish();
+    // However many late ones come first.
+    for late in 1..=20 {
+        state.cancel(late);
+    }
+    state.cancel(47);
+    state.start(47).unwrap();
+    assert!(state.stopped());
+    state.finish();
+}
+
+#[test]
+fn a_save_lets_the_next_in_before_it_says_it_ended() {
+    let dir = TempDir::new("tag-next");
+    let song = copy(&dir, "v24.mp3", "song.mp3");
+    let state = TagState::default();
+    let version = state.replace(vec![song]).unwrap();
+    let (paths, running) = state.admit(version, 1, &[0]).unwrap();
+    // While it runs, neither another save nor a new selection gets in.
+    assert_eq!(state.admit(version, 2, &[0]).err(), Some(RUNNING.into()));
+    let heard = RefCell::new(Vec::new());
+    let close = run_save(
+        &state,
+        running,
+        &paths,
+        &titled("Title"),
+        &Book::default(),
+        &|update| {
+            if update == TagUpdate::Done {
+                // The page starts the next save, and chooses other files, as soon as it hears.
+                let next = state
+                    .admit(version, 2, &[0])
+                    .map(|(_, running)| state.end(running));
+                heard.borrow_mut().push(next.is_ok());
+                heard.borrow_mut().push(state.replace(Vec::new()).is_ok());
+            }
+        },
+    );
+    assert!(!close);
+    assert_eq!(heard.into_inner(), [true, true]);
 }
 
 #[test]

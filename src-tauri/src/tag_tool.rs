@@ -62,9 +62,9 @@ struct Runs {
     active: u64,
     /// The running save was asked to stop. It stays asked until the save ends.
     stop: bool,
-    /// A save the page asked to stop before it started, so a Stop sent with a slow start
-    /// still stops it.
-    early: u64,
+    /// Saves the page asked to stop before they started, so a Stop sent with a slow start
+    /// still stops it. A late Stop for an earlier save only adds to them. Kept short.
+    early: Vec<u64>,
     /// The window asked to close: close it once the save has cleaned up.
     close_after: bool,
 }
@@ -121,8 +121,8 @@ impl TagState {
         let early = std::mem::take(&mut runs.early);
         *runs = Runs {
             active: run,
-            stop: early == run,
-            early: 0,
+            stop: early.contains(&run),
+            early: Vec::new(),
             close_after: false,
         };
         Ok(())
@@ -139,8 +139,11 @@ impl TagState {
         }
         if runs.active == run {
             runs.stop = true;
-        } else if runs.active == 0 {
-            runs.early = run;
+        } else if runs.active == 0 && !runs.early.contains(&run) {
+            if runs.early.len() == EARLY_STOPS {
+                runs.early.remove(0);
+            }
+            runs.early.push(run);
         }
     }
 
@@ -171,7 +174,39 @@ impl TagState {
             Err(_) => true,
         }
     }
+
+    /// Admits save `run` of the files at `files` in selection `version`: their paths, and the
+    /// guard that keeps another save and a new selection out until [`TagState::end`].
+    fn admit(
+        &self,
+        version: u64,
+        run: u64,
+        files: &[usize],
+    ) -> Result<(Vec<(usize, PathBuf)>, Flag<'_>), String> {
+        let selection = self
+            .selection
+            .lock()
+            .map_err(|_| "The selection could not be read.")?;
+        if selection.1 != version {
+            return Err("The chosen files changed. Choose them again.".into());
+        }
+        let paths = chosen(&selection.0, files)?;
+        let running = claim(&self.running).ok_or(RUNNING)?;
+        self.start(run)?;
+        Ok((paths, running))
+    }
+
+    /// Ends the save `running` admitted, letting the next save and a new selection in.
+    /// Returns whether the window asked to close while it ran.
+    fn end(&self, running: Flag<'_>) -> bool {
+        let close = self.finish();
+        drop(running);
+        close
+    }
 }
+
+/// How many early Stops are kept.
+const EARLY_STOPS: usize = 8;
 
 /// Where a copy's temporary file is recorded before it stops deleting itself, so one that a
 /// crash leaves behind is removed at the next launch.
@@ -431,49 +466,50 @@ pub async fn save_tagged_copies(
     let app = window.app_handle().clone();
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<TagState>();
-        let (paths, _running) = {
-            let selection = state
-                .selection
-                .lock()
-                .map_err(|_| "The selection could not be read.")?;
-            if selection.1 != version {
-                return Err("The chosen files changed. Choose them again.".to_string());
-            }
-            let paths = chosen(&selection.0, &files)?;
-            let running = claim(&state.running).ok_or(RUNNING)?;
-            state.start(run)?;
-            (paths, running)
-        };
+        let (paths, running) = state.admit(version, run, &files)?;
         let ready = edit
             .check()
             .map_err(|error| error.message().to_owned())
             .and_then(|()| edit.with_cover(|id| state.load_cover(id)));
-        let end = ready.map(|edit| {
-            let cancel = AtomicBool::new(false);
-            save_all(
-                &paths,
-                &edit,
-                app.state::<JobHistory>().inner(),
-                &cancel,
-                &|| state.stopped(),
-                &|update| {
+        let (close, saved) = match ready {
+            Ok(edit) => {
+                let history = app.state::<JobHistory>();
+                let send = |update| {
                     // A page that is gone no longer listens; the copies are still saved.
                     let _ = channel.send(update);
-                },
-            )
-        });
-        // Ended before the last update is sent, so the page can start the next save at once.
-        let close = state.finish();
-        let sent = end.map(|last| {
-            let _ = channel.send(last);
-        });
+                };
+                (
+                    run_save(&state, running, &paths, &edit, history.inner(), &send),
+                    Ok(()),
+                )
+            }
+            Err(message) => (state.end(running), Err(message)),
+        };
         if close {
             let _ = window.close();
         }
-        sent
+        saved
     })
     .await
     .map_err(|_| "The copies could not be saved.".to_string())?
+}
+
+/// Runs a save [`TagState::admit`] let in, and ends it before sending its last update, so
+/// the page can start the next save, or choose other files, as soon as it hears this one
+/// ended. Returns whether the window asked to close while it ran.
+fn run_save(
+    state: &TagState,
+    running: Flag<'_>,
+    paths: &[(usize, PathBuf)],
+    edit: &TagEdit,
+    ledger: &dyn Ledger,
+    send: &dyn Fn(TagUpdate),
+) -> bool {
+    let cancel = AtomicBool::new(false);
+    let last = save_all(paths, edit, ledger, &cancel, &|| state.stopped(), send);
+    let close = state.end(running);
+    send(last);
+    close
 }
 
 /// The paths at `files`, in order. An index outside the selection, or one given twice, is
