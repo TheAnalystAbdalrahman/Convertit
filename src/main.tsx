@@ -5,6 +5,7 @@ import { createRoot } from 'react-dom/client';
 import { ChecksumsPanel } from './checksums/ChecksumsPanel';
 import { CompressPanel } from './compress/CompressPanel';
 import { ConvertPanel } from './convert/ConvertPanel';
+import { DuplicatesPanel } from './duplicates/DuplicatesPanel';
 import { JobHistory } from './convert/JobHistory';
 import {
   describeDetail,
@@ -36,6 +37,7 @@ const TOOLS = [
   { name: 'Rename', plan: 'Rename many files with patterns, numbering and a preview first.' },
   { name: 'Checksums', plan: 'Calculate SHA-256 checksums and compare them with an expected value.' },
   { name: 'Tags', plan: 'Edit the title, artist, album and cover of music files, one or many at once.' },
+  { name: 'Duplicates', plan: 'Find files with the same content and move extra copies to the Recycle Bin.' },
 ] as const;
 
 type Tool = (typeof TOOLS)[number];
@@ -401,6 +403,7 @@ function App() {
   const isRename = active.name === 'Rename';
   const isChecksums = active.name === 'Checksums';
   const isTags = active.name === 'Tags';
+  const isDuplicates = active.name === 'Duplicates';
 
   function beginTransition() {
     transitionRef.current = true;
@@ -565,10 +568,13 @@ function App() {
         <div hidden={!isTags}>
           <TagsPanel desktop={desktop} />
         </div>
+        <div hidden={!isDuplicates}>
+          <DuplicatesPanel desktop={desktop} />
+        </div>
         <p className="drop-notice" role="status">
           {dropNotice}
         </p>
-        {!isRename && !isChecksums && !isTags && (
+        {!isRename && !isChecksums && !isTags && !isDuplicates && (
           <p className="note">
             {isConvert
               ? 'Converted files are saved next to the originals, which are never changed.'

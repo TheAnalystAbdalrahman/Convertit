@@ -168,6 +168,10 @@ button {
   --accent: var(--lavender);
 }
 
+[data-tool='duplicates'] {
+  --accent: var(--mint);
+}
+
 .tool {
   display: flex;
   align-items: center;
@@ -312,7 +316,8 @@ button {
 
 .rename,
 .checksums,
-.tags {
+.tags,
+.duplicates {
   display: grid;
   gap: 1rem;
   margin-top: 1.25rem;
@@ -834,4 +839,70 @@ button {
 .checksum-expected input {
   width: min(100%, 40rem);
   font-family: Consolas, 'Cascadia Mono', monospace;
+}
+
+.duplicates-notes {
+  margin: 0;
+  padding-inline-start: 1.25rem;
+}
+
+.duplicate-groups {
+  display: grid;
+  gap: 0.75rem;
+  max-height: 28rem;
+  margin: 0;
+  padding: 0.75rem;
+  overflow-y: auto;
+  list-style: none;
+  border: 1px solid var(--ink);
+  border-radius: 0.75rem;
+  background: var(--sky);
+}
+
+.duplicate-groups fieldset {
+  margin: 0;
+  padding-block: 0.5rem;
+  padding-inline: 0.75rem;
+  border: 1px solid var(--ink);
+  border-radius: 0.5rem;
+  background: var(--paper);
+}
+
+.duplicate-groups ul {
+  display: grid;
+  gap: 0.375rem;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.duplicate-groups li li {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 0.25rem 0.75rem;
+}
+
+.duplicate-copy {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 0.5rem;
+}
+
+/* A copy moved to the Recycle Bin stays listed, struck through, with what happened to it. */
+.duplicate-groups [data-gone] .checksum-name {
+  text-decoration: line-through;
+}
+
+.duplicates-confirm {
+  display: grid;
+  gap: 0.5rem;
+  padding: 0.75rem;
+  border: 2px solid var(--ink);
+  border-radius: 0.75rem;
+  background: var(--paper);
+}
+
+.duplicates-confirm p {
+  margin: 0;
 }

@@ -14,6 +14,8 @@ const MOVED = [
   'convert/ConvertPanel.tsx',
   'compress/model.ts',
   'compress/CompressPanel.tsx',
+  'duplicates/DuplicatesPanel.tsx',
+  'duplicates/model.ts',
   'merge/model.ts',
   'merge/MergePanel.tsx',
   'merge/pages.ts',
