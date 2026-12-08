@@ -80,28 +80,55 @@ export function textDirection(locale: Locale): 'ltr' | 'rtl' {
   return RIGHT_TO_LEFT.has(locale) ? 'rtl' : 'ltr';
 }
 
-/** Letters written right to left: Hebrew, Arabic, Syriac, Thaana, N'Ko and their presentation forms. */
-const RTL_LETTER = /[\u0590-\u08FF\uFB1D-\uFDFF\uFE70-\uFEFF]/;
+/** A letter written right to left: Hebrew, Arabic, Syriac, Thaana, N'Ko and their presentation
+ * forms. Digits and punctuation in those blocks, such as ٣ and ،, are not letters. */
+const RTL_LETTER = /(?=[\u0590-\u08FF\uFB1D-\uFDFF\uFE70-\uFEFF])\p{L}/u;
 /** Any other letter, written left to right. */
 const LTR_LETTER = /(?![\u0590-\u08FF\uFB1D-\uFDFF\uFE70-\uFEFF])\p{L}/u;
+/** Embedding and override marks, which a value must not let reach the words after it. */
+const EMBEDDING = /[\u202A-\u202E]/;
 
-/** `text` without the parts between isolate marks, innermost first. */
+/** `text` with its isolate marks paired: a closing mark with nothing to close is dropped, and an
+ * isolate left open is closed at the end, so the text cannot reach the words around it. */
+function balanced(text: string): string {
+  let open = 0;
+  let paired = '';
+  for (const char of text) {
+    if (char >= '\u2066' && char <= '\u2068') open += 1;
+    else if (char === '\u2069') {
+      if (open === 0) continue;
+      open -= 1;
+    }
+    paired += char;
+  }
+  return paired + '\u2069'.repeat(open);
+}
+
+/** Balanced `text` without the parts between isolate marks, innermost first. */
 function outsideIsolates(text: string): string {
   let rest = text;
   for (let last = ''; last !== rest; ) {
     last = rest;
-    rest = rest.replace(/⁨[^⁨⁩]*⁩/g, '');
+    rest = rest.replace(/[\u2066-\u2068][^\u2066-\u2069]*\u2069/g, '');
   }
   return rest;
+}
+
+/** Whether `text`, a balanced value, needs isolating in a page written `rightToLeft` or not:
+ * letters written the other way, or embedding marks, outside the parts already isolated. */
+function needsIsolating(text: string, rightToLeft: boolean): boolean {
+  const outside = outsideIsolates(text);
+  return (rightToLeft ? LTR_LETTER : RTL_LETTER).test(outside) || EMBEDDING.test(outside);
 }
 
 /**
  * `text` between First Strong Isolate and Pop Directional Isolate, so it keeps its own direction
  * inside a sentence: "report (1).pdf" in Arabic, or an Arabic name in English, keeps its order and
- * does not reorder the words around it. The marks are invisible.
+ * does not reorder the words around it. Isolate marks already in `text` are paired first, so
+ * they cannot close this one early or keep it open. The marks are invisible.
  */
 export function isolate(text: string): string {
-  return `\u2068${text}\u2069`;
+  return `\u2068${balanced(text)}\u2069`;
 }
 
 /** `locale`'s name in its own language, such as العربية, so a reader finds their own. */
@@ -155,8 +182,10 @@ export function createI18n(locale: string, messages: DeepPartial<Catalogue> | Ca
       if (typeof value === 'number') return numbers.format(value);
       // Text with letters written the other way, such as a Latin file name in Arabic. Parts
       // already isolated, such as names inside a message given as a value, are not counted, so
-      // a list of them is not isolated again and keeps the page's order.
-      return (rightToLeft ? LTR_LETTER : RTL_LETTER).test(outsideIsolates(value)) ? isolate(value) : value;
+      // a list of them is not isolated again and keeps the page's order. Stray isolate marks
+      // in a name, which Windows allows, are paired first.
+      const text = balanced(value);
+      return needsIsolating(text, rightToLeft) ? isolate(text) : text;
     });
   }) as Translate;
   return { locale, t };

@@ -202,6 +202,15 @@ test('a name written the other way keeps its own direction inside a sentence', (
   assert.strictEqual(english('job.saved', { name: 'report (1).pdf' }), 'Saved report (1).pdf next to the original.');
   assert.strictEqual(arabic('job.saved', { name: 'تقرير' }), 'حُفظ تقرير بجوار الأصل.');
   assert.strictEqual(arabic('convert.atOnceCount', { count: 3 }), new Intl.NumberFormat('ar').format(3));
+  // Isolate marks in a name, which Windows allows, are paired first: a stray closing mark is
+  // dropped and an open one is closed, so the name stays inside its own isolate.
+  assert.strictEqual(arabic('job.saved', { name: 'report\u2069 (1).pdf' }), `حُفظ \u2068report (1).pdf\u2069 بجوار الأصل.`);
+  assert.strictEqual(arabic('job.saved', { name: 'report\u2068 (1).pdf' }), `حُفظ \u2068report\u2068 (1).pdf\u2069\u2069 بجوار الأصل.`);
+  assert.strictEqual(isolate('a\u2069b\u2067c'), '\u2068ab\u2067c\u2069\u2069');
+  // An override or embedding mark is isolated even in text written the page's way.
+  assert.strictEqual(english('job.saved', { name: 'abc\u202Edef' }), `Saved \u2068abc\u202Edef\u2069 next to the original.`);
+  // Arabic digits and punctuation are not letters written right to left.
+  assert.strictEqual(english('job.saved', { name: '١٢، ٣' }), 'Saved ١٢، ٣ next to the original.');
   // A message given as a value is in the page's language: its own isolated names do not make
   // the whole value isolated again, which would turn a list of them the other way.
   const names = { key: 'duplicates.namesJoin', params: { first: 'Photos', next: 'Backup' } } as const;
