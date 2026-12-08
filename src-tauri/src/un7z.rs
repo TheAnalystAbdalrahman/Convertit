@@ -2,12 +2,14 @@
 //!
 //! [`list`] checks every entry before anything is written, with the name rules of
 //! [`crate::unzip`]: one unsafe name refuses the whole archive. Password-protected
-//! archives, compression methods Convertit does not include, and archives whose decoder
-//! would need more than [`MEMORY_LIMIT_KB`] are refused up front too. Links and "anti"
+//! archives, compression methods Convertit does not include, archives whose decoder
+//! would need more than [`MEMORY_LIMIT_KB`], and archives that claim to decode to more
+//! than [`MAX_RATIO`] times what they hold are refused up front too. Links and "anti"
 //! entries (which tell an updater to delete a file) are left out, never created or acted
-//! on. [`extract`] then decodes the archive once, in order, so solid archives unpack in
-//! one pass, and writes each checked entry with the same writer as Zip archives. The
-//! decoder never gives an entry more than its declared size and checks every CRC.
+//! on, and are read past in chunks so cancel is heard. [`extract`] then decodes the
+//! archive once, in order, so solid archives unpack in one pass, and writes each checked
+//! entry with the same writer as Zip archives. The decoder never gives an entry more than
+//! its declared size and checks every CRC.
 
 // The extract job uses this in the next change.
 #![allow(dead_code)]
@@ -17,7 +19,9 @@ use std::io::{self, Read, Seek};
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
 
-use sevenz_rust2::{ArchiveEntry, ArchiveReader, EncoderMethod, EntryDecision, Error, Password};
+use sevenz_rust2::{
+    ArchiveEntry, ArchiveReader, Block, EncoderMethod, EntryDecision, Error, Password,
+};
 
 use crate::unzip::{
     Item, Listing, MAX_ENTRIES, PASSWORD, Stopped, Unpacker, check_cancel, claim, components,
@@ -27,6 +31,15 @@ use crate::unzip::{
 /// The most memory a decoder may ask for, in KiB: 1 GiB, more than any 7-Zip preset uses.
 const MEMORY_LIMIT_KB: usize = 1024 * 1024;
 const DAMAGED: &str = "This file is damaged or is not a 7z archive.";
+const DAMAGED_ARCHIVE: &str = "This archive is damaged, so it was not unpacked.";
+/// The most an archive may decode to per byte it holds. 7-Zip's best LZMA and LZMA2
+/// settings pack zeros about 7,050 to 1, so real archives stay below this, while one that
+/// claims more is refused before any of it is decoded.
+const MAX_RATIO: u64 = 10_000;
+/// Room for small archives, whose fixed costs make their ratio meaningless.
+const RATIO_SLACK: u64 = 1024 * 1024;
+/// How much of an entry that is left out is read at a time, checking for cancel between.
+const SKIP_CHUNK: usize = 64 * 1024;
 /// The coders Convertit decodes: no compression, LZMA, LZMA2 and Deflate, and the filters
 /// 7-Zip puts before them.
 const SUPPORTED: &[&[u8]] = &[
@@ -117,6 +130,7 @@ pub fn list<R: Read + Seek>(
             )));
         }
     }
+    check_ratio(&archive.blocks, archive.pack_sizes(), MAX_RATIO)?;
     let mut listing = Listing::default();
     let mut places = HashMap::new();
     for (index, entry) in archive.files.iter().enumerate() {
@@ -150,6 +164,47 @@ pub fn list<R: Read + Seek>(
     Ok(listing)
 }
 
+/// Refuses an archive that decodes to more than `max_ratio` times the bytes it holds.
+/// Each block counts with the largest stream any of its coders writes, so entries that are
+/// left out (links, anti entries) count too: they are decoded to be read past.
+fn check_ratio(blocks: &[Block], pack_sizes: &[u64], max_ratio: u64) -> Result<(), Stopped> {
+    let decoded = blocks
+        .iter()
+        .map(|block| {
+            block
+                .coders
+                .iter()
+                .map(|coder| block.get_unpack_size_for_coder(coder))
+                .max()
+                .unwrap_or(0)
+        })
+        .fold(0u64, u64::saturating_add);
+    let packed = pack_sizes
+        .iter()
+        .fold(0u64, |sum, size| sum.saturating_add(*size));
+    if decoded > packed.saturating_mul(max_ratio).saturating_add(RATIO_SLACK) {
+        return Err(failed(
+            "This archive claims to unpack to far more than it could hold, as damaged or \
+             harmful archives do, so it was not unpacked.",
+        ));
+    }
+    Ok(())
+}
+
+/// Reads an entry that is left out to its end, so its CRC is still checked, and stops as
+/// soon as `cancel` is set.
+fn skip(data: &mut dyn Read, buffer: &mut [u8], cancel: &AtomicBool) -> Result<(), Stopped> {
+    loop {
+        check_cancel(cancel)?;
+        match data.read(buffer) {
+            Ok(0) => return Ok(()),
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(_) => return Err(failed(DAMAGED_ARCHIVE)),
+        }
+    }
+}
+
 /// Unpacks `listing`'s items from `reader` into `target`, an empty folder, calling
 /// `progress` with the bytes written so far. On an error or cancel, what was written
 /// stays in `target` for the caller to remove.
@@ -177,6 +232,7 @@ pub fn extract<R: Read + Seek>(
     let count = reader.archive().files.len();
     let width = size_of::<ArchiveEntry>();
     let mut written = 0usize;
+    let mut skipped = vec![0; SKIP_CHUNK];
     let mut outcome = Ok(());
     let decoded = reader.for_each_entries_with_decision(|entry, data| {
         let offset = (entry as *const ArchiveEntry as usize).wrapping_sub(entries);
@@ -185,9 +241,16 @@ pub fn extract<R: Read + Seek>(
             outcome = Err(failed(DAMAGED));
             return Ok(EntryDecision::Stop);
         }
-        // Folders, links and anti entries are read past, so their CRCs are still checked.
+        // Folders, links and anti entries are read past here rather than by the decoder,
+        // so their CRCs are still checked and cancel is heard while they are read.
         let Some(item) = files.get(&index) else {
-            return Ok(EntryDecision::Continue);
+            return Ok(match skip(data, &mut skipped, cancel) {
+                Ok(()) => EntryDecision::Continue,
+                Err(stop) => {
+                    outcome = Err(stop);
+                    EntryDecision::Stop
+                }
+            });
         };
         match unpacker.file(item, data) {
             Ok(()) => {
@@ -202,13 +265,11 @@ pub fn extract<R: Read + Seek>(
     });
     outcome?;
     decoded.map_err(|error| match stopped(error) {
-        Stopped::Failed(message) if message == DAMAGED => {
-            failed("This archive is damaged, so it was not unpacked.")
-        }
+        Stopped::Failed(message) if message == DAMAGED => failed(DAMAGED_ARCHIVE),
         other => other,
     })?;
     if written != files.len() {
-        return Err(failed("This archive is damaged, so it was not unpacked."));
+        return Err(failed(DAMAGED_ARCHIVE));
     }
     Ok(())
 }
@@ -453,6 +514,52 @@ mod tests {
             matches!(&result, Err(Stopped::Failed(m)) if m.contains("damaged")),
             "{result:?}"
         );
+        fs::remove_dir_all(&target).unwrap();
+    }
+
+    /// Everything decoded counts towards the ratio, links read past included.
+    #[test]
+    fn refuses_archives_that_decode_to_far_more_than_they_hold() {
+        let zeros = vec![0u8; 4 * 1024 * 1024];
+        let mut link = file("link");
+        link.has_windows_attributes = true;
+        link.windows_attributes = UNIX_EXTENSION | (0o120_777 << 16);
+        let bytes = seven_z(vec![(link, Some(&zeros)), (file("a.txt"), Some(b"a"))]);
+        let reader = open(Cursor::new(&bytes[..])).unwrap();
+        let archive = reader.archive();
+        // Only one byte would be written, but 4 MiB would be decoded.
+        assert!(matches!(
+            check_ratio(&archive.blocks, archive.pack_sizes(), 10),
+            Err(Stopped::Failed(message)) if message.contains("far more than it could hold")
+        ));
+        assert_eq!(
+            check_ratio(&archive.blocks, archive.pack_sizes(), MAX_RATIO),
+            Ok(())
+        );
+        let listing = list(&reader, &AtomicBool::new(false)).unwrap();
+        assert_eq!((listing.total, listing.links), (1, 1));
+    }
+
+    /// Cancel is heard while an entry that is left out is read past.
+    #[test]
+    fn stops_on_cancel_while_reading_past_a_link() {
+        let payload = vec![7u8; 1024 * 1024];
+        let mut link = file("link");
+        link.has_windows_attributes = true;
+        link.windows_attributes = UNIX_EXTENSION | (0o120_777 << 16);
+        let bytes = seven_z(vec![(link, Some(&payload))]);
+        let mut reader = open(Cursor::new(&bytes[..])).unwrap();
+        let listing = list(&reader, &AtomicBool::new(false)).unwrap();
+        assert!(listing.items.is_empty());
+        let target = folder("cancel-skip");
+        let result = extract(
+            &mut reader,
+            &listing,
+            &target,
+            &AtomicBool::new(true),
+            &mut |_| {},
+        );
+        assert_eq!(result.unwrap_err(), Stopped::Cancelled);
         fs::remove_dir_all(&target).unwrap();
     }
 
