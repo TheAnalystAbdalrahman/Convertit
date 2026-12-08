@@ -3,7 +3,27 @@ import type { FileDetail } from '../convert/inspection';
 import type { Ending } from '../convert/job';
 import type { Row } from '../convert/queue';
 import { t } from '../testing/english';
-import { checkDrafts, lengthMs, parseTime, partStatus, type PartRow, splitBlocker, splitStatus } from './model';
+import { say } from '../i18n/i18n';
+import {
+  checkDrafts as check,
+  lengthMs,
+  parseTime,
+  partStatus,
+  type PartRow,
+  splitBlocker as blocker,
+  splitStatus,
+} from './model';
+
+/** The parts, or the problem written in English. */
+const checkDrafts = (...args: Parameters<typeof check>) => {
+  const checked = check(...args);
+  return Array.isArray(checked) ? checked : say(checked, t);
+};
+/** Why the file cannot be split, written in English. */
+const splitBlocker = (...args: Parameters<typeof blocker>) => {
+  const reason = blocker(...args);
+  return reason === null ? null : say(reason, t);
+};
 
 const song = (durationSeconds: number | null, tracks = 1): FileDetail => ({
   summary: {
@@ -79,7 +99,7 @@ const part = { startMs: 2_500, endMs: 4_500 };
 
 test('each part says how its cut is going, and where a fast cut really runs', () => {
   const status = (state: Row['state'], outcome: Row['outcome'] = null, cutAt: PartRow['cutAt'] = null) =>
-    partStatus({ part, label: '0:02.5 to 0:04.5', row: row(state, outcome), cutAt }, t);
+    partStatus({ part, label: { key: 'split.range', params: { start: '0:02.5', end: '0:04.5' } }, row: row(state, outcome), cutAt }, t);
   assert.equal(status({ stage: 'waiting' }), 'Waiting');
   assert.equal(status({ stage: 'starting', name: 'talk.mp4', fraction: null }), 'Reading…');
   assert.equal(status({ stage: 'converting', name: 'talk.mp4', fraction: null }), 'Cutting…');
@@ -113,7 +133,7 @@ test('each part says how its cut is going, and where a fast cut really runs', ()
 
 test("a PDF's pages say how their copy is going", () => {
   const pages = (state: Row['state'], outcome: Row['outcome'] = null) =>
-    partStatus({ part: null, label: 'Pages 2-3', row: row(state, outcome), cutAt: null }, t);
+    partStatus({ part: null, label: { key: 'preset.pages', params: { first: '2', last: '3' } }, row: row(state, outcome), cutAt: null }, t);
   assert.equal(pages({ stage: 'converting', name: 'a.pdf', fraction: null }), 'Copying the pages…');
   assert.equal(pages({ stage: 'validating', name: 'a.pdf', fraction: 1 }), 'Checking the new PDF…');
   const saved = {
@@ -124,15 +144,15 @@ test("a PDF's pages say how their copy is going", () => {
     ending: { kind: 'finished', name: 'a pages 2-3.pdf' },
   } as const;
   assert.equal(pages(saved, 'converted'), 'Saved a pages 2-3.pdf.');
-  const rows = [{ part: null, label: 'Page 1', cutAt: null, row: row({ stage: 'waiting' }) }];
-  assert.equal(splitStatus(rows, false), 'Copying 1 part: 0 done.');
+  const rows = [{ part: null, label: { key: 'preset.page', params: { first: '1' } } as const, cutAt: null, row: row({ stage: 'waiting' }) }];
+  assert.equal(splitStatus(rows, false, t), 'Copying 1 part: 0 done.');
 });
 
 test('the parts being cut read as one batch', () => {
   const rows = (...outcomes: Row['outcome'][]) =>
-    outcomes.map((outcome) => ({ part, label: '', cutAt: null, row: row({ stage: 'waiting' }, outcome) }));
-  assert.equal(splitStatus(rows(null), false), 'Cutting 1 part: 0 done.');
-  assert.equal(splitStatus(rows('converted', null, 'failed'), false), 'Cutting 3 parts: 2 done.');
-  assert.equal(splitStatus(rows('converted', 'converted'), true), 'Done: 2 saved.');
-  assert.equal(splitStatus(rows('converted', 'failed', 'cancelled'), true), 'Done: 1 saved, 1 failed, 1 cancelled.');
+    outcomes.map((outcome) => ({ part, label: { key: 'preset.page', params: { first: '1' } } as const, cutAt: null, row: row({ stage: 'waiting' }, outcome) }));
+  assert.equal(splitStatus(rows(null), false, t), 'Cutting 1 part: 0 done.');
+  assert.equal(splitStatus(rows('converted', null, 'failed'), false, t), 'Cutting 3 parts: 2 done.');
+  assert.equal(splitStatus(rows('converted', 'converted'), true, t), 'Done: 2 saved.');
+  assert.equal(splitStatus(rows('converted', 'failed', 'cancelled'), true, t), 'Done: 1 saved, 1 failed, 1 cancelled.');
 });

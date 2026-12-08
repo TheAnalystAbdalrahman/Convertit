@@ -4,11 +4,9 @@ import { describeDetail, trackLabel, type FileDetail } from '../convert/inspecti
 import { clock, type AudioPreset, type CutMode } from '../convert/job';
 import { applyEvent, type BatchEvent, isActive } from '../convert/queue';
 import {
-  ACCURATE_HINT,
-  ACCURATE_PRESETS,
+  accuratePresets,
   checkDrafts,
   type Draft,
-  FAST_HINT,
   lengthMs,
   MAX_PARTS,
   partStatus,
@@ -19,9 +17,10 @@ import {
 } from './model';
 import { checkRanges, everyPage, overlaps, partName, rangeLabel, readRanges } from './ranges';
 import { StatusLine } from '../StatusLine';
-import { say, useI18n } from '../i18n/i18n';
+import { type Message, say, useI18n } from '../i18n/i18n';
 
-function errorText(error: unknown, fallback: string) {
+/** Rust's own words for a failure, or `fallback` when it gave none. */
+function errorText(error: unknown, fallback: Message): string | Message {
   return typeof error === 'string' ? error : fallback;
 }
 
@@ -85,7 +84,8 @@ export function SplitPanel({
   const [batch, setBatch] = useState<Run | null>(null);
   const [cancelling, setCancelling] = useState(false);
   const [stopping, setStopping] = useState<ReadonlySet<number>>(new Set());
-  const [notice, setNotice] = useState('');
+  // Rust's words, or a message written in the language shown.
+  const [notice, setNotice] = useState<string | Message>('');
   const run = useRef(0);
   // The run whose start_split has not answered yet. A Cancel then waits for it, because
   // Rust claims the batch only when that call runs.
@@ -128,17 +128,19 @@ export function SplitPanel({
       : readRanges(typedRanges, pdf.pages)
     : null;
   const problem = ranges === null ? checked : ranges;
-  const reason = splitBlocker(detail, accurate) ?? (typeof problem === 'string' ? problem : null);
+  const reason = splitBlocker(detail, accurate) ?? (Array.isArray(problem) ? null : problem);
   const stem = (names[index] ?? '').replace(/\.[^.]*$/, '');
   // The files a PDF's ranges make, named as Rust names them.
   const preview =
     pdf && Array.isArray(ranges)
       ? (() => {
           const files = ranges.map((range) => partName(stem, range, pdf.pages));
-          const shown = files.length > 3 ? [...files.slice(0, 3), `${files.length - 3} more`] : files;
-          const list = shown.length === 1 ? shown[0] : `${shown.slice(0, -1).join(', ')} and ${shown.at(-1)}`;
-          const twice = overlaps(ranges, pdf.pages) ? ' Some pages are in more than one file.' : '';
-          return `Makes ${list}.${twice}`;
+          const shown = files.length > 3 ? [...files.slice(0, 3), t('split.more', { count: files.length - 3 })] : files;
+          const list =
+            shown.length === 1
+              ? shown[0]
+              : t('split.listLast', { rest: shown.slice(0, -1).join(t('split.listSeparator')), last: shown.at(-1)! });
+          return t(overlaps(ranges, pdf.pages) ? 'split.makesOverlapping' : 'split.makes', { list });
         })()
       : null;
 
@@ -180,7 +182,7 @@ export function SplitPanel({
   }
 
   async function start() {
-    if (running || generation === null || reason || typeof problem === 'string') return;
+    if (running || generation === null || reason || !Array.isArray(problem)) return;
     const current = ++run.current;
     const name = names[index];
     const waiting = (item: number) => ({ name, item, state: { stage: 'waiting' }, outcome: null }) as const;
@@ -192,7 +194,7 @@ export function SplitPanel({
             cutAt: null,
             row: waiting(item),
           }))
-        : (checked as Exclude<typeof checked, string>).map((part, item) => ({
+        : (checked as Extract<typeof checked, unknown[]>).map((part, item) => ({
             part,
             label: rangeText(part),
             cutAt: null,
@@ -239,7 +241,7 @@ export function SplitPanel({
     } catch (error) {
       if (current !== run.current) return;
       setBatch(null);
-      setNotice(errorText(error, 'The split could not start.'));
+      setNotice(errorText(error, { key: 'split.startFailed' }));
       return;
     } finally {
       // An older run answering late must not clear a newer run's pending start.
@@ -255,7 +257,7 @@ export function SplitPanel({
     } catch (error) {
       if (current !== run.current) return;
       setCancelling(false);
-      setNotice(errorText(error, 'The split could not be cancelled.'));
+      setNotice(errorText(error, { key: 'split.cancelFailed' }));
     }
   }
 
@@ -272,7 +274,7 @@ export function SplitPanel({
     try {
       await invoke<boolean>('cancel_batch_item', { job: batch.job, item });
     } catch (error) {
-      setNotice(errorText(error, 'The part could not be cancelled.'));
+      setNotice(errorText(error, { key: 'split.partCancelFailed' }));
     }
   }
 
@@ -282,7 +284,7 @@ export function SplitPanel({
     try {
       await invoke('show_batch_output', { job: batch.job, item });
     } catch (error) {
-      setNotice(errorText(error, 'The folder could not be opened.'));
+      setNotice(errorText(error, { key: 'convert.folderFailed' }));
     }
   }
 
@@ -290,16 +292,12 @@ export function SplitPanel({
 
   return (
     <section className="convert-panel split-panel" aria-labelledby={`${id}-title`}>
-      <h3 id={`${id}-title`}>Split</h3>
-      <p className="hint">
-        {pdf
-          ? 'Each range of pages is saved as a new PDF next to the original, named after its pages, such as report pages 1-3.pdf.'
-          : 'Each part is saved as a new file next to the original, named after its times, such as talk 1m05s-2m10s.mp4.'}
-      </p>
+      <h3 id={`${id}-title`}>{t('split.title')}</h3>
+      <p className="hint">{t(pdf ? 'split.aboutPdf' : 'split.aboutMedia')}</p>
       <div className="convert-fields">
         {names.length > 1 && (
           <label className="field">
-            <span>File to split</span>
+            <span>{t('split.fileToSplit')}</span>
             <select
               value={index}
               disabled={running}
@@ -327,16 +325,12 @@ export function SplitPanel({
         </p>
         {pdf && (
           <fieldset className="presets" disabled={running}>
-            <legend>Pages</legend>
+            <legend>{t('split.pages')}</legend>
             {[
-              { value: false, label: 'Page ranges', hint: 'Each range becomes its own PDF. Ranges may overlap.' },
-              {
-                value: true,
-                label: 'Every page',
-                hint: pdf.pages === 1 ? 'The one page becomes its own PDF.' : `Each of the ${pdf.pages.toLocaleString('en-US')} pages becomes its own PDF.`,
-              },
+              { value: false, label: t('split.pageRanges'), hint: t('split.pageRangesHint') },
+              { value: true, label: t('split.everyPage'), hint: t('split.everyPageHint', { count: pdf.pages }) },
             ].map((item) => (
-              <label key={item.label} className="preset">
+              <label key={String(item.value)} className="preset">
                 <input
                   type="radio"
                   name={`${id}-pages`}
@@ -356,7 +350,7 @@ export function SplitPanel({
         )}
         {pdf && !everyOne && (
           <label className="field">
-            <span>Ranges</span>
+            <span>{t('split.ranges')}</span>
             <input
               type="text"
               spellCheck={false}
@@ -374,18 +368,18 @@ export function SplitPanel({
         )}
         {pdf && (
           <p className="hint" id={`${id}-ranges-hint`}>
-            {`Type pages and ranges separated by commas, such as 1-3, 5 or 8- for page 8 to the end. This PDF has ${pdf.pages === 1 ? '1 page' : `${pdf.pages.toLocaleString('en-US')} pages`}.`}
+            {t('split.rangesHint', { count: pdf.pages })}
           </p>
         )}
         {pdf && preview && <p className="hint">{preview}</p>}
         {!pdf && (
           <fieldset className="presets" disabled={running}>
-            <legend>Cut</legend>
+            <legend>{t('split.cut')}</legend>
             {[
-              { value: false, label: 'Fast', hint: FAST_HINT },
-              { value: true, label: 'Accurate, audio only', hint: ACCURATE_HINT },
+              { value: false, label: t('split.fast'), hint: t('split.fastHint') },
+              { value: true, label: t('split.accurate'), hint: t('split.accurateHint') },
             ].map((item) => (
-              <label key={item.label} className="preset">
+              <label key={String(item.value)} className="preset">
                 <input
                   type="radio"
                   name={`${id}-cut`}
@@ -405,7 +399,7 @@ export function SplitPanel({
         )}
         {!pdf && accurate && (
           <label className="field">
-            <span>Format</span>
+            <span>{t('split.format')}</span>
             <select
               value={preset}
               disabled={running}
@@ -414,7 +408,7 @@ export function SplitPanel({
                 changed();
               }}
             >
-              {ACCURATE_PRESETS.map((item) => (
+              {accuratePresets(t).map((item) => (
                 <option key={item.value} value={item.value}>
                   {item.label}
                 </option>
@@ -424,7 +418,7 @@ export function SplitPanel({
         )}
         {!pdf && accurate && tracks.length > 1 && (
           <label className="field">
-            <span>Audio track</span>
+            <span>{t('convert.track')}</span>
             <select
               value={track ?? ''}
               disabled={running}
@@ -435,7 +429,7 @@ export function SplitPanel({
             >
               {tracks.map((item, i) => (
                 <option key={item.index} value={item.index}>
-                  {`Track ${i + 1}: ${trackLabel(item, t)}`}
+                  {t('convert.trackOption', { number: i + 1, track: trackLabel(item, t) })}
                 </option>
               ))}
             </select>
@@ -443,32 +437,32 @@ export function SplitPanel({
         )}
         {!pdf && (
           <fieldset className="split-parts" disabled={running}>
-            <legend>Parts</legend>
+            <legend>{t('split.parts')}</legend>
             <p className="hint">
-              {`Times are seconds, m:ss or h:mm:ss, such as 90, 1:05 or 1:05.5.${length === null ? '' : ` The file is ${clock(length)} long.`}`}
+              {length === null ? t('split.timesHint') : t('split.timesHintLength', { length: clock(length) })}
             </p>
             <ol ref={partList}>
               {fields.map((field, at) => (
                 <li key={field.key}>
-                  <span className="part-number">{`Part ${at + 1}`}</span>
+                  <span className="part-number">{t('split.part', { number: at + 1 })}</span>
                   <label className="field">
-                    <span>Start</span>
+                    <span>{t('split.start')}</span>
                     <input
                       type="text"
                       inputMode="decimal"
                       spellCheck={false}
-                      aria-label={`Part ${at + 1} start`}
+                      aria-label={t('split.partStart', { number: at + 1 })}
                       value={field.start}
                       onChange={(event) => edit(at, { start: event.target.value })}
                     />
                   </label>
                   <label className="field">
-                    <span>End</span>
+                    <span>{t('split.end')}</span>
                     <input
                       type="text"
                       inputMode="decimal"
                       spellCheck={false}
-                      aria-label={`Part ${at + 1} end`}
+                      aria-label={t('split.partEnd', { number: at + 1 })}
                       placeholder={length === null ? undefined : clock(length)}
                       value={field.end}
                       onChange={(event) => edit(at, { end: event.target.value })}
@@ -478,10 +472,10 @@ export function SplitPanel({
                     type="button"
                     className="btn btn-quiet"
                     disabled={fields.length === 1}
-                    aria-label={`Remove part ${at + 1}`}
+                    aria-label={t('split.removePart', { number: at + 1 })}
                     onClick={() => removePart(at)}
                   >
-                    Remove
+                    {t('split.remove')}
                   </button>
                 </li>
               ))}
@@ -493,7 +487,7 @@ export function SplitPanel({
               disabled={fields.length >= MAX_PARTS}
               onClick={addPart}
             >
-              Add part
+              {t('split.addPart')}
             </button>
           </fieldset>
         )}
@@ -502,7 +496,7 @@ export function SplitPanel({
       <div className="row">
         {running ? (
           <button type="button" className="btn" disabled={cancelling} onClick={cancelAll}>
-            {cancelling ? 'Cancelling…' : 'Cancel all'}
+            {t(cancelling ? 'convert.cancelling' : 'convert.cancelAll')}
           </button>
         ) : (
           <button
@@ -511,18 +505,18 @@ export function SplitPanel({
             disabled={!desktop || generation === null || reason !== null}
             onClick={() => void start()}
           >
-            Split
+            {t('split.split')}
           </button>
         )}
         {!running && reason && <p className="hint">{say(reason, t)}</p>}
       </div>
 
       {batch && (
-        <ol className="files split-results" aria-label={`Parts of ${batch.name}`}>
+        <ol className="files split-results" aria-label={t('split.partsOf', { name: batch.name })}>
           {batch.rows.map((partRow, at) => {
             const { row } = partRow;
-            const range = partRow.label;
-            const text = stopping.has(at) && isActive(row) ? 'Cancelling…' : partStatus(partRow, t);
+            const range = say(partRow.label, t);
+            const text = stopping.has(at) && isActive(row) ? t('convert.cancelling') : partStatus(partRow, t);
             return (
               <li key={at} className="queue-row" data-outcome={row.outcome ?? undefined}>
                 <span className="file-name">{range}</span>
@@ -532,20 +526,20 @@ export function SplitPanel({
                     type="button"
                     className="btn btn-quiet"
                     disabled={batch.job === null || stopping.has(at) || cancelling}
-                    aria-label={`Cancel part ${range}`}
+                    aria-label={t('split.cancelPart', { range })}
                     onClick={() => void cancelPart(at)}
                   >
-                    Cancel
+                    {t('convert.cancel')}
                   </button>
                 )}
                 {row.outcome === 'converted' && (
                   <button
                     type="button"
                     className="btn btn-quiet"
-                    aria-label={`Show part ${range} in folder`}
+                    aria-label={t('split.showPart', { range })}
                     onClick={() => void showOutput(at)}
                   >
-                    Show in folder
+                    {t('convert.showInFolder')}
                   </button>
                 )}
               </li>
@@ -553,15 +547,21 @@ export function SplitPanel({
           })}
         </ol>
       )}
-      <StatusLine className="job-status" text={batch ? splitStatus(batch.rows, batch.done) : ''} urgent={!running} />
+      <StatusLine className="job-status" text={batch ? splitStatus(batch.rows, batch.done, t) : ''} urgent={!running} />
       {/* Each part's ending is read out once, with where a fast cut really runs. */}
       <div role="log" className="visually-hidden">
         {batch?.ended.map((item) => (
-          <p key={item}>{`Part ${item + 1}, ${batch.rows[item].label}: ${partStatus(batch.rows[item], t)}`}</p>
+          <p key={item}>
+            {t('split.partEnded', {
+              number: item + 1,
+              range: say(batch.rows[item].label, t),
+              status: partStatus(batch.rows[item], t),
+            })}
+          </p>
         ))}
       </div>
       <p role="alert" className="warning" hidden={!notice}>
-        {notice}
+        {say(notice, t)}
       </p>
     </section>
   );

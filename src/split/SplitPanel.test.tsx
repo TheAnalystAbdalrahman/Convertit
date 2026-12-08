@@ -355,7 +355,7 @@ test('a PDF too long to split page by page says so', async () => {
   render({ names: ['big.pdf'], details: [{ pdf: { pages: 1001, repaired: false } }] });
   await settle();
   act(() => radio('Every page').click());
-  assert.equal(hint(), 'A PDF can be split into at most 1000 files at a time.');
+  assert.equal(hint(), 'A PDF can be split into at most 1,000 files at a time.');
   assert.isTrue(button('Split')!.disabled);
 });
 

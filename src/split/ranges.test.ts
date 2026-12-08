@@ -1,5 +1,15 @@
 import { assert, test } from 'vitest';
-import { everyPage, MAX_RANGES, overlaps, partName, rangeLabel, readRanges } from './ranges';
+import { everyPage, MAX_RANGES, overlaps, partName, rangeLabel as label, readRanges as read } from './ranges';
+import { say } from '../i18n/i18n';
+import { t } from '../testing/english';
+
+/** The ranges, or the problem written in English. */
+const readRanges = (text: string, pages: number) => {
+  const ranges = read(text, pages);
+  return Array.isArray(ranges) ? ranges : say(ranges, t);
+};
+/** A range's label, written in English. */
+const rangeLabel = (...args: Parameters<typeof label>) => say(label(...args), t);
 
 test('ranges are pages, ranges and open ranges separated by commas', () => {
   assert.deepEqual(readRanges(' 1-3, 5 ,8-', 9), [
@@ -30,7 +40,7 @@ test('ranges Rust would refuse are refused with its words', () => {
   assert.equal(readRanges('99999999999', 9), 'There is no page 4294967295: this PDF has 9 pages.');
   assert.equal(
     readRanges(Array.from({ length: MAX_RANGES + 1 }, () => '1').join(','), 9),
-    'A PDF can be split into at most 1000 files at a time.',
+    'A PDF can be split into at most 1,000 files at a time.',
   );
 });
 
