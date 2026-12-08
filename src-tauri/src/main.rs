@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod archive_name;
 mod inputs;
 
 use std::path::{Path, PathBuf};

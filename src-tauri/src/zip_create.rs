@@ -9,9 +9,15 @@
 //! 4 GB or more is stored as Zip64. Each entry's modification time is kept, in local time as
 //! zip tools expect.
 //!
+//! Every name must be one Windows can hold as written (no device names such as `CON`, no
+//! trailing dot or space), and no two names may be ones Windows treats as the same, so the
+//! zip unpacks on Windows to exactly what it lists (see [`crate::archive_name`]).
+//!
 //! Files are only read. A file opened for packing is checked to be the plain file that was
-//! planned, so a file swapped for a link since is refused, and one whose length changed is
-//! reported instead of being packed half-written.
+//! planned, at the place it was planned with every link resolved, so neither the file nor a
+//! folder above it swapped for a link since is followed; each folder is checked the same
+//! way before and after it is listed. A file whose length changed is reported instead of
+//! being packed half-written.
 
 // The zip job that uses this comes in the next step of #135.
 #![allow(dead_code)]
@@ -45,6 +51,9 @@ pub struct Entry {
     /// The planned length of a file, or `None` for a folder.
     pub len: Option<u64>,
     modified: Option<SystemTime>,
+    /// Where it really was when planned, every link in the path resolved. A file is read
+    /// only if the handle opened on it is still there.
+    place: PathBuf,
 }
 
 /// What an archive will hold.
@@ -74,7 +83,9 @@ pub fn plan(sources: &[PathBuf], cancel: &AtomicBool) -> Result<Plan, Stopped> {
     };
     for source in sources {
         let name = simple_name(source)?;
-        walk.add(source, name, 0)?;
+        let place = fs::canonicalize(source)
+            .map_err(|error| Stopped::Failed(format!("\"{name}\" could not be read: {error}.")))?;
+        walk.add(source, name, place, 0)?;
     }
     if walk.plan.entries.is_empty() {
         return Err(Stopped::Failed(
@@ -89,12 +100,19 @@ fn simple_name(path: &Path) -> Result<String, Stopped> {
     let name = path.file_name().ok_or_else(|| {
         Stopped::Failed("A chosen item has no name, such as a whole drive.".into())
     })?;
-    name.to_str().map(str::to_owned).ok_or_else(|| {
+    let name = name.to_str().ok_or_else(|| {
         Stopped::Failed(format!(
             "\"{}\" has a name that cannot be stored in a zip.",
             name.to_string_lossy()
         ))
-    })
+    })?;
+    crate::archive_name::check_part(name).map_err(|why| {
+        Stopped::Failed(format!(
+            "\"{name}\" {why}, so a zip holding it would not unpack on Windows. Rename it, \
+             then zip again."
+        ))
+    })?;
+    Ok(name.to_owned())
 }
 
 fn too_many() -> Stopped {
@@ -112,7 +130,13 @@ struct Walk<'a> {
 }
 
 impl Walk<'_> {
-    fn add(&mut self, path: &Path, name: String, depth: usize) -> Result<(), Stopped> {
+    fn add(
+        &mut self,
+        path: &Path,
+        name: String,
+        place: PathBuf,
+        depth: usize,
+    ) -> Result<(), Stopped> {
         if self.cancel.load(Ordering::SeqCst) {
             return Err(Stopped::Cancelled);
         }
@@ -135,7 +159,10 @@ impl Walk<'_> {
         // Windows treats names that differ only by case as the same, so an archive holding
         // both could not be unpacked there; nor could one holding a file and a folder of
         // the same name.
-        if !self.names.insert(name.trim_end_matches('/').to_lowercase()) {
+        if !self
+            .names
+            .insert(crate::archive_name::fold(name.trim_end_matches('/')))
+        {
             return Err(Stopped::Failed(format!(
                 "Two chosen items would both be stored as \"{}\". Choose only one of them.",
                 name.trim_end_matches('/')
@@ -152,6 +179,7 @@ impl Walk<'_> {
                 name,
                 len: Some(metadata.len()),
                 modified,
+                place,
             });
             return Ok(());
         }
@@ -165,7 +193,19 @@ impl Walk<'_> {
             name: name.clone(),
             len: None,
             modified,
+            place: place.clone(),
         });
+        // The folder listed must be the one planned, before and after: a folder above it
+        // swapped for a link would list another folder's names.
+        let moved = || {
+            Stopped::Failed(format!(
+                "\"{shown}\" moved, or a folder holding it was replaced by a link, while it was \
+                 being listed. Try again."
+            ))
+        };
+        if !folder_in_place(path, &place).map_err(unreadable)? {
+            return Err(moved());
+        }
         let mut children = Vec::new();
         for child in fs::read_dir(path).map_err(unreadable)? {
             if self.cancel.load(Ordering::SeqCst) {
@@ -177,10 +217,14 @@ impl Walk<'_> {
             }
             children.push(child.map_err(unreadable)?.path());
         }
+        if !folder_in_place(path, &place).map_err(unreadable)? {
+            return Err(moved());
+        }
         children.sort();
         for child in children {
-            let child_name = format!("{name}{}", simple_name(&child)?);
-            self.add(&child, child_name, depth + 1)?;
+            let simple = simple_name(&child)?;
+            let child_place = place.join(&simple);
+            self.add(&child, format!("{name}{simple}"), child_place, depth + 1)?;
         }
         Ok(())
     }
@@ -223,6 +267,60 @@ fn open(entry: &Entry) -> io::Result<File> {
     options.open(&entry.source)
 }
 
+/// Whether the open `file` is at `place`, every link resolved: so it was reached through no
+/// link put in its path since it was planned.
+#[cfg(windows)]
+fn in_place(file: &File, place: &Path) -> io::Result<bool> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_NAME_NORMALIZED, GetFinalPathNameByHandleW, VOLUME_NAME_DOS,
+    };
+    let mut buffer = vec![0u16; 512];
+    loop {
+        // SAFETY: `buffer` is writable for `buffer.len()` units and the handle is open.
+        let written = unsafe {
+            GetFinalPathNameByHandleW(
+                file.as_raw_handle(),
+                buffer.as_mut_ptr(),
+                buffer.len() as u32,
+                FILE_NAME_NORMALIZED | VOLUME_NAME_DOS,
+            )
+        } as usize;
+        if written == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if written < buffer.len() {
+            let found = String::from_utf16_lossy(&buffer[..written]);
+            let fold = crate::archive_name::fold;
+            return Ok(fold(&found) == fold(&place.to_string_lossy()));
+        }
+        // Too small: `written` is the size needed, including the terminating NUL.
+        buffer.resize(written + 1, 0);
+    }
+}
+
+#[cfg(not(windows))]
+fn in_place(_file: &File, _place: &Path) -> io::Result<bool> {
+    Ok(true)
+}
+
+/// Whether the folder at `path` is a plain folder, not a link, and at `place`.
+fn folder_in_place(path: &Path, place: &Path) -> io::Result<bool> {
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+        };
+        options.custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let folder = options.open(path)?;
+    let metadata = folder.metadata()?;
+    Ok(metadata.is_dir() && !is_link(&metadata) && in_place(&folder, place)?)
+}
+
 /// Packs `plan` into `out` and returns it once the archive is complete. `progress` hears
 /// the bytes of files packed so far. Setting `cancel` stops at the next chunk; `out` then
 /// holds an unfinished archive that the caller removes.
@@ -253,6 +351,12 @@ pub fn write<W: Write + Seek>(
         let unreadable =
             |error: io::Error| Stopped::Failed(format!("\"{shown}\" could not be read: {error}."));
         let file = open(entry).map_err(unreadable)?;
+        if !in_place(&file, &entry.place).map_err(unreadable)? {
+            return Err(Stopped::Failed(format!(
+                "\"{shown}\" moved, or a folder holding it was replaced by a link, before it was \
+                 zipped. Try again."
+            )));
+        }
         let metadata = file.metadata().map_err(unreadable)?;
         if is_link(&metadata) || !metadata.is_file() {
             return Err(Stopped::Failed(format!(
@@ -638,6 +742,81 @@ mod tests {
                     .into()
             )
         );
+        // Windows compares by upper case, so final and medial sigma are one name.
+        fs::write(dir.join("a").join("σ.txt"), "4").unwrap();
+        fs::write(dir.join("b").join("ς.txt"), "5").unwrap();
+        let error =
+            listed(&[dir.join("a").join("σ.txt"), dir.join("b").join("ς.txt")]).unwrap_err();
+        assert_eq!(
+            error,
+            Stopped::Failed(
+                "Two chosen items would both be stored as \"ς.txt\". Choose only one of them."
+                    .into()
+            )
+        );
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn names_windows_cannot_unpack_are_refused() {
+        let dir = folder("device-names");
+        // Only a verbatim path can make these names.
+        let verbatim = |name: &str| PathBuf::from(format!(r"\\?\{}", dir.join(name).display()));
+        for name in ["CON.txt", "report.txt.", "trailing "] {
+            fs::write(verbatim(name), "x").unwrap();
+            let Err(Stopped::Failed(message)) = listed(&[verbatim(name)]) else {
+                panic!("{name} was not refused");
+            };
+            assert!(message.contains("would not unpack on Windows"), "{message}");
+            fs::remove_file(verbatim(name)).unwrap();
+        }
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_folder_swapped_for_a_junction_after_planning_is_never_read() {
+        let dir = folder("swap");
+        let chosen = dir.join("chosen");
+        fs::create_dir_all(chosen.join("sub")).unwrap();
+        fs::write(chosen.join("sub").join("file.txt"), "planned").unwrap();
+        let outside = dir.join("outside");
+        fs::create_dir(&outside).unwrap();
+        fs::write(outside.join("file.txt"), "secret!").unwrap();
+        let plan = listed(std::slice::from_ref(&chosen)).unwrap();
+
+        // Same name and length, so only where it really is tells them apart.
+        fs::rename(chosen.join("sub"), dir.join("sub-before")).unwrap();
+        let made = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(chosen.join("sub"))
+            .arg(&outside)
+            .output()
+            .unwrap();
+        assert!(made.status.success(), "{made:?}");
+        let result = write(
+            &plan,
+            Cursor::new(Vec::new()),
+            &AtomicBool::new(false),
+            &mut |_| {},
+        );
+        let Err(Stopped::Failed(message)) = result else {
+            panic!("the swapped folder was read");
+        };
+        assert_eq!(
+            message,
+            "\"file.txt\" moved, or a folder holding it was replaced by a link, before it was zipped. Try again."
+        );
+        // A folder is checked the same way before and after it is listed.
+        let planned = plan
+            .entries
+            .iter()
+            .find(|entry| entry.name == "chosen/sub/")
+            .unwrap();
+        assert!(!folder_in_place(&chosen.join("sub"), &planned.place).unwrap());
+        assert!(folder_in_place(&chosen, &plan.entries[0].place).unwrap());
+        fs::remove_dir(chosen.join("sub")).unwrap();
         fs::remove_dir_all(&dir).unwrap();
     }
 
