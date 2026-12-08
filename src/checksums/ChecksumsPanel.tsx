@@ -1,5 +1,6 @@
 import { Channel, invoke } from '@tauri-apps/api/core';
 import { useId, useRef, useState } from 'react';
+import { type Message, say, useI18n } from '../i18n/i18n';
 import {
   type ChecksumPick,
   type ChecksumUpdate,
@@ -8,34 +9,34 @@ import {
   expectedHash,
   type FileRow,
   newRunId,
-  progressText,
-  summaryText,
+  progress,
+  summary,
 } from './model';
 
-function errorText(error: unknown, fallback: string) {
+/** Rust's own words, or `fallback` when the error is not text. */
+function errorText(error: unknown, fallback: Message): string | Message {
   return typeof error === 'string' ? error : fallback;
 }
-
-const files = (count: number) => `${count} file${count === 1 ? '' : 's'}`;
 
 /**
  * The Checksums tool: choose files, calculate their SHA-256 with progress and Stop, and
  * compare each with a pasted checksum. Files are only read; paths never leave Rust.
  */
 export function ChecksumsPanel({ desktop }: { desktop: boolean }) {
+  const { t } = useI18n();
   const expectedId = useId();
   const [rows, setRows] = useState<FileRow[]>([]);
   const [version, setVersion] = useState<number | null>(null);
   const [picking, setPicking] = useState(false);
-  const [pickStatus, setPickStatus] = useState('');
+  const [pickStatus, setPickStatus] = useState<string | Message>('');
   const [running, setRunning] = useState(false);
   const [cancelling, setCancelling] = useState(false);
   const [bytes, setBytes] = useState({ done: 0, total: 0 });
-  const [outcome, setOutcome] = useState('');
+  const [outcome, setOutcome] = useState<string | Message>('');
   // Only a run that reached every file gets the summary; a stopped or failed one keeps its outcome.
   const [completed, setCompleted] = useState(false);
   const [saving, setSaving] = useState(false);
-  const [saveStatus, setSaveStatus] = useState('');
+  const [saveStatus, setSaveStatus] = useState<string | Message>('');
   const [expectedText, setExpectedText] = useState('');
   const run = useRef(0);
   const expected = expectedHash(expectedText);
@@ -47,11 +48,11 @@ export function ChecksumsPanel({ desktop }: { desktop: boolean }) {
   async function chooseFiles(command: 'choose_checksum_files' | 'open_checksum_list') {
     if (picking || running || saving) return;
     setPicking(true);
-    setPickStatus('Waiting for the file dialog…');
+    setPickStatus({ key: 'checksums.waiting' });
     try {
       const pick = await invoke<ChecksumPick>(command);
       if (pick.kind === 'cancelled') {
-        setPickStatus(version === null ? 'Dialog cancelled. No files chosen.' : 'Dialog cancelled. Previous files kept.');
+        setPickStatus({ key: version === null ? 'checksums.noneChosen' : 'checksums.keptCancelled' });
         return;
       }
       const listed = pick.kind === 'listed' ? pick.expected : [];
@@ -60,16 +61,22 @@ export function ChecksumsPanel({ desktop }: { desktop: boolean }) {
       setOutcome('');
       setCompleted(false);
       setSaveStatus('');
+      const count = pick.names.length;
       if (pick.kind === 'listed') {
+        const listed: Message = { key: 'checksums.listed', params: { count } };
         const lines = pick.unreadableLines;
-        const skipped = lines ? ` ${lines} line${lines === 1 ? ' was' : 's were'} not understood and skipped.` : '';
-        setPickStatus(`The checksum file lists ${files(pick.names.length)}.${skipped}`);
+        const skipped: Message = { key: 'checksums.linesSkipped', params: { count: lines } };
+        setPickStatus(lines ? { key: 'checksums.listedSkipped', params: { listed, skipped } } : listed);
       } else {
-        setPickStatus(`${files(pick.names.length)} chosen.${pick.skipped ? ` ${pick.skipped}.` : ''}`);
+        setPickStatus(
+          pick.skipped
+            ? { key: 'checksums.chosenSkipped', params: { count, skipped: pick.skipped } }
+            : { key: 'checksums.chosen', params: { count } },
+        );
       }
     } catch (error) {
-      const kept = version === null ? '' : ' Previous files kept.';
-      setPickStatus(`${errorText(error, 'Could not choose files.')}${kept}`);
+      const failed = errorText(error, { key: 'checksums.chooseFailed' });
+      setPickStatus(version === null ? failed : { key: 'checksums.kept', params: { error: failed } });
     } finally {
       setPicking(false);
     }
@@ -82,7 +89,7 @@ export function ChecksumsPanel({ desktop }: { desktop: boolean }) {
     setRunning(true);
     setCancelling(false);
     setBytes({ done: 0, total: 0 });
-    setOutcome('Calculating…');
+    setOutcome({ key: 'checksums.calculating' });
     setCompleted(false);
     setSaveStatus('');
     let current: FileRow[] = rows.map((row) => ({ ...row, sha256: null, error: null }));
@@ -103,12 +110,12 @@ export function ChecksumsPanel({ desktop }: { desktop: boolean }) {
           setRows(current);
           break;
         case 'done':
-          setOutcome(summaryText(current, null));
+          setOutcome(summary(current, null));
           setCompleted(true);
           break;
         case 'cancelled': {
           const hashed = current.filter((row) => row.sha256).length;
-          setOutcome(`Stopped. ${files(hashed)} finished before you stopped.`);
+          setOutcome({ key: 'checksums.stopped', params: { count: hashed } });
           break;
         }
       }
@@ -116,7 +123,7 @@ export function ChecksumsPanel({ desktop }: { desktop: boolean }) {
     try {
       await invoke('compute_checksums', { version, run: id, channel });
     } catch (error) {
-      setOutcome(errorText(error, 'The checksums could not be calculated.'));
+      setOutcome(errorText(error, { key: 'checksums.calculateFailed' }));
     } finally {
       if (id === run.current) {
         setRunning(false);
@@ -129,16 +136,16 @@ export function ChecksumsPanel({ desktop }: { desktop: boolean }) {
   async function save() {
     if (version === null || running || picking || saving) return;
     setSaving(true);
-    setSaveStatus('Waiting for the file dialog…');
+    setSaveStatus({ key: 'checksums.waiting' });
     try {
       const saved = await invoke<ExportOutcome>('export_checksums', { version });
       setSaveStatus(
         saved.kind === 'cancelled'
-          ? 'Dialog cancelled. Nothing was saved.'
-          : `Saved the checksums of ${files(saved.count)} in ${saved.name}.`,
+          ? { key: 'checksums.saveCancelled' }
+          : { key: 'checksums.saved', params: { count: saved.count, name: saved.name } },
       );
     } catch (error) {
-      setSaveStatus(errorText(error, 'The checksum list could not be saved.'));
+      setSaveStatus(errorText(error, { key: 'checksums.saveFailed' }));
     } finally {
       setSaving(false);
     }
@@ -157,7 +164,7 @@ export function ChecksumsPanel({ desktop }: { desktop: boolean }) {
   return (
     <div className="checksums">
       <section className="panel" aria-labelledby="checksums-files-title" aria-busy={picking}>
-        <h3 id="checksums-files-title">Files to check</h3>
+        <h3 id="checksums-files-title">{t('checksums.filesTitle')}</h3>
         <div className="row">
           <button
             type="button"
@@ -165,7 +172,7 @@ export function ChecksumsPanel({ desktop }: { desktop: boolean }) {
             disabled={!desktop || picking || running || saving}
             onClick={() => void chooseFiles('choose_checksum_files')}
           >
-            {picking ? 'Choosing…' : 'Choose files'}
+            {t(picking ? 'checksums.choosing' : 'checksums.choose')}
           </button>
           <button
             type="button"
@@ -173,12 +180,12 @@ export function ChecksumsPanel({ desktop }: { desktop: boolean }) {
             disabled={!desktop || picking || running || saving}
             onClick={() => void chooseFiles('open_checksum_list')}
           >
-            Open checksum file
+            {t('checksums.openList')}
           </button>
-          <p role="status">{pickStatus}</p>
+          <p role="status">{say(pickStatus, t)}</p>
         </div>
         <label className="field checksum-expected">
-          <span>Expected SHA-256 (optional)</span>
+          <span>{t('checksums.expected')}</span>
           <input
             type="text"
             value={expectedText}
@@ -191,16 +198,12 @@ export function ChecksumsPanel({ desktop }: { desktop: boolean }) {
           />
         </label>
         <p id={expectedId} className="hint">
-          {fromList
-            ? 'Each file is compared with the checksum the checksum file lists for it.'
-            : invalidExpected
-            ? 'A SHA-256 checksum has 64 characters, using 0 to 9 and a to f.'
-            : 'Paste a checksum to compare each file with it. Case and spaces around it are ignored.'}
+          {t(fromList ? 'checksums.fromList' : invalidExpected ? 'checksums.invalid' : 'checksums.pasteHint')}
         </p>
       </section>
 
       <section className="panel" aria-labelledby="checksums-results-title" aria-busy={running}>
-        <h3 id="checksums-results-title">Checksums</h3>
+        <h3 id="checksums-results-title">{t('checksums.resultsTitle')}</h3>
         <div className="row">
           <button
             type="button"
@@ -208,11 +211,11 @@ export function ChecksumsPanel({ desktop }: { desktop: boolean }) {
             disabled={!desktop || version === null || running || picking || saving}
             onClick={() => void calculate()}
           >
-            {running ? 'Calculating…' : 'Calculate checksums'}
+            {t(running ? 'checksums.calculating' : 'checksums.calculate')}
           </button>
           {running && (
             <button type="button" className="btn btn-quiet" disabled={cancelling} onClick={() => void stop()}>
-              {cancelling ? 'Stopping…' : 'Stop'}
+              {t(cancelling ? 'checksums.stopping' : 'checksums.stop')}
             </button>
           )}
           {!running && rows.some((row) => row.sha256) && (
@@ -222,7 +225,7 @@ export function ChecksumsPanel({ desktop }: { desktop: boolean }) {
               disabled={!desktop || picking || saving}
               onClick={() => void save()}
             >
-              {saving ? 'Saving…' : 'Save checksum list'}
+              {t(saving ? 'checksums.saving' : 'checksums.save')}
             </button>
           )}
         </div>
@@ -231,15 +234,17 @@ export function ChecksumsPanel({ desktop }: { desktop: boolean }) {
             <progress
               max={bytes.total || 1}
               value={bytes.total ? Math.min(bytes.done, bytes.total) : undefined}
-              aria-label="Checksum progress"
+              aria-label={t('checksums.progressLabel')}
             />
-            <p className="hint">{bytes.total ? progressText(bytes.done, bytes.total) : 'Starting…'}</p>
+            <p className="hint">
+              {bytes.total ? say(progress(bytes.done, bytes.total), t) : t('checksums.starting')}
+            </p>
           </div>
         )}
-        <p role="status">{completed && !running ? summaryText(rows, expected) : outcome}</p>
-        <p role="status">{saveStatus}</p>
+        <p role="status">{say(completed && !running ? summary(rows, expected) : outcome, t)}</p>
+        <p role="status">{say(saveStatus, t)}</p>
         {rows.length > 0 ? (
-          <ol className="checksum-list" aria-label={`Checksums, ${files(rows.length)}`}>
+          <ol className="checksum-list" aria-label={t('checksums.list', { count: rows.length })}>
             {rows.map((row, index) => {
               const compared = comparison(row, expected);
               return (
@@ -248,7 +253,7 @@ export function ChecksumsPanel({ desktop }: { desktop: boolean }) {
                   {row.sha256 && <code className="checksum">{row.sha256}</code>}
                   {compared && (
                     <strong className="checksum-compared" data-result={compared}>
-                      {compared === 'match' ? 'Matches' : 'Does not match'}
+                      {t(compared === 'match' ? 'checksums.matches' : 'checksums.mismatches')}
                     </strong>
                   )}
                   {row.error && <span className="checksum-error">{row.error}</span>}
@@ -257,7 +262,7 @@ export function ChecksumsPanel({ desktop }: { desktop: boolean }) {
             })}
           </ol>
         ) : (
-          <p className="hint">Choose files to calculate their SHA-256 checksums. Files are only read, never changed.</p>
+          <p className="hint">{t('checksums.empty')}</p>
         )}
       </section>
     </div>

@@ -1,5 +1,10 @@
 import { assert, test } from 'vitest';
-import { comparison, expectedHash, newRunId, progressText, summaryText, type FileRow } from './model';
+import { say } from '../i18n/i18n';
+import { t } from '../testing/english';
+import { comparison, expectedHash, newRunId, progress, summary, type FileRow } from './model';
+
+const progressText = (done: number, total: number) => say(progress(done, total), t);
+const summaryText = (rows: FileRow[], expected: string | null) => say(summary(rows, expected), t);
 
 const ABC = 'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad';
 const row = (sha256: string | null, error: string | null = null, listed: string | null = null): FileRow => ({
