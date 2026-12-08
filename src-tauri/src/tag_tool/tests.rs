@@ -392,13 +392,29 @@ fn a_late_stop_for_another_save_never_undoes_or_makes_a_stop() {
     state.start(46).unwrap();
     assert!(state.stopped());
     state.finish();
-    // However many late ones come first.
-    for late in 1..=20 {
-        state.cancel(late);
+    // However many late ones follow it, for saves that ran or were refused.
+    let version = state.replace(Vec::new()).unwrap();
+    let late: Vec<u64> = (100..100 + 2 * EARLY_STOPS as u64).collect();
+    for &run in &late {
+        if run % 2 == 0 {
+            state.start(run).unwrap();
+            state.finish();
+        } else {
+            assert!(state.admit(version + 1, run, &[]).is_err());
+        }
     }
     state.cancel(47);
+    for &run in &late {
+        state.cancel(run);
+    }
     state.start(47).unwrap();
     assert!(state.stopped());
+    state.finish();
+    // A Stop kept for a save that is then refused is dropped with it.
+    state.cancel(48);
+    assert!(state.admit(version + 1, 48, &[]).is_err());
+    state.start(49).unwrap();
+    assert!(!state.stopped());
     state.finish();
 }
 

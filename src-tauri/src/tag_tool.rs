@@ -11,6 +11,7 @@
 //! so one a crash leaves is removed at the next launch. The source is held open, with no
 //! writer allowed, while it is copied. Closing the window stops a save and waits for it.
 
+use std::collections::VecDeque;
 use std::fs::{File, Metadata, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
@@ -62,11 +63,27 @@ struct Runs {
     active: u64,
     /// The running save was asked to stop. It stays asked until the save ends.
     stop: bool,
-    /// Saves the page asked to stop before they started, so a Stop sent with a slow start
-    /// still stops it. A late Stop for an earlier save only adds to them. Kept short.
+    /// Saves the page asked to stop before they were let in, so a Stop sent with a slow start
+    /// still stops it. Only saves not yet seen are kept: a late Stop never takes the place
+    /// of the one the page means. Kept short.
     early: Vec<u64>,
+    /// The latest saves let in or refused. A Stop for one of them is late, and ignored.
+    seen: VecDeque<u64>,
     /// The window asked to close: close it once the save has cleaned up.
     close_after: bool,
+}
+
+impl Runs {
+    /// Notes that save `run` was let in or refused, so a Stop for it from now on is late.
+    fn see(&mut self, run: u64) {
+        self.early.retain(|&early| early != run);
+        if !self.seen.contains(&run) {
+            if self.seen.len() == SEEN {
+                self.seen.pop_front();
+            }
+            self.seen.push_back(run);
+        }
+    }
 }
 
 impl TagState {
@@ -118,18 +135,23 @@ impl TagState {
             .runs
             .lock()
             .map_err(|_| "The copies could not be saved.")?;
-        let early = std::mem::take(&mut runs.early);
-        *runs = Runs {
-            active: run,
-            stop: early.contains(&run),
-            early: Vec::new(),
-            close_after: false,
-        };
+        runs.stop = runs.early.contains(&run);
+        runs.early.clear();
+        runs.active = run;
+        runs.close_after = false;
+        runs.see(run);
         Ok(())
     }
 
-    /// Asks save `run` to stop. A Stop for a save that has not started is kept for it; one
-    /// for any other save is ignored, so a late Stop never stops the next.
+    /// Notes that save `run` was refused, so a Stop for it from now on is late.
+    fn refused(&self, run: u64) {
+        if let Ok(mut runs) = self.runs.lock() {
+            runs.see(run);
+        }
+    }
+
+    /// Asks save `run` to stop. A Stop for a save not yet let in or refused is kept for it;
+    /// one for any other save is ignored, so a late Stop never stops the next.
     fn cancel(&self, run: u64) {
         let Ok(mut runs) = self.runs.lock() else {
             return;
@@ -139,7 +161,7 @@ impl TagState {
         }
         if runs.active == run {
             runs.stop = true;
-        } else if runs.active == 0 && !runs.early.contains(&run) {
+        } else if runs.active == 0 && !runs.seen.contains(&run) && !runs.early.contains(&run) {
             if runs.early.len() == EARLY_STOPS {
                 runs.early.remove(0);
             }
@@ -170,7 +192,11 @@ impl TagState {
     /// Ends the running save. Returns whether the window asked to close while it ran.
     fn finish(&self) -> bool {
         match self.runs.lock() {
-            Ok(mut runs) => std::mem::take(&mut *runs).close_after,
+            Ok(mut runs) => {
+                runs.active = 0;
+                runs.stop = false;
+                std::mem::take(&mut runs.close_after)
+            }
             Err(_) => true,
         }
     }
@@ -178,6 +204,19 @@ impl TagState {
     /// Admits save `run` of the files at `files` in selection `version`: their paths, and the
     /// guard that keeps another save and a new selection out until [`TagState::end`].
     fn admit(
+        &self,
+        version: u64,
+        run: u64,
+        files: &[usize],
+    ) -> Result<(Vec<(usize, PathBuf)>, Flag<'_>), String> {
+        let admitted = self.try_admit(version, run, files);
+        if admitted.is_err() {
+            self.refused(run);
+        }
+        admitted
+    }
+
+    fn try_admit(
         &self,
         version: u64,
         run: u64,
@@ -205,8 +244,11 @@ impl TagState {
     }
 }
 
-/// How many early Stops are kept.
+/// How many early Stops are kept. The page sends one, for its one save waiting to start.
 const EARLY_STOPS: usize = 8;
+
+/// How many saves let in or refused are remembered, to tell a late Stop.
+const SEEN: usize = 256;
 
 /// Where a copy's temporary file is recorded before it stops deleting itself, so one that a
 /// crash leaves behind is removed at the next launch.
