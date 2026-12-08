@@ -37,6 +37,7 @@
             "allow-choose-duplicate-folders",
             "allow-scan-duplicates",
             "allow-cancel-duplicates",
+            "allow-recycle-duplicates",
             "allow-inspect-inputs",
             "allow-retry-conversion",
             "allow-conversion-limits",

@@ -22,6 +22,7 @@ use tauri_plugin_dialog::DialogExt;
 
 use crate::checksum::{self, HashError, claim};
 use crate::inputs;
+use crate::recycle::{self, RecycleError};
 
 const MAIN_WINDOW: &str = "main";
 pub const MAX_FOLDERS: usize = 20;
@@ -134,6 +135,17 @@ pub struct DuplicateState {
     running: AtomicBool,
     /// The page's ID of the scan to stop; a Stop sent before the scan starts still counts.
     cancel_run: AtomicU64,
+    /// The groups the last finished scan found, for [`recycle_duplicates`].
+    results: Mutex<Option<Results>>,
+}
+
+/// What a finished scan found, kept in Rust with full paths.
+struct Results {
+    /// The page's ID of the scan.
+    run: u64,
+    groups: Vec<Group>,
+    /// Which files of each group were moved to the Recycle Bin since.
+    gone: Vec<Vec<bool>>,
 }
 
 impl DuplicateState {
@@ -147,7 +159,15 @@ impl DuplicateState {
         }
         let version = chosen.1.wrapping_add(1);
         *chosen = (folders, version);
+        self.keep_results(None);
         Ok(version)
+    }
+
+    /// Replaces the results kept from the last scan.
+    fn keep_results(&self, results: Option<Results>) {
+        if let Ok(mut kept) = self.results.lock() {
+            *kept = results;
+        }
     }
 
     /// Whether the page asked to stop `run`. Zero is never a run.
@@ -655,8 +675,13 @@ fn view(roots: &[PathBuf], group: &Group) -> GroupView {
     }
 }
 
-/// Lists and compares `roots`, reporting to `send`, and ends with Done or Cancelled.
-fn scan(roots: &[PathBuf], cancelled: &dyn Fn() -> bool, send: &mut dyn FnMut(ScanUpdate)) {
+/// Lists and compares `roots`, reporting to `send`, and ends with Done or Cancelled. Returns
+/// the groups sent with Done.
+fn scan(
+    roots: &[PathBuf],
+    cancelled: &dyn Fn() -> bool,
+    send: &mut dyn FnMut(ScanUpdate),
+) -> Option<Vec<Group>> {
     let mut skipped = Skipped::default();
     let found = list(
         roots,
@@ -665,13 +690,14 @@ fn scan(roots: &[PathBuf], cancelled: &dyn Fn() -> bool, send: &mut dyn FnMut(Sc
         &mut skipped,
     );
     let groups = found.and_then(|found| compare(found, cancelled, send, &mut skipped));
-    send(match groups {
+    send(match &groups {
         Some(groups) => ScanUpdate::Done {
             groups: groups.iter().map(|group| view(roots, group)).collect(),
             skipped,
         },
         None => ScanUpdate::Cancelled,
     });
+    groups
 }
 
 /// The folder dialog's result.
@@ -771,9 +797,20 @@ pub async fn scan_duplicates(
             let running = claim(&state.running).ok_or(RUNNING)?;
             (chosen.0.clone(), running)
         };
-        scan(&folders, &|| state.stopped(run), &mut |update| {
+        state.keep_results(None);
+        let groups = scan(&folders, &|| state.stopped(run), &mut |update| {
             let _ = channel.send(update);
         });
+        state.keep_results(groups.map(|groups| {
+            Results {
+                run,
+                gone: groups
+                    .iter()
+                    .map(|group| vec![false; group.files.len()])
+                    .collect(),
+                groups,
+            }
+        }));
         Ok(())
     })
     .await
@@ -785,6 +822,141 @@ pub async fn scan_duplicates(
 #[tauri::command]
 pub fn cancel_duplicates(run: u64, state: tauri::State<'_, DuplicateState>) {
     state.cancel_run.store(run, Ordering::Release);
+}
+
+/// A file of the last scan's results, by its place in them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Deserialize)]
+pub struct Chosen {
+    group: usize,
+    file: usize,
+}
+
+/// What happened to one chosen file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Moved {
+    /// Moved to the Recycle Bin.
+    Recycled,
+    /// Left in place: it changed, moved or was marked as a system file or only online
+    /// since the scan, so it may no longer be a copy.
+    Changed,
+    /// Left in place: none of the copies kept is as it was at the scan any more.
+    NoCopyLeft,
+    /// Left in place: Windows would have deleted it permanently.
+    NoRecycleBin,
+    /// Left in place: it could not be moved.
+    Failed,
+}
+
+/// Whether `file` is still the file the scan read: on a local drive below no link,
+/// neither a system file nor only online, nor in such a folder, and with the size and date
+/// it had.
+fn as_scanned(file: &Found) -> bool {
+    checksum::still_local(&file.path).is_ok() && left_out(&file.path).is_none() && unchanged(file)
+}
+
+/// Moves the `chosen` files of `results` away with `move_away`, keeping at least one copy
+/// of each group: a request that would leave a group with none is refused whole, before
+/// anything moves. A chosen file is moved only while one of its group's kept copies is
+/// still as it was at the scan. Answers in the order of `chosen`.
+fn recycle_chosen(
+    results: &mut Results,
+    chosen: &[Chosen],
+    move_away: &mut dyn FnMut(&Path) -> Result<(), RecycleError>,
+) -> Result<Vec<Moved>, &'static str> {
+    let mut seen = HashSet::new();
+    for pick in chosen {
+        let gone = results
+            .gone
+            .get(pick.group)
+            .and_then(|group| group.get(pick.file))
+            .ok_or("These results are out of date. Scan again.")?;
+        if *gone || !seen.insert(*pick) {
+            return Err("These results are out of date. Scan again.");
+        }
+    }
+    // The copies of each group concerned that stay where they are.
+    let mut kept: HashMap<usize, Vec<usize>> = HashMap::new();
+    for pick in chosen {
+        kept.entry(pick.group).or_insert_with(|| {
+            (0..results.groups[pick.group].files.len())
+                .filter(|&file| {
+                    !results.gone[pick.group][file]
+                        && !seen.contains(&Chosen {
+                            group: pick.group,
+                            file,
+                        })
+                })
+                .collect()
+        });
+    }
+    if kept.values().any(Vec::is_empty) {
+        return Err("Keep at least one copy in each group.");
+    }
+    // Checked once per group, before its first chosen file is moved.
+    let mut copy_kept: HashMap<usize, bool> = HashMap::new();
+    let mut moved = Vec::with_capacity(chosen.len());
+    for pick in chosen {
+        let intact = *copy_kept.entry(pick.group).or_insert_with(|| {
+            kept[&pick.group]
+                .iter()
+                .any(|&file| as_scanned(&results.groups[pick.group].files[file]))
+        });
+        let file = &results.groups[pick.group].files[pick.file];
+        moved.push(if !intact {
+            Moved::NoCopyLeft
+        } else if !as_scanned(file) {
+            Moved::Changed
+        } else {
+            match move_away(&file.path) {
+                Ok(()) => {
+                    results.gone[pick.group][pick.file] = true;
+                    Moved::Recycled
+                }
+                Err(RecycleError::NoRecycleBin) => Moved::NoRecycleBin,
+                Err(RecycleError::Failed) => Moved::Failed,
+            }
+        });
+    }
+    Ok(moved)
+}
+
+/// Moves the `files` chosen from the results of scan `run` to the Recycle Bin, never
+/// deleting any permanently, and keeping at least one copy of each group. Answers for each
+/// file, in order.
+#[tauri::command]
+pub async fn recycle_duplicates(
+    window: tauri::WebviewWindow,
+    run: u64,
+    files: Vec<Chosen>,
+) -> Result<Vec<Moved>, String> {
+    if window.label() != MAIN_WINDOW {
+        return Err("Duplicates are only available in the main window.".into());
+    }
+    let app = window.app_handle().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<DuplicateState>();
+        // Claimed as a scan is, so no scan or new choice of folders overlaps the moves.
+        let _running = {
+            let _chosen = state
+                .folders
+                .lock()
+                .map_err(|_| "The folders could not be read.")?;
+            claim(&state.running).ok_or(RUNNING)?
+        };
+        let mut kept = state
+            .results
+            .lock()
+            .map_err(|_| "The results could not be read.")?;
+        let results = kept
+            .as_mut()
+            .filter(|results| results.run == run)
+            .ok_or("These results are out of date. Scan again.")?;
+        recycle_chosen(results, &files, &mut |path| recycle::to_recycle_bin(path))
+    })
+    .await
+    .map_err(|_| "The copies could not be moved.".to_string())?
+    .map_err(str::to_string)
 }
 
 #[cfg(all(test, windows))]
@@ -1548,5 +1720,152 @@ mod tests {
             .is_none()
         );
         assert_eq!(skipped.system, 0);
+    }
+
+    /// The results of scanning `root`, as a finished scan keeps them.
+    fn results_of(root: &Path) -> Results {
+        let groups = scan(
+            std::slice::from_ref(&root.to_path_buf()),
+            &|| false,
+            &mut |_| {},
+        )
+        .unwrap();
+        Results {
+            run: 1,
+            gone: groups
+                .iter()
+                .map(|group| vec![false; group.files.len()])
+                .collect(),
+            groups,
+        }
+    }
+
+    /// Stands in for the Recycle Bin: moves each file into `bin`, so tests leave the real
+    /// one alone.
+    fn into(bin: &Path) -> impl FnMut(&Path) -> Result<(), RecycleError> + '_ {
+        fs::create_dir_all(bin).unwrap();
+        move |path| {
+            fs::rename(path, bin.join(path.file_name().unwrap())).map_err(|_| RecycleError::Failed)
+        }
+    }
+
+    fn pick(group: usize, file: usize) -> Chosen {
+        Chosen { group, file }
+    }
+
+    #[test]
+    fn chosen_copies_are_moved_and_one_is_always_kept() {
+        let tmp = TempDir::new("recycle");
+        let bin = TempDir::new("recycle-bin");
+        let a = tmp.file("a.txt", "hello");
+        let b = tmp.file("b.txt", "hello");
+        let c = tmp.file("c.txt", "hello");
+        let mut results = results_of(&tmp.0);
+        let mut move_away = into(&bin.0);
+        // Every copy of a group: refused whole, nothing moved.
+        assert_eq!(
+            recycle_chosen(
+                &mut results,
+                &[pick(0, 0), pick(0, 1), pick(0, 2)],
+                &mut move_away
+            ),
+            Err("Keep at least one copy in each group.")
+        );
+        assert!(a.exists() && b.exists() && c.exists());
+        assert_eq!(
+            recycle_chosen(&mut results, &[pick(0, 1), pick(0, 2)], &mut move_away),
+            Ok(vec![Moved::Recycled, Moved::Recycled])
+        );
+        assert!(a.exists() && !b.exists() && !c.exists());
+        assert_eq!(fs::read_to_string(bin.0.join("b.txt")).unwrap(), "hello");
+        // The one left is kept, and a file already moved can't be asked for again.
+        assert_eq!(
+            recycle_chosen(&mut results, &[pick(0, 0)], &mut move_away),
+            Err("Keep at least one copy in each group.")
+        );
+        assert_eq!(
+            recycle_chosen(&mut results, &[pick(0, 1)], &mut move_away),
+            Err("These results are out of date. Scan again.")
+        );
+        assert!(a.exists());
+    }
+
+    #[test]
+    fn a_request_out_of_range_or_twice_for_one_file_is_refused() {
+        let tmp = TempDir::new("recycle-range");
+        let bin = TempDir::new("recycle-range-bin");
+        tmp.file("a.txt", "hello");
+        tmp.file("b.txt", "hello");
+        tmp.file("c.txt", "hello");
+        let mut results = results_of(&tmp.0);
+        let mut move_away = into(&bin.0);
+        for chosen in [
+            vec![pick(1, 0)],
+            vec![pick(0, 3)],
+            vec![pick(0, 1), pick(0, 1)],
+        ] {
+            assert_eq!(
+                recycle_chosen(&mut results, &chosen, &mut move_away),
+                Err("These results are out of date. Scan again.")
+            );
+        }
+        assert_eq!(fs::read_dir(&bin.0).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn a_copy_changed_since_the_scan_is_left_in_place() {
+        let tmp = TempDir::new("recycle-changed");
+        let bin = TempDir::new("recycle-changed-bin");
+        tmp.file("a.txt", "hello");
+        let b = tmp.file("b.txt", "hello");
+        let mut results = results_of(&tmp.0);
+        fs::write(&b, "hello, changed").unwrap();
+        assert_eq!(
+            recycle_chosen(&mut results, &[pick(0, 1)], &mut into(&bin.0)),
+            Ok(vec![Moved::Changed])
+        );
+        assert!(b.exists());
+        // Marked as a system file since: left in place too.
+        fs::write(&b, "hello").unwrap();
+        let mut results = results_of(&tmp.0);
+        set_attributes(&b, SYSTEM);
+        assert_eq!(
+            recycle_chosen(&mut results, &[pick(0, 1)], &mut into(&bin.0)),
+            Ok(vec![Moved::Changed])
+        );
+        assert!(b.exists());
+    }
+
+    #[test]
+    fn nothing_is_moved_when_no_kept_copy_is_as_it_was() {
+        let tmp = TempDir::new("recycle-keeper");
+        let bin = TempDir::new("recycle-keeper-bin");
+        let a = tmp.file("a.txt", "hello");
+        let b = tmp.file("b.txt", "hello");
+        let mut results = results_of(&tmp.0);
+        fs::write(&a, "hello, changed").unwrap();
+        assert_eq!(
+            recycle_chosen(&mut results, &[pick(0, 1)], &mut into(&bin.0)),
+            Ok(vec![Moved::NoCopyLeft])
+        );
+        assert!(b.exists());
+    }
+
+    #[test]
+    fn a_copy_that_cannot_go_to_the_recycle_bin_stays_and_may_be_asked_for_again() {
+        let tmp = TempDir::new("recycle-refused");
+        let a = tmp.file("a.txt", "hello");
+        let b = tmp.file("b.txt", "hello");
+        let mut results = results_of(&tmp.0);
+        for refusal in [RecycleError::NoRecycleBin, RecycleError::Failed] {
+            let moved = recycle_chosen(&mut results, &[pick(0, 1)], &mut |_| Err(refusal));
+            let expected = match refusal {
+                RecycleError::NoRecycleBin => Moved::NoRecycleBin,
+                RecycleError::Failed => Moved::Failed,
+            };
+            assert_eq!(moved, Ok(vec![expected]));
+        }
+        assert!(a.exists() && b.exists());
+        assert_eq!(results.gone, [[false, false]]);
     }
 }
