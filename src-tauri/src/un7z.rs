@@ -91,8 +91,15 @@ fn stopped(error: Error) -> Stopped {
 
 /// Opens an archive and reads its list of entries, or says why it cannot be read.
 pub fn open<R: Read + Seek>(reader: R) -> Result<ArchiveReader<R>, Stopped> {
-    ArchiveReader::new_with_memory_limit(reader, Password::empty(), MEMORY_LIMIT_KB)
-        .map_err(stopped)
+    let mut reader =
+        ArchiveReader::new_with_memory_limit(reader, Password::empty(), MEMORY_LIMIT_KB)
+            .map_err(stopped)?;
+    // The reader would otherwise decode LZMA2 on one thread per processor, and that decoder
+    // reads everything up to the next dictionary reset into memory before giving any of it
+    // out: one solid block, of whatever size its chunks expand to. On one thread it streams,
+    // with only the dictionary, which MEMORY_LIMIT_KB bounds, held.
+    reader.set_thread_count(1);
+    Ok(reader)
 }
 
 /// Whether an entry is a link: a Windows reparse point, or a Unix symbolic link.
@@ -567,6 +574,41 @@ mod tests {
         );
         let listing = list(&reader, bytes.len() as u64, &AtomicBool::new(false)).unwrap();
         assert_eq!((listing.total, listing.links), (1, 1));
+    }
+
+    /// LZMA2 is decoded as a stream, not a solid block at a time: megabytes of the block are
+    /// written before damage near its end is reached. Decoding on several threads would
+    /// read the whole block, which has no dictionary reset after its first chunk, into
+    /// memory first, and fail before writing anything.
+    #[test]
+    fn decodes_lzma2_as_a_stream() {
+        let mut seed = 1u32;
+        let text: Vec<u8> = (0..4 * 1024 * 1024)
+            .map(|_| {
+                seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+                b"abcdefgh"[(seed >> 24) as usize % 8]
+            })
+            .collect();
+        let mut bytes = seven_z(vec![(file("a.txt"), Some(&text))]);
+        let packed = open(Cursor::new(&bytes[..]))
+            .unwrap()
+            .archive()
+            .pack_sizes()[0];
+        bytes[32 + packed as usize - 100] ^= 0x55;
+        let mut reader = open(Cursor::new(&bytes[..])).unwrap();
+        let listing = list(&reader, bytes.len() as u64, &AtomicBool::new(false)).unwrap();
+        let target = folder("stream");
+        let mut done = 0;
+        let result = extract(
+            &mut reader,
+            &listing,
+            &target,
+            &AtomicBool::new(false),
+            &mut |now| done = now,
+        );
+        assert!(result.is_err());
+        assert!(done >= 2 * 1024 * 1024, "{done}");
+        fs::remove_dir_all(&target).unwrap();
     }
 
     /// Cancel is heard while an entry that is left out is read past.
