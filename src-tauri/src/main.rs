@@ -43,6 +43,7 @@ mod recycle;
 mod rename_apply;
 mod rename_preview;
 mod rename_session;
+mod tag_tool;
 
 const MAIN_WINDOW: &str = "main";
 const BUSY: &str = "Wait until the file dialog is closed and earlier files have been checked.";
@@ -1444,12 +1445,17 @@ fn watch_input_drops(
 fn on_window_event(window: &tauri::Window, event: &WindowEvent) {
     if let WindowEvent::CloseRequested { api, .. } = event
         && window.label() == MAIN_WINDOW
-        && window.state::<convert_job::ActiveJob>().cancel_for_close()
     {
-        // Closing now would leave FFmpeg running and its temporary file behind. The job is
-        // cancelled, and its worker closes the window once it has cleaned up.
-        api.prevent_close();
-        return;
+        // Both are asked, so a conversion and a save of tagged copies running together
+        // both stop.
+        let converting = window.state::<convert_job::ActiveJob>().cancel_for_close();
+        let tagging = window.state::<tag_tool::TagState>().stop_for_close();
+        if converting || tagging {
+            // Closing now would leave FFmpeg running and temporary files behind. Each is
+            // stopped, and its worker closes the window once it has cleaned up.
+            api.prevent_close();
+            return;
+        }
     }
     let WindowEvent::DragDrop(drag) = event else {
         return;
@@ -1751,6 +1757,7 @@ fn main() -> Result<(), tauri::Error> {
         .manage(rename_session::RenameSelection::default())
         .manage(checksum::ChecksumState::default())
         .manage(duplicates::DuplicateState::default())
+        .manage(tag_tool::TagState::default())
         .manage(media_inspect::EngineCache::default())
         .manage(pdf_engine::PdfEngineCache::default())
         .manage(convert_job::ActiveJob::default())
@@ -1789,6 +1796,10 @@ fn main() -> Result<(), tauri::Error> {
             duplicates::scan_duplicates,
             duplicates::cancel_duplicates,
             duplicates::recycle_duplicates,
+            tag_tool::choose_tag_files,
+            tag_tool::choose_cover_image,
+            tag_tool::save_tagged_copies,
+            tag_tool::cancel_tagging,
             inspect_inputs,
             start_merge,
             retry_conversion,
