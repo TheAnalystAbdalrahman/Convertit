@@ -19,9 +19,6 @@
 //! way before and after it is listed. A file whose length changed is reported instead of
 //! being packed half-written.
 
-// The zip job that uses this comes in the next step of #135.
-#![allow(dead_code)]
-
 use std::collections::HashSet;
 use std::ffi::OsString;
 use std::fs::{self, File, Metadata};
