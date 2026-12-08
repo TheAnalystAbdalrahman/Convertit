@@ -16,8 +16,10 @@ use tauri::ipc::Channel;
 use tauri_plugin_dialog::DialogExt;
 
 use crate::checksum::claim;
+use crate::convert_job::JobEnd;
 use crate::inputs::{self, Skipped};
 use crate::job_store::Partial;
+use crate::output_file::ReservedOutput;
 use crate::{ConvertEvent, LastOutput, MAIN_WINDOW, convert_job, job_history, zip_job};
 
 /// The most files and folders one zip may be made from, as chosen; folders count once.
@@ -27,8 +29,60 @@ pub const MAX_ITEMS: usize = 1000;
 #[derive(Default)]
 pub struct ZipState {
     /// The chosen files and folders, and their version, bumped whenever they change.
-    chosen: Mutex<(Vec<PathBuf>, u64)>,
+    chosen: Mutex<(Vec<Chosen>, u64)>,
     picking: AtomicBool,
+}
+
+/// One chosen file or folder, and which it was when it was checked, so the choice is shown
+/// without looking at the disk again.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Chosen {
+    path: PathBuf,
+    folder: bool,
+}
+
+impl ZipState {
+    /// Adds `kept` to the choice, or replaces the choice with it when `add` is false, and
+    /// returns the choice as the page shows it and its new version. A pick that kept
+    /// nothing leaves the choice as it was, under the same version.
+    fn pick(&self, kept: Vec<Chosen>, add: bool) -> Result<(Vec<ZipItem>, u64), String> {
+        let mut chosen = self
+            .chosen
+            .lock()
+            .map_err(|_| "The choice could not be updated.")?;
+        if !kept.is_empty() {
+            let items = combine(&chosen.0, kept, add)?;
+            let version = chosen.1.wrapping_add(1);
+            *chosen = (items, version);
+        }
+        Ok((view(&chosen.0), chosen.1))
+    }
+
+    /// Empties the choice and returns its new version.
+    fn clear(&self) -> Result<u64, String> {
+        let mut chosen = self
+            .chosen
+            .lock()
+            .map_err(|_| "The choice could not be updated.")?;
+        let version = chosen.1.wrapping_add(1);
+        *chosen = (Vec::new(), version);
+        Ok(version)
+    }
+
+    /// The chosen paths, if the choice is still version `version` and holds something.
+    fn sources(&self, version: u64) -> Result<Vec<PathBuf>, String> {
+        let chosen = self
+            .chosen
+            .lock()
+            .map_err(|_| "The choice could not be read.")?;
+        if chosen.1 != version {
+            return Err("The chosen files and folders changed. Zip them again.".into());
+        }
+        if chosen.0.is_empty() {
+            return Err("Choose files or folders to zip first.".into());
+        }
+        Ok(chosen.0.iter().map(|item| item.path.clone()).collect())
+    }
 }
 
 /// One chosen file or folder, as the page shows it.
@@ -59,21 +113,35 @@ pub enum ZipPick {
 }
 
 /// Keeps the picked `paths` that are on a local drive and reached through no link: plain
-/// files when `folders` is false, plain folders when it is true.
-fn local(paths: &[PathBuf], folders: bool) -> Result<(Vec<PathBuf>, Skipped), String> {
+/// files when `folders` is false, plain folders, not whole drives, when it is true. At most
+/// [`inputs::MAX_OFFERED_ITEMS`] are looked at.
+fn local(paths: &[PathBuf], folders: bool) -> Result<(Vec<Chosen>, Skipped), String> {
+    inputs::check_offered_count(paths.len())?;
+    let chosen = |path: PathBuf| Chosen {
+        path,
+        folder: folders,
+    };
     if !folders {
         let accepted = inputs::classify_any_file(paths)?;
-        return Ok((accepted.paths, accepted.skipped));
+        return Ok((
+            accepted.paths.into_iter().map(chosen).collect(),
+            accepted.skipped,
+        ));
     }
-    let mut kept = Vec::new();
+    let mut kept: Vec<Chosen> = Vec::new();
     let mut skipped = Skipped::default();
     for path in paths {
+        // A whole drive cannot be zipped as one item: it has no name.
+        if path.file_name().is_none() {
+            skipped.folders += 1;
+            continue;
+        }
         // A folder is a skipped item to this check, which only accepts files.
         let checked = inputs::classify_any_file(std::slice::from_ref(path))?;
         let left = checked.skipped;
         if left.folders == 1 {
-            if !kept.contains(path) {
-                kept.push(path.clone());
+            if !kept.iter().any(|item| &item.path == path) {
+                kept.push(chosen(path.clone()));
             }
         } else {
             skipped.links += left.links;
@@ -88,11 +156,11 @@ fn local(paths: &[PathBuf], folders: bool) -> Result<(Vec<PathBuf>, Skipped), St
 
 /// The choice after `picked` is added to `chosen`, or replaces it when `add` is false.
 /// An item chosen again keeps its first place.
-fn combine(chosen: &[PathBuf], picked: Vec<PathBuf>, add: bool) -> Result<Vec<PathBuf>, String> {
+fn combine(chosen: &[Chosen], picked: Vec<Chosen>, add: bool) -> Result<Vec<Chosen>, String> {
     let mut items = if add { chosen.to_vec() } else { Vec::new() };
-    for path in picked {
-        if !items.contains(&path) {
-            items.push(path);
+    for item in picked {
+        if !items.iter().any(|kept| kept.path == item.path) {
+            items.push(item);
         }
     }
     if items.len() > MAX_ITEMS {
@@ -104,16 +172,18 @@ fn combine(chosen: &[PathBuf], picked: Vec<PathBuf>, add: bool) -> Result<Vec<Pa
     Ok(items)
 }
 
-fn view(items: &[PathBuf]) -> Vec<ZipItem> {
+/// The choice as the page sees it: names and kinds, never paths, and nothing read from disk.
+fn view(items: &[Chosen]) -> Vec<ZipItem> {
     items
         .iter()
-        .map(|path| ZipItem {
-            name: path
+        .map(|item| ZipItem {
+            name: item
+                .path
                 .file_name()
-                .unwrap_or(path.as_os_str())
+                .unwrap_or_default()
                 .to_string_lossy()
                 .into_owned(),
-            folder: path.is_dir(),
+            folder: item.folder,
         })
         .collect()
 }
@@ -144,6 +214,10 @@ pub async fn choose_zip_items(
                 .blocking_pick_files()
         }
         .filter(|picked| !picked.is_empty())?;
+        // Counted before any is looked at, as the other tools' pickers do.
+        if let Err(message) = inputs::check_offered_count(picked.len()) {
+            return Some(Err(message.to_string()));
+        }
         let mut offered = Vec::with_capacity(picked.len());
         let mut not_local = 0;
         for item in picked {
@@ -163,15 +237,9 @@ pub async fn choose_zip_items(
         None => return Ok(ZipPick::Cancelled),
         Some(result) => result?,
     };
-    let mut chosen = state
-        .chosen
-        .lock()
-        .map_err(|_| "The choice could not be updated.")?;
-    let items = combine(&chosen.0, kept, add)?;
-    let version = chosen.1.wrapping_add(1);
-    *chosen = (items, version);
+    let (items, version) = state.pick(kept, add)?;
     Ok(ZipPick::Chosen {
-        items: view(&chosen.0),
+        items,
         skipped: skipped.summary(),
         version,
     })
@@ -186,13 +254,7 @@ pub fn clear_zip_items(
     if window.label() != MAIN_WINDOW {
         return Err("Zip is only available in the main window.".into());
     }
-    let mut chosen = state
-        .chosen
-        .lock()
-        .map_err(|_| "The choice could not be updated.")?;
-    let version = chosen.1.wrapping_add(1);
-    *chosen = (Vec::new(), version);
-    Ok(version)
+    state.clear()
 }
 
 /// Zips the items of version `version` into a new file next to the first. Returns the
@@ -209,19 +271,7 @@ pub fn start_zip(
     if window.label() != MAIN_WINDOW {
         return Err("Zip is only available in the main window.".into());
     }
-    let sources = {
-        let chosen = state
-            .chosen
-            .lock()
-            .map_err(|_| "The choice could not be read.")?;
-        if chosen.1 != version {
-            return Err("The chosen files and folders changed. Zip them again.".into());
-        }
-        chosen.0.clone()
-    };
-    if sources.is_empty() {
-        return Err("Choose files or folders to zip first.".into());
-    }
+    let sources = state.sources(version)?;
     let slot = jobs.begin(1)?;
     let id = slot.id;
     std::thread::Builder::new()
@@ -229,37 +279,19 @@ pub fn start_zip(
         .spawn(move || {
             let app = window.app_handle().clone();
             let history = app.state::<job_history::JobHistory>();
-            let mut recorded = None;
-            let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                zip_job::run(
-                    &sources,
-                    &slot.cancel[0],
-                    &mut |reserved| {
-                        let partial = Partial::reserved(reserved);
-                        history.with(|store| store.record_loose(partial.clone()))?;
-                        recorded = Some(partial);
-                        Ok(())
-                    },
-                    &mut |update| {
+            let end = run_recorded(
+                &|partial| history.with(|store| store.record_loose(partial.clone())),
+                // Left recorded if this fails: the next launch finds the file gone.
+                &|partial| {
+                    let _ = history.with(|store| store.forget_loose(partial));
+                },
+                |reserved| {
+                    zip_job::run(&sources, &slot.cancel[0], reserved, &mut |update| {
                         let _ = channel.send(ConvertEvent::Update(update));
-                    },
-                )
-            }));
-            let end = run.unwrap_or_else(|_| convert_job::JobEnd::Failed {
-                message: "Zipping stopped unexpectedly.".into(),
-                cleaned: false,
-            });
-            // Published or removed: nothing is left for the next launch to remove.
-            let settled = match &end {
-                convert_job::JobEnd::Finished { .. } => true,
-                convert_job::JobEnd::Cancelled { cleaned }
-                | convert_job::JobEnd::Failed { cleaned, .. }
-                | convert_job::JobEnd::Skipped { cleaned, .. } => *cleaned,
-            };
-            if let Some(partial) = recorded.filter(|_| settled) {
-                let _ = history.with(|store| store.forget_loose(&partial));
-            }
-            if let convert_job::JobEnd::Finished { output, .. } = &end
+                    })
+                },
+            );
+            if let JobEnd::Finished { output, .. } = &end
                 && let Ok(mut last) = app.state::<LastOutput>().0.lock()
             {
                 *last = Some((id, output.clone()));
@@ -275,17 +307,59 @@ pub fn start_zip(
         .map_err(|_| "Zipping could not be started.".to_string())
 }
 
+/// Runs `job`, recording its temporary output with `record` once `job` reserves it, and
+/// forgetting it with `forget` once it is published or removed. One left behind, or a job
+/// that panicked, stays recorded so the next launch removes it.
+fn run_recorded(
+    record: &dyn Fn(&Partial) -> Result<(), String>,
+    forget: &dyn Fn(&Partial),
+    job: impl FnOnce(&mut dyn FnMut(&ReservedOutput) -> Result<(), String>) -> JobEnd,
+) -> JobEnd {
+    let mut recorded = None;
+    let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        job(&mut |reserved| {
+            let partial = Partial::reserved(reserved);
+            record(&partial)?;
+            recorded = Some(partial);
+            Ok(())
+        })
+    }));
+    let end = run.unwrap_or_else(|_| JobEnd::Failed {
+        message: "Zipping stopped unexpectedly.".into(),
+        cleaned: false,
+    });
+    // Published or removed: nothing is left for the next launch to remove.
+    let settled = match &end {
+        JobEnd::Finished { .. } => true,
+        JobEnd::Cancelled { cleaned }
+        | JobEnd::Failed { cleaned, .. }
+        | JobEnd::Skipped { cleaned, .. } => *cleaned,
+    };
+    if let Some(partial) = recorded.filter(|_| settled) {
+        forget(&partial);
+    }
+    end
+}
+
 #[cfg(all(test, windows))]
 mod tests {
     use super::*;
     use crate::pdf_info::test_pdf::TempDir;
+    use std::cell::RefCell;
     use std::fs;
+
+    fn chosen_file(path: PathBuf) -> Chosen {
+        Chosen {
+            path,
+            folder: false,
+        }
+    }
 
     #[test]
     fn only_local_plain_files_or_folders_are_kept() {
         let dir = TempDir::new("zip-session");
         let folder = dir.0.join("photos");
-        fs::create_dir(&folder).unwrap();
+        fs::create_dir_all(folder.join("sub")).unwrap();
         let file = dir.0.join("notes.txt");
         fs::write(&file, "x").unwrap();
         let made = std::process::Command::new("cmd")
@@ -295,21 +369,33 @@ mod tests {
             .output()
             .unwrap();
         assert!(made.status.success(), "{made:?}");
-        let through_link = dir.0.join("door");
+        let door = dir.0.join("door");
+        let through_door = door.join("sub");
+        let chosen_folder = Chosen {
+            path: folder.clone(),
+            folder: true,
+        };
 
+        // The link itself, a folder reached through it, and a whole drive are left out.
         let (kept, skipped) = local(
-            &[folder.clone(), through_link.clone(), folder.clone()],
+            &[
+                folder.clone(),
+                door.clone(),
+                through_door,
+                PathBuf::from(r"C:\"),
+                folder.clone(),
+            ],
             true,
         )
         .unwrap();
-        assert_eq!(kept, std::slice::from_ref(&folder));
+        assert_eq!(kept, std::slice::from_ref(&chosen_folder));
         assert_eq!(
             skipped.summary().as_deref(),
-            Some("1 item skipped: 1 linked item")
+            Some("3 items skipped: 1 folder, 2 linked items")
         );
 
         let (kept, skipped) = local(&[file.clone(), folder.clone()], false).unwrap();
-        assert_eq!(kept, std::slice::from_ref(&file));
+        assert_eq!(kept, [chosen_file(file.clone())]);
         assert_eq!(
             skipped.summary().as_deref(),
             Some("1 item skipped: 1 folder")
@@ -321,12 +407,17 @@ mod tests {
             skipped.summary().as_deref(),
             Some("1 item skipped: 1 unsupported file")
         );
-        fs::remove_dir(&through_link).unwrap();
+
+        // More than the dialog may offer is refused before any is looked at, folders too.
+        let many = vec![folder.clone(); inputs::MAX_OFFERED_ITEMS + 1];
+        assert_eq!(local(&many, true).unwrap_err(), inputs::TOO_MANY_ITEMS);
+        assert_eq!(local(&many, false).unwrap_err(), inputs::TOO_MANY_ITEMS);
+        fs::remove_dir(&door).unwrap();
     }
 
     #[test]
     fn picks_add_to_or_replace_the_choice() {
-        let path = |name: &str| PathBuf::from(format!("C:\\items\\{name}"));
+        let path = |name: &str| chosen_file(PathBuf::from(format!("C:\\items\\{name}")));
         let chosen = vec![path("a"), path("b")];
         assert_eq!(
             combine(&chosen, vec![path("b"), path("c")], true).unwrap(),
@@ -337,7 +428,7 @@ mod tests {
             [path("c")]
         );
 
-        let many: Vec<PathBuf> = (0..MAX_ITEMS).map(|i| path(&i.to_string())).collect();
+        let many: Vec<Chosen> = (0..MAX_ITEMS).map(|i| path(&i.to_string())).collect();
         assert_eq!(
             combine(&many, vec![path("0")], true).unwrap().len(),
             MAX_ITEMS
@@ -349,13 +440,18 @@ mod tests {
         );
     }
 
+    /// The page sees names and kinds as they were when checked: nothing is read from disk,
+    /// so these need not exist.
     #[test]
     fn the_page_sees_names_and_kinds_only() {
-        let dir = TempDir::new("zip-session");
-        fs::create_dir(dir.0.join("photos")).unwrap();
-        fs::write(dir.0.join("notes.txt"), "x").unwrap();
         let pick = ZipPick::Chosen {
-            items: view(&[dir.0.join("photos"), dir.0.join("notes.txt")]),
+            items: view(&[
+                Chosen {
+                    path: PathBuf::from(r"C:\nowhere\photos"),
+                    folder: true,
+                },
+                chosen_file(PathBuf::from(r"C:\nowhere\notes.txt")),
+            ]),
             skipped: None,
             version: 3,
         };
@@ -371,5 +467,104 @@ mod tests {
                 "version": 3,
             })
         );
+    }
+
+    #[test]
+    fn the_choice_changes_only_by_picks_that_keep_something_and_by_clearing() {
+        let state = ZipState::default();
+        let a = chosen_file(PathBuf::from(r"C:\items\a.txt"));
+        let b = chosen_file(PathBuf::from(r"C:\items\b.txt"));
+        assert_eq!(
+            state.sources(0).unwrap_err(),
+            "Choose files or folders to zip first."
+        );
+
+        let (items, first) = state.pick(vec![a.clone()], false).unwrap();
+        assert_eq!((items.len(), first), (1, 1));
+        assert_eq!(state.sources(first).unwrap(), std::slice::from_ref(&a.path));
+
+        // A pick that kept nothing leaves the choice and its version, even when replacing.
+        let (items, same) = state.pick(Vec::new(), false).unwrap();
+        assert_eq!((items.len(), same), (1, first));
+
+        let (items, second) = state.pick(vec![b.clone()], true).unwrap();
+        assert_eq!((items.len(), second), (2, 2));
+        assert_eq!(
+            state.sources(first).unwrap_err(),
+            "The chosen files and folders changed. Zip them again."
+        );
+        assert_eq!(state.sources(second).unwrap(), [a.path, b.path]);
+
+        let cleared = state.clear().unwrap();
+        assert_eq!(cleared, 3);
+        assert_eq!(
+            state.sources(second).unwrap_err(),
+            "The chosen files and folders changed. Zip them again."
+        );
+        assert_eq!(
+            state.sources(cleared).unwrap_err(),
+            "Choose files or folders to zip first."
+        );
+    }
+
+    /// A temporary output is forgotten once published or removed, and stays recorded for
+    /// the next launch when it may be left behind, including after a panic.
+    #[test]
+    fn a_temporary_zip_stays_recorded_until_it_is_gone() {
+        let dir = TempDir::new("zip-session");
+        let log = RefCell::new(Vec::new());
+        let record = |_: &Partial| -> Result<(), String> {
+            log.borrow_mut().push("record");
+            Ok(())
+        };
+        let forget = |_: &Partial| log.borrow_mut().push("forget");
+        let ending = |end: fn() -> JobEnd| {
+            log.borrow_mut().clear();
+            let ended = run_recorded(&record, &forget, |reserved| {
+                let output = ReservedOutput::create(&dir.0).unwrap();
+                reserved(&output).unwrap();
+                end()
+            });
+            (ended, log.borrow().clone())
+        };
+
+        let (_, calls) = ending(|| JobEnd::Cancelled { cleaned: true });
+        assert_eq!(calls, ["record", "forget"]);
+        let (_, calls) = ending(|| JobEnd::Failed {
+            message: "x".into(),
+            cleaned: false,
+        });
+        assert_eq!(calls, ["record"]);
+        let (ended, calls) = ending(|| panic!("the job panicked"));
+        assert_eq!(
+            ended,
+            JobEnd::Failed {
+                message: "Zipping stopped unexpectedly.".into(),
+                cleaned: false,
+            }
+        );
+        assert_eq!(calls, ["record"]);
+
+        // A recording that fails stops the job before it writes, and nothing is forgotten.
+        log.borrow_mut().clear();
+        let refused = |_: &Partial| -> Result<(), String> { Err("no room".into()) };
+        let ended = run_recorded(&refused, &forget, |reserved| {
+            let output = ReservedOutput::create(&dir.0).unwrap();
+            match reserved(&output) {
+                Ok(()) => JobEnd::Cancelled { cleaned: true },
+                Err(message) => JobEnd::Failed {
+                    message,
+                    cleaned: true,
+                },
+            }
+        });
+        assert_eq!(
+            ended,
+            JobEnd::Failed {
+                message: "no room".into(),
+                cleaned: true,
+            }
+        );
+        assert!(log.borrow().is_empty());
     }
 }
