@@ -5,18 +5,22 @@
 //! of a chosen cover, and names files by their place in the selection and a cover by its
 //! number. An edit is made in a copy, written under a temporary name beside its source and
 //! published as `<name> tagged.<extension>` once its tags read back; the source is never
-//! changed. A cover is read and checked once per save, so every file gets the same image.
+//! changed. A cover is read and checked once, when it is chosen; that image is the one its
+//! preview shows and the one set in every file.
 //!
 //! A copy's temporary file is recorded in the job history before it stops deleting itself,
 //! so one a crash leaves is removed at the next launch. The source is held open, with no
 //! writer allowed, while it is copied. Closing the window stops a save and waits for it.
+//!
+//! Covers are shown on the page as small PNG previews made here, as `data:` URLs. One is
+//! made at a time, and a request a newer one replaced is dropped before it is made.
 
 use std::collections::HashSet;
 use std::fs::{File, Metadata, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Mutex, PoisonError};
 
 use tauri::Manager;
 use tauri::ipc::Channel;
@@ -28,7 +32,7 @@ use crate::convert_job::{self, JobEnd};
 use crate::job_history::JobHistory;
 use crate::job_store::Partial;
 use crate::output_file::{PublishError, ReservedOutput, drive_full};
-use crate::{free_space, inputs, media_split};
+use crate::{free_space, image_convert, inputs, media_split};
 
 const MAIN_WINDOW: &str = "main";
 const RUNNING: &str = "Tagged copies are being saved. Stop them or wait until they finish.";
@@ -40,15 +44,24 @@ const LABEL: &str = "tagged";
 /// How much of a file is copied between asks whether to stop.
 const CHUNK: usize = 1 << 20;
 const IN_USE: &str = "Another program is writing to this file. Try again once it has finished.";
+/// A preview dropped because a newer one was asked for.
+const REPLACED: &str = "A newer preview was asked for.";
+/// The longest side of a cover's preview, in pixels.
+const PREVIEW_SIDE: u32 = 192;
 
 /// Files and a cover chosen for Tags. Separate from the other tools' selections.
 #[derive(Default)]
 pub struct TagState {
     /// The paths and their version, bumped whenever they change.
     selection: Mutex<(Vec<PathBuf>, u64)>,
-    /// The chosen cover image and its number. The page names it by that number.
-    cover: Mutex<Option<(u64, PathBuf)>>,
+    /// The chosen cover image, as it was read and checked, and its number. The page names it
+    /// by that number.
+    cover: Mutex<Option<(u64, CoverImage)>>,
     covers: AtomicU64,
+    /// Held while a preview is made, so one is made at a time. It guards no data.
+    previewing: Mutex<()>,
+    /// The latest preview of a chosen file's cover asked for.
+    previews_asked: AtomicU64,
     picking: AtomicBool,
     /// Set, and read, only while `selection` is locked, so a new choice of files never
     /// overlaps a save of the old one.
@@ -97,28 +110,57 @@ impl TagState {
         Ok(version)
     }
 
-    /// Remembers `path` as the chosen cover and returns the number the page names it by.
-    fn choose_cover(&self, path: PathBuf) -> Result<u64, String> {
+    /// Remembers `image` as the chosen cover and returns the number the page names it by.
+    fn choose_cover(&self, image: CoverImage) -> Result<u64, String> {
         let mut cover = self
             .cover
             .lock()
             .map_err(|_| "The cover could not be chosen.")?;
         let id = self.covers.fetch_add(1, Ordering::Relaxed) + 1;
-        *cover = Some((id, path));
+        *cover = Some((id, image));
         Ok(id)
     }
 
-    /// Reads and checks the cover the page names as `id`, which must be the latest chosen.
+    /// The cover the page names as `id`, which must be the latest chosen, as it was when chosen:
+    /// a file changed since is not read again.
     fn load_cover(&self, id: u64) -> Result<CoverImage, String> {
-        let path = match &*self
+        match &*self
             .cover
             .lock()
             .map_err(|_| "The cover could not be read.")?
         {
-            Some((chosen, path)) if *chosen == id => path.clone(),
-            _ => return Err("Choose the cover image again.".into()),
-        };
-        write::load_cover(&path).map_err(|error| error.message().to_owned())
+            Some((chosen, image)) if *chosen == id => Ok(image.clone()),
+            _ => Err("Choose the cover image again.".into()),
+        }
+    }
+
+    /// Runs `make` once no other preview is being made.
+    fn one_preview_at_a_time<T>(&self, make: impl FnOnce() -> T) -> T {
+        let _turn = self
+            .previewing
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        make()
+    }
+
+    /// Asks for a preview of a chosen file's cover, replacing any asked for before.
+    fn ask_preview(&self) -> u64 {
+        self.previews_asked.fetch_add(1, Ordering::AcqRel) + 1
+    }
+
+    /// Runs `make` for the preview asked for as `asked`, once no other preview is being made,
+    /// unless a newer one was asked for by then: then it is dropped without being made.
+    fn latest_preview<T>(
+        &self,
+        asked: u64,
+        make: impl FnOnce() -> Result<T, String>,
+    ) -> Result<T, String> {
+        self.one_preview_at_a_time(|| {
+            if self.previews_asked.load(Ordering::Acquire) != asked {
+                return Err(REPLACED.into());
+            }
+            make()
+        })
     }
 
     /// Marks save `run` as running, stopped already if the page asked before it started.
@@ -320,6 +362,8 @@ pub enum CoverPick {
         width: u32,
         height: u32,
         bytes: usize,
+        /// A small PNG of it, as a `data:` URL.
+        preview: Option<String>,
     },
     Cancelled,
 }
@@ -475,14 +519,116 @@ pub async fn choose_cover_image(
         Some(result) => result?,
     };
     let name = inputs::display_names(std::slice::from_ref(&path)).remove(0);
-    let id = state.choose_cover(path)?;
+    let bytes = image.bytes().len();
+    let (width, height) = (image.width(), image.height());
+    let app = window.app_handle().clone();
+    let (image, preview) = tauri::async_runtime::spawn_blocking(move || {
+        let preview = app
+            .state::<TagState>()
+            .one_preview_at_a_time(|| preview(image.bytes()));
+        (image, preview)
+    })
+    .await
+    .map_err(|_| "The cover image could not be chosen.".to_string())?;
+    // The image read and checked now is the one shown and the one saved.
+    let id = state.choose_cover(image)?;
     Ok(CoverPick::Chosen {
         id,
         name,
-        width: image.width(),
-        height: image.height(),
-        bytes: image.bytes().len(),
+        width,
+        height,
+        bytes,
+        preview,
     })
+}
+
+/// A small PNG of the cover the chosen file at `index` shows, as a `data:` URL, or `None` when
+/// it has none, or none that can be shown. `version` must be the selection's.
+#[tauri::command]
+pub async fn cover_preview(
+    window: tauri::WebviewWindow,
+    version: u64,
+    index: usize,
+) -> Result<Option<String>, String> {
+    if window.label() != MAIN_WINDOW {
+        return Err("Tags are only available in the main window.".into());
+    }
+    let app = window.app_handle().clone();
+    let asked = app.state::<TagState>().ask_preview();
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<TagState>();
+        state.latest_preview(asked, || {
+            let path = {
+                let selection = state
+                    .selection
+                    .lock()
+                    .map_err(|_| "The selection could not be read.")?;
+                match selection.0.get(index) {
+                    Some(path) if selection.1 == version => path.clone(),
+                    _ => return Err("The chosen files changed. Choose them again.".to_string()),
+                }
+            };
+            let cover =
+                audio_tags::read_cover(&path).map_err(|error| error.message().to_owned())?;
+            Ok(cover.and_then(|bytes| preview(&bytes)))
+        })
+    })
+    .await
+    .map_err(|_| "The cover could not be shown.".to_string())?
+}
+
+/// `image`, a JPEG, PNG or WebP file, as a PNG at most [`PREVIEW_SIDE`] pixels on its longer
+/// side, shown as it is turned, with its colour profile, in a `data:` URL. `None` for an image
+/// that cannot be decoded within the converter's limits.
+fn preview(image: &[u8]) -> Option<String> {
+    preview_png(image).map(|png| format!("data:image/png;base64,{}", base64(&png)))
+}
+
+fn preview_png(image: &[u8]) -> Option<Vec<u8>> {
+    use image::ImageEncoder;
+    let decoded = image_convert::decode(image).ok()?;
+    let image = decoded.image;
+    // Made smaller to fit, never larger.
+    let small = if image.width() > PREVIEW_SIDE || image.height() > PREVIEW_SIDE {
+        image.thumbnail(PREVIEW_SIDE, PREVIEW_SIDE)
+    } else {
+        image
+    };
+    // Grey stays grey, so a grey profile still fits it; the decoder keeps only a profile
+    // that fits the pixels.
+    let small = if small.color().has_color() {
+        image::DynamicImage::ImageRgba8(small.into_rgba8())
+    } else {
+        image::DynamicImage::ImageLumaA8(small.into_luma_alpha8())
+    };
+    let mut png = Vec::new();
+    let mut encoder = image::codecs::png::PngEncoder::new(&mut png);
+    if let Some(icc) = decoded.icc {
+        // The pixels are still in the profile's colour space, so it is kept with them.
+        encoder.set_icc_profile(icc).ok()?;
+    }
+    small.write_with_encoder(encoder).ok()?;
+    Some(png)
+}
+
+/// `bytes` in standard Base64, with padding.
+fn base64(bytes: &[u8]) -> String {
+    const DIGITS: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut text = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let group = chunk.iter().enumerate().fold(0u32, |group, (at, &byte)| {
+            group | u32::from(byte) << (16 - 8 * at)
+        });
+        for at in 0..4 {
+            if at <= chunk.len() {
+                let digit = (group >> (18 - 6 * at)) & 0x3F;
+                text.push(char::from(DIGITS[digit as usize]));
+            } else {
+                text.push('=');
+            }
+        }
+    }
+    text
 }
 
 /// Saves a tagged copy of each chosen file at `files`, each with `edit`, beside its source.

@@ -22,6 +22,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "recycle_duplicates",
             "choose_tag_files",
             "choose_cover_image",
+            "cover_preview",
             "save_tagged_copies",
             "cancel_tagging",
             "inspect_inputs",

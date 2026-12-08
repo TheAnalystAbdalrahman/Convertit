@@ -34,6 +34,8 @@ interface ChosenCover {
   width: number;
   height: number;
   bytes: number;
+  /** A small PNG of it, as a `data:` URL. */
+  preview: string | null;
 }
 
 type CoverPick = ({ kind: 'chosen' } & ChosenCover) | { kind: 'cancelled' };
@@ -61,6 +63,8 @@ export function TagsPanel({ desktop }: { desktop: boolean }) {
   const [cancelling, setCancelling] = useState(false);
   const [outcomes, setOutcomes] = useState<(Outcome | undefined)[]>([]);
   const [saveStatus, setSaveStatus] = useState('');
+  // The current cover of the one ticked file, as a `data:` URL, and which file it is of.
+  const [shown, setShown] = useState<{ version: number; index: number; preview: string | null } | null>(null);
   const run = useRef(0);
   const chooseCoverButton = useRef<HTMLButtonElement>(null);
   const keepCoverButton = useRef<HTMLButtonElement>(null);
@@ -81,6 +85,29 @@ export function TagsPanel({ desktop }: { desktop: boolean }) {
     string | null
   >;
   const edit = editOf(draft, cover);
+  const single = chosen.length === 1 && files[chosen[0]].tags?.cover ? chosen[0] : null;
+  /** The one ticked file's cover preview; `undefined` while it is read, `null` when none can be shown. */
+  const singlePreview =
+    single === null ? null : shown && shown.version === version && shown.index === single ? shown.preview : undefined;
+
+  // One ticked file with a cover shows it, read when it is ticked.
+  useEffect(() => {
+    if (!desktop || version === null || single === null) return;
+    let current = true;
+    // An earlier answer for the same file is not shown while it is asked for again.
+    setShown(null);
+    invoke<string | null>('cover_preview', { version, index: single })
+      .then((preview) => {
+        if (current) setShown({ version, index: single, preview });
+      })
+      .catch(() => {
+        if (current) setShown({ version, index: single, preview: null });
+      });
+    return () => {
+      current = false;
+    };
+  }, [desktop, version, single]);
+
   const canSave =
     desktop && version !== null && !running && !picking && chosen.length > 0 && changes(edit) &&
     FIELDS.every((field) => problems[field] === null);
@@ -340,6 +367,24 @@ export function TagsPanel({ desktop }: { desktop: boolean }) {
           <p>
             Cover. {currentCover()} {coverChange}
           </p>
+          <div className="tag-covers">
+            {single !== null &&
+              cover.change === 'keep' &&
+              (singlePreview ? (
+                <img src={singlePreview} alt={`The cover of ${files[single].name}`} />
+              ) : (
+                <p className="hint">
+                  {singlePreview === undefined ? 'Loading the cover preview…' : 'No preview of this cover can be shown.'}
+                </p>
+              ))}
+            {cover.change === 'set' &&
+              chosenCover &&
+              (chosenCover.preview ? (
+                <img src={chosenCover.preview} alt={`The new cover, ${chosenCover.name}`} />
+              ) : (
+                <p className="hint">No preview of the new cover can be shown.</p>
+              ))}
+          </div>
           <div className="row">
             <button
               ref={chooseCoverButton}

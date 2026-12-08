@@ -1800,6 +1800,7 @@ fn main() -> Result<(), tauri::Error> {
             duplicates::recycle_duplicates,
             tag_tool::choose_tag_files,
             tag_tool::choose_cover_image,
+            tag_tool::cover_preview,
             tag_tool::save_tagged_copies,
             tag_tool::cancel_tagging,
             inspect_inputs,
