@@ -10,6 +10,7 @@
 // The commands that start this come in the next change.
 #![allow(dead_code)]
 
+use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io;
 use std::path::{Path, PathBuf};
@@ -19,8 +20,8 @@ use crate::convert_job::{JobEnd, JobUpdate};
 use crate::media_convert::Progress;
 use crate::unzip::{self, Listing, Stopped};
 
-/// Room a file takes on disk beyond its bytes, at most: one cluster.
-const FILE_ROOM: u64 = 4096;
+/// The cluster size assumed when the system does not say: NTFS's largest default.
+const UNKNOWN_CLUSTER: u64 = 64 * 1024;
 /// The highest number tried after the name, as in `photos (9999)`.
 const MAX_SUFFIX: u32 = 9999;
 const TEMP_ATTEMPTS: u32 = 100;
@@ -50,7 +51,8 @@ pub fn run(archive: &Path, cancel: &AtomicBool, report: &mut dyn FnMut(JobUpdate
         Err(Stopped::Cancelled) => return JobEnd::Cancelled { cleaned: true },
         Err(Stopped::Failed(message)) => return stop(message),
     };
-    if let Err(message) = crate::free_space::check(dir, Some(estimate(&listing))) {
+    if let Err(message) = crate::free_space::check(dir, Some(estimate(&listing, cluster_size(dir))))
+    {
         return stop(message);
     }
     let temp = match make_temp(dir) {
@@ -142,11 +144,65 @@ fn online_only(_metadata: &fs::Metadata) -> bool {
     false
 }
 
-/// How much room unpacking needs: every file's bytes, and up to a cluster for each item.
-fn estimate(listing: &Listing) -> u64 {
-    listing
-        .total
-        .saturating_add((listing.items.len() as u64).saturating_mul(FILE_ROOM))
+/// How much room unpacking `listing` needs on a volume of `cluster`-byte clusters: each
+/// file's bytes rounded up to whole clusters, and a cluster more for each file and each
+/// folder, the folders that names only imply included. A small file may fit in the
+/// volume's index instead, so this errs on the side of room.
+fn estimate(listing: &Listing, cluster: u64) -> u64 {
+    let mut folders: HashSet<&Path> = HashSet::new();
+    let mut needed = 0u64;
+    for item in &listing.items {
+        if item.folder {
+            folders.insert(&item.path);
+        } else {
+            let clusters = item.size.div_ceil(cluster).saturating_add(1);
+            needed = needed.saturating_add(clusters.saturating_mul(cluster));
+        }
+        // Once a folder is known, so are all the folders above it.
+        for parent in item.path.ancestors().skip(1) {
+            if parent.as_os_str().is_empty() || !folders.insert(parent) {
+                break;
+            }
+        }
+    }
+    needed.saturating_add((folders.len() as u64).saturating_mul(cluster))
+}
+
+/// The size of the clusters files take room in on the volume holding `dir`, or
+/// [`UNKNOWN_CLUSTER`] if the system does not say.
+#[cfg(windows)]
+fn cluster_size(dir: &Path) -> u64 {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::{GetDiskFreeSpaceW, GetVolumePathNameW};
+    let path: Vec<u16> = dir.as_os_str().encode_wide().chain([0]).collect();
+    // The volume's root is never longer than the path, plus a closing backslash.
+    let mut root = vec![0u16; path.len().max(261) + 1];
+    // SAFETY: `path` ends in a NUL, and `root` is writable for its length.
+    if unsafe { GetVolumePathNameW(path.as_ptr(), root.as_mut_ptr(), root.len() as u32) } == 0 {
+        return UNKNOWN_CLUSTER;
+    }
+    let (mut sectors, mut bytes, mut free, mut total) = (0u32, 0u32, 0u32, 0u32);
+    // SAFETY: `root` holds a NUL-terminated volume root, and the outputs are live u32s.
+    let ok = unsafe {
+        GetDiskFreeSpaceW(
+            root.as_ptr(),
+            &mut sectors,
+            &mut bytes,
+            &mut free,
+            &mut total,
+        )
+    };
+    let cluster = u64::from(sectors) * u64::from(bytes);
+    if ok == 0 || cluster == 0 {
+        UNKNOWN_CLUSTER
+    } else {
+        cluster
+    }
+}
+
+#[cfg(not(windows))]
+fn cluster_size(_dir: &Path) -> u64 {
+    UNKNOWN_CLUSTER
 }
 
 /// Makes a new, empty, uniquely named folder in `dir` to unpack into.
@@ -372,5 +428,50 @@ mod tests {
         assert_eq!(folder_stem(Path::new(r"C:\x\notes..zip")), "notes");
         assert_eq!(folder_stem(Path::new(r"C:\x\a.tar.zip")), "a.tar");
         assert_eq!(folder_stem(Path::new(r"C:\x\ .zip")), "Unpacked");
+    }
+
+    fn item(path: &str, folder: bool, size: u64) -> unzip::Item {
+        unzip::Item {
+            index: 0,
+            path: PathBuf::from(path),
+            folder,
+            size,
+        }
+    }
+
+    #[test]
+    fn the_room_needed_counts_whole_clusters_and_every_folder() {
+        // 10,000 one-byte files in a/b, with no entries for the folders: on 128 KiB
+        // clusters each file takes a cluster for its byte and one more, and a and b one each.
+        let cluster = 128 * 1024;
+        let listing = Listing {
+            items: (0..10_000)
+                .map(|n| item(&format!("a/b/{n}.txt"), false, 1))
+                .collect(),
+            total: 10_000,
+            links: 0,
+        };
+        assert_eq!(estimate(&listing, cluster), (10_000 * 2 + 2) * cluster);
+        // Folders listed and folders only implied by names count once each: x, x/y, x/z.
+        // 5,000 bytes take two 4 KiB clusters, an empty file none, each one more.
+        let listing = Listing {
+            items: vec![
+                item("x/y/1.txt", false, 5000),
+                item("x/y", true, 0),
+                item("x/z/2.txt", false, 0),
+                item("x", true, 0),
+            ],
+            total: 5000,
+            links: 0,
+        };
+        assert_eq!(estimate(&listing, 4096), (3 + 1 + 3) * 4096);
+    }
+
+    #[test]
+    fn the_cluster_size_comes_from_the_volume() {
+        let cluster = cluster_size(&std::env::temp_dir());
+        assert!(cluster.is_power_of_two() && cluster >= 512, "{cluster}");
+        let made = TempDir::new("cluster");
+        assert_eq!(cluster_size(&made.0), cluster);
     }
 }
