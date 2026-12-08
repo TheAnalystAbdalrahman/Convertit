@@ -1,4 +1,4 @@
-/** Zip page model: what is chosen, and how a running zip reads. */
+/** Archives page model: what is chosen, and how a running zip or unpacking reads. */
 import type { ConvertEvent, Ending } from '../convert/job';
 import type { Translate } from '../i18n/i18n';
 
@@ -13,6 +13,10 @@ export type ZipPick =
   | { kind: 'chosen'; items: ZipItem[]; skipped: string | null; version: number }
   | { kind: 'cancelled' };
 
+/** The archive dialog's result. `version` is sent back to unpack exactly this archive. */
+export type ArchivePick = { kind: 'chosen'; name: string; version: number } | { kind: 'cancelled' };
+
+/** A zip's or an unpacking's state. Unpacking has no checking step. */
 export type ZipState =
   | { stage: 'idle' }
   | { stage: 'running'; step: 'packing' | 'checking'; fraction: number | null }
@@ -57,6 +61,32 @@ export function zipStatus(state: ZipState, first: string, t: Translate): string 
         }
         case 'cancelled':
           return ending.cleaned ? t('zip.cancelled') : t('zip.cancelledNotRemoved');
+        case 'failed':
+        case 'skipped':
+          return ending.cleaned ? ending.message : t('job.notRemoved', { message: ending.message });
+      }
+    }
+  }
+}
+
+/** How unpacking reads in the status line. `archive` is the archive's name. */
+export function unzipStatus(state: ZipState, archive: string, t: Translate): string {
+  switch (state.stage) {
+    case 'idle':
+      return '';
+    case 'running':
+      return state.fraction === null
+        ? t('unzip.unpacking')
+        : t('unzip.unpackingPercent', { percent: Math.floor(state.fraction * 100) });
+    case 'ended': {
+      const { ending } = state;
+      switch (ending.kind) {
+        case 'finished': {
+          const saved = t('unzip.saved', { archive, name: ending.name });
+          return ending.note ? t('unzip.withNote', { saved, note: ending.note }) : saved;
+        }
+        case 'cancelled':
+          return ending.cleaned ? t('unzip.cancelled') : t('unzip.cancelledNotRemoved');
         case 'failed':
         case 'skipped':
           return ending.cleaned ? ending.message : t('job.notRemoved', { message: ending.message });
