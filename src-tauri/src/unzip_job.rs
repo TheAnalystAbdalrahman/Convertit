@@ -1,6 +1,7 @@
-//! Unpacks one chosen Zip archive into a new folder next to it (#135).
+//! Unpacks one chosen Zip or 7z archive into a new folder next to it (#135).
 //!
-//! The archive is checked first (see [`crate::unzip`]), so a refused archive writes
+//! Which kind it is comes from its first bytes, not its name. The archive is checked first
+//! (see [`crate::unzip`] and [`crate::un7z`]), so a refused archive writes
 //! nothing. Its entries are then unpacked into a new temporary folder beside it, and only
 //! when every file is written and checked is that folder given the archive's name:
 //! `photos` for `photos.zip`, or the first free name after it, `photos (2)` and on, so
@@ -12,12 +13,13 @@
 
 use std::collections::HashSet;
 use std::fs::{self, File};
-use std::io;
+use std::io::{self, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use crate::convert_job::{JobEnd, JobUpdate};
 use crate::media_convert::Progress;
+use crate::un7z;
 use crate::unzip::{self, Listing, Stopped};
 
 /// The cluster size assumed when the system does not say: NTFS's largest default.
@@ -25,6 +27,8 @@ const UNKNOWN_CLUSTER: u64 = 64 * 1024;
 /// The highest number tried after the name, as in `photos (9999)`.
 const MAX_SUFFIX: u32 = 9999;
 const TEMP_ATTEMPTS: u32 = 100;
+/// How every 7z archive starts.
+const SEVEN_Z_SIGNATURE: [u8; 6] = [b'7', b'z', 0xBC, 0xAF, 0x27, 0x1C];
 
 static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
 
@@ -46,7 +50,7 @@ pub fn run(archive: &Path, cancel: &AtomicBool, report: &mut dyn FnMut(JobUpdate
     let Some(dir) = archive.parent().filter(|dir| !dir.as_os_str().is_empty()) else {
         return stop("The archive has no folder to unpack into.".into());
     };
-    let (mut zip, listing) = match open(archive, cancel) {
+    let (mut opened, listing) = match open(archive, cancel) {
         Ok(opened) => opened,
         Err(Stopped::Cancelled) => return JobEnd::Cancelled { cleaned: true },
         Err(Stopped::Failed(message)) => return stop(message),
@@ -92,12 +96,16 @@ pub fn run(archive: &Path, cancel: &AtomicBool, report: &mut dyn FnMut(JobUpdate
         }
     };
     progress(0);
-    match unzip::extract(&mut zip, &listing, &temp, cancel, &mut progress) {
+    let unpacked = match &mut opened {
+        Opened::Zip(zip) => unzip::extract(zip, &listing, &temp, cancel, &mut progress),
+        Opened::SevenZ(reader) => un7z::extract(reader, &listing, &temp, cancel, &mut progress),
+    };
+    match unpacked {
         Ok(()) => {}
         Err(Stopped::Cancelled) => return discard(String::new()),
         Err(Stopped::Failed(message)) => return discard(message),
     }
-    drop(zip);
+    drop(opened);
     if cancelled() {
         return discard(String::new());
     }
@@ -119,8 +127,14 @@ pub fn run(archive: &Path, cancel: &AtomicBool, report: &mut dyn FnMut(JobUpdate
     }
 }
 
+/// An open archive of either kind.
+enum Opened {
+    Zip(zip::ZipArchive<File>),
+    SevenZ(Box<sevenz_rust2::ArchiveReader<File>>),
+}
+
 /// Opens `archive` and checks what it unpacks to.
-fn open(archive: &Path, cancel: &AtomicBool) -> Result<(zip::ZipArchive<File>, Listing), Stopped> {
+fn open(archive: &Path, cancel: &AtomicBool) -> Result<(Opened, Listing), Stopped> {
     let name = archive.file_name().unwrap_or_default().to_string_lossy();
     let metadata = fs::metadata(archive)
         .map_err(|error| Stopped::Failed(format!("Could not read {name:?}: {error}")))?;
@@ -129,11 +143,20 @@ fn open(archive: &Path, cancel: &AtomicBool) -> Result<(zip::ZipArchive<File>, L
             "{name:?} is only in OneDrive online. Make it available on this device, then unpack it again."
         )));
     }
-    let file = File::open(archive)
-        .map_err(|error| Stopped::Failed(format!("Could not read {name:?}: {error}")))?;
-    let mut zip = unzip::open(file)?;
-    let listing = unzip::list(&mut zip, cancel)?;
-    Ok((zip, listing))
+    let not_read = |error: io::Error| Stopped::Failed(format!("Could not read {name:?}: {error}"));
+    let mut file = File::open(archive).map_err(not_read)?;
+    let mut start = [0; 6];
+    let seven_z = file.read_exact(&mut start).is_ok() && start == SEVEN_Z_SIGNATURE;
+    file.seek(SeekFrom::Start(0)).map_err(not_read)?;
+    if seven_z {
+        let reader = un7z::open(file)?;
+        let listing = un7z::list(&reader, cancel)?;
+        Ok((Opened::SevenZ(Box::new(reader)), listing))
+    } else {
+        let mut zip = unzip::open(file)?;
+        let listing = unzip::list(&mut zip, cancel)?;
+        Ok((Opened::Zip(zip), listing))
+    }
 }
 
 #[cfg(windows)]
@@ -538,5 +561,25 @@ mod tests {
         assert!(cluster.is_power_of_two() && cluster >= 512, "{cluster}");
         let made = TempDir::new("cluster");
         assert_eq!(cluster_size(&made.0), cluster);
+    }
+
+    #[test]
+    fn unpacks_a_7z_archive_whatever_its_name() {
+        let dir = TempDir::new("unzip-job");
+        let mut writer = sevenz_rust2::ArchiveWriter::new(Cursor::new(Vec::new())).unwrap();
+        let entry = sevenz_rust2::ArchiveEntry::new_file("inside/notes.txt");
+        writer
+            .push_archive_entry(entry, Some(&b"seven"[..]))
+            .unwrap();
+        // Named .zip, but it is a 7z archive.
+        let archive = dir.0.join("Notes.zip");
+        fs::write(&archive, writer.finish().unwrap().into_inner()).unwrap();
+
+        let (end, _) = unpack(&archive, &AtomicBool::new(false));
+        let JobEnd::Finished { output, .. } = end else {
+            panic!("{end:?}");
+        };
+        assert_eq!(output, dir.0.join("Notes"));
+        assert_eq!(fs::read(output.join("inside/notes.txt")).unwrap(), b"seven");
     }
 }
