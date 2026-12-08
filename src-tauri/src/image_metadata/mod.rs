@@ -5,6 +5,7 @@
 
 use serde::{Deserialize, Serialize};
 
+pub mod command;
 pub mod job;
 pub mod jpeg;
 pub mod png;
@@ -64,8 +65,6 @@ impl Format {
 }
 
 /// What the metadata of a JPEG, PNG or WebP holds.
-// The page asks for it in the next change of #129.
-#[cfg_attr(not(test), allow(dead_code))]
 pub fn inspect(bytes: &[u8]) -> Result<Found, Unreadable> {
     match Format::of(bytes)? {
         Format::Jpeg => jpeg::inspect(bytes),

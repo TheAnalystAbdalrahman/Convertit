@@ -162,4 +162,14 @@ export const en = {
     cancelFailed: 'The conversion could not be cancelled.',
     folderFailed: 'The folder could not be opened.',
   },
+  metadata: {
+    location: 'Location',
+    taken: 'Taken {date}',
+    separator: ' · ',
+    otherPersonal: 'Other personal data',
+    nothing: 'Nothing personal',
+    wait: 'Wait until this file has been read.',
+    noLocation: 'Nothing to remove: it holds no location.',
+    noPersonal: 'Nothing to remove: it holds no personal data.',
+  },
 } as const;

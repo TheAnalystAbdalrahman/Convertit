@@ -1795,6 +1795,7 @@ fn main() -> Result<(), tauri::Error> {
             start_split,
             start_pdf_split,
             pdf_edit::start_pdf_edit,
+            image_metadata::command::inspect_image_metadata,
             cancel_batch_item,
             show_batch_output,
             cancel_conversion,

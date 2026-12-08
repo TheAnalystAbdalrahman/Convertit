@@ -1,0 +1,37 @@
+import { assert, test } from 'vitest';
+import { describeFinding, findingOf, type Found, metadataBlocker, takenText } from './model';
+import { t } from '../testing/english';
+
+const NONE: Found = { location: false, camera: null, taken: null, personal: false };
+
+test('a finding shows the location, camera and date, or what else is there', () => {
+  const phone: Found = { location: true, camera: 'Canon EOS R5', taken: '2024:05:01 12:30:00', personal: true };
+  assert.strictEqual(describeFinding({ found: phone }, t), 'Location · Canon EOS R5 · Taken 2024-05-01 12:30');
+  assert.strictEqual(describeFinding({ found: { ...NONE, location: true, personal: true } }, t), 'Location');
+  assert.strictEqual(describeFinding({ found: { ...NONE, personal: true } }, t), 'Other personal data');
+  assert.strictEqual(describeFinding({ found: NONE }, t), 'Nothing personal');
+  assert.strictEqual(describeFinding({ error: 'Damaged.' }, t), 'Damaged.');
+});
+
+test('dates read as people write them, and odd ones as they are', () => {
+  assert.strictEqual(takenText('2024:05:01 12:30:00'), '2024-05-01 12:30');
+  assert.strictEqual(takenText('2024:05:01'), '2024:05:01');
+  assert.strictEqual(takenText('    :  :     :  :  '), '    :  :     :  :  ');
+});
+
+test('updates become findings', () => {
+  assert.deepStrictEqual(findingOf({ found: NONE, error: null }), { found: NONE });
+  assert.deepStrictEqual(findingOf({ found: null, error: 'Damaged.' }), { error: 'Damaged.' });
+});
+
+test('each mode says when a file has nothing for it to remove', () => {
+  const located = { found: { ...NONE, location: true, personal: true } };
+  const camera = { found: { ...NONE, camera: 'Canon EOS R5', personal: true } };
+  assert.strictEqual(metadataBlocker(located, 'location', t), null);
+  assert.strictEqual(metadataBlocker(located, 'all', t), null);
+  assert.strictEqual(metadataBlocker(camera, 'location', t), 'Nothing to remove: it holds no location.');
+  assert.strictEqual(metadataBlocker(camera, 'all', t), null);
+  assert.strictEqual(metadataBlocker({ found: NONE }, 'all', t), 'Nothing to remove: it holds no personal data.');
+  assert.strictEqual(metadataBlocker(undefined, 'all', t), 'Wait until this file has been read.');
+  assert.strictEqual(metadataBlocker({ error: 'Damaged.' }, 'location', t), 'Damaged.');
+});
