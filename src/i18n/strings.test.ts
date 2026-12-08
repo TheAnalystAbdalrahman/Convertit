@@ -14,6 +14,8 @@ const MOVED = [
   'convert/ConvertPanel.tsx',
   'compress/model.ts',
   'compress/CompressPanel.tsx',
+  'merge/model.ts',
+  'merge/MergePanel.tsx',
 ];
 
 /** The interface's source files, by their path under src. */
