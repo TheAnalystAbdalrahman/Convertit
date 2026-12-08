@@ -40,27 +40,56 @@ Option A. Convertit ships `convertit-heif.exe`, a helper written for Convertit i
 |---|---|---|---|
 | libheif | 1.23.7 | LGPL-3.0 | Reads the HEIF and AVIF containers, joins grids, applies rotation, mirroring and crop, adds the alpha layer, and returns the colour profile. Built with decoders only, no encoders and no plugin loading (`ENABLE_PLUGIN_LOADING=OFF`). |
 | dav1d | 1.5.5 | BSD-2-Clause | Decodes AV1, for AVIF. |
-| HEVC decoder | FFmpeg 9.1's `libavcodec`, with only the `hevc` decoder | LGPL-2.1-or-later | Decodes HEVC, for HEIC, through libheif's FFmpeg decoder (`WITH_FFMPEG_DECODER`). |
+| HEVC decoder | FFmpeg 9.1's `libavcodec`, with only the `hevc` decoder | LGPL-2.1-or-later | Decodes HEVC, for HEIC, through libheif's FFmpeg decoder (`WITH_FFMPEG_DECODER`). Built without `--enable-version3`, as the FFmpeg engine is. |
 
-Why libavcodec for HEVC rather than libde265 (LGPL-3.0), libheif's default: Convertit already ships FFmpeg's HEVC decoder in its media engine. It is built from the same pinned FFmpeg 9.1 source, so there is one HEVC decoder to patch and review. FFmpeg's decoder is fuzzed continuously by OSS-Fuzz. libheif's README says libde265 is maintained by a single developer. FFmpeg's decoder reads 8, 9, 10 and 12 bits per sample; phones write 8 or 10. A file with another bit depth is refused as unreadable. If the build step finds a blocker, libde265 1.1.3 is the fallback, and this document is updated.
+Why libavcodec for HEVC rather than libde265 (LGPL-3.0), libheif's default: Convertit already ships FFmpeg's HEVC decoder in its media engine. It is built from the same pinned FFmpeg 9.1 source, so there is one HEVC decoder to patch and review. FFmpeg's decoder is fuzzed continuously by OSS-Fuzz. libheif's README says libde265 is maintained by a single developer. FFmpeg's decoder reads 8, 9, 10 and 12 bits per sample; phones write 8 or 10. A file with another bit depth is refused as unreadable. If the build step finds a blocker, libde265 1.1.3 is the fallback, and the same change updates this document and the table in [licensing.md](../licensing.md).
 
 The versions are the latest releases on 2026-12-08. The build pins each source by SHA-256.
 
 ### How Convertit runs it
 
 - It is an engine like FFmpeg and qpdf: pinned by size and SHA-256 in a lock file, checked before first use, started without a shell, and run in a Windows job object that kills it when Convertit closes the job. Cancelling a conversion kills it.
-- Convertit passes the source path and a reserved output path. The helper reads no other file and has no network code.
-- Before decoding, the helper sets libheif's security limits: at most 100 megapixels (Convertit's limit), a cap on total memory, and libheif's defaults for the rest. It then reports, as JSON on its standard output: the primary image's size and bit depth, whether it has alpha, its colour profile (ICC, or the nclx colour description), how many top-level images the file has, and whether it holds a gain map, depth map or image sequence.
-- It decodes only the primary image, with rotation, mirroring and crop applied, into interleaved RGB or RGBA: 8 bits per channel, or 16 for sources with more than 8. It writes the pixels to the output path. Convertit checks the JSON and that the file is exactly the expected length, then encodes as it does today.
-- Colour: an ICC profile passes through to the output, as today. An nclx description is turned into an equivalent ICC profile, so a Display P3 AVIF keeps its colours. sRGB and BT.709 need no profile. HDR transfer curves (PQ, HLG) are refused with a message, because converting them needs tone mapping.
-- Notices, shown with the result: several images (the primary one was converted); a gain map (ignored); an image sequence or animated AVIF (the first frame was converted). Depth maps and Live Photo video, which is a separate file, are ignored without a notice. A panorama is an ordinary large image and is converted within the limits.
-- A damaged file, an unsupported codec or bit depth, or an image over the limits ends the job with a message that names the reason. The source is never changed.
+- Convertit passes the source path and a new output path in a folder it controls. The helper reads only the source, whole, after checking it is at most 256 MiB, and creates only the output. It has no network code.
+- Before decoding, the helper sets libheif's security limits: at most 100 megapixels (`MAX_PIXELS`), at most 2 GiB of memory for libheif's own buffers (`max_total_memory`), an ICC profile of at most 4 MiB, and libheif's defaults for the rest. The helper itself holds the source and the decoded image on top of that. Windows sets no further memory cap.
+
+**Which image.** The helper decodes one image, with rotation, mirroring and crop applied:
+- the file's primary image, when it has one;
+- otherwise, for an image sequence with no still image, the first frame of its first visual track.
+
+An animated AVIF usually has both: its writers store the first frame as the still primary image too. The fixtures check this for files written by FFmpeg.
+
+**What it returns.** The output file holds the pixels, then the ICC profile, if any. The pixels are interleaved RGB, or RGBA when the image has alpha, row after row with no padding. Each sample is one byte when the image has 8 bits per sample, otherwise two bytes, little-endian, holding the value at its own bit depth (0 to 1023 for 10 bits). One line of JSON on standard output gives:
+- `width` and `height` of the decoded image, after rotation, mirroring and crop;
+- `bits`, the bit depth of its samples, from 8 to 16;
+- `alpha`, and whether that alpha is premultiplied;
+- `icc_bytes`, the length of the ICC profile after the pixels, and the nclx colour description, if any;
+- `images`, the number of top-level images, as libheif counts them: images that are not hidden, not a thumbnail and not an auxiliary image (alpha, depth or gain map). A grid's tiles are hidden, so a tiled photo counts as one;
+- whether the primary image has a gain map or a depth map, whether the file holds an image sequence, and whether the frame came from it.
+
+Convertit refuses the result unless: the JSON is at most 4 KiB; `width` × `height` is at most `MAX_PIXELS`; `bits` is 8 to 16; `icc_bytes` is at most 4 MiB; and the output file is exactly `width` × `height` × channels × bytes per sample + `icc_bytes` long, with 4 channels when `alpha` is true and 3 otherwise. It checks the length before reading, so it reads at most 800,000,000 bytes of pixels (100 megapixels of 16-bit RGBA). The pixels become the image it then encodes, without another copy. A refused result is a damaged file.
+
+**Pixels.** Samples above 8 bits are scaled to the full 16-bit range (`value × 65535 / (2^bits − 1)`, rounded). PNG output keeps 16 bits and alpha. JPEG and WebP output have 8 bits, as Convertit's encoders write today, which reduce 16-bit samples with the image crate's full-range conversion. Premultiplied alpha is turned into straight alpha first, which is what PNG and WebP store.
+
+**Colour.**
+- An ICC profile passes through to the output, as today.
+- Without one, the nclx description is turned into an equivalent ICC profile, so a Display P3 AVIF keeps its colours. sRGB and BT.709 colours need no profile.
+- HDR is refused with a message, because converting it needs tone mapping: a PQ or HLG transfer curve in the nclx description, or in an ICC profile's `cicp` tag.
+- A gain map is not HDR in this sense: the primary image is an ordinary SDR image, often Display P3, and is converted with a notice.
+
+**Notices,** shown with the result:
+- `images` above 1: the file holds several images, and the primary one was converted;
+- a gain map: it was ignored;
+- an image sequence: only one frame was converted, true whichever of the two images above was decoded.
+
+Depth maps and Live Photo video, which is a separate file, are ignored without a notice. A panorama is an ordinary large image and is converted within the limits.
+
+**Refusals.** A damaged file, an unsupported codec or bit depth, HDR, or an image over the limits ends the job with a message that names the reason. The source is never changed.
 
 ## 5. Patents
 
-- HEVC is covered by patents held by several pools and by individual companies. Distributing an HEVC decoder may need a patent licence in some countries. Windows, for example, offers HEVC decoding as a separate paid extension.
+- Several patent pools and individual companies say they hold patents on HEVC. Distributing an HEVC decoder may need a patent licence in some countries. Windows, for example, offers HEVC decoding as a separate paid extension.
 - Convertit already distributes an HEVC decoder in its FFmpeg engine. The codec patent review that [ffmpeg-packaging.md](ffmpeg-packaging.md) section 8 requires before a release must also cover this helper's HEVC and AV1 decoders.
-- AV1 is offered royalty-free by the Alliance for Open Media's members. A separate pool claims patents on AV1 too; the same review covers it.
+- AV1 is offered royalty-free by the Alliance for Open Media's members. A separate pool says it holds patents on AV1 too; the same review covers it.
 - If that review finds the HEVC decoder cannot ship, the helper is built without it, Convertit reads AVIF only, and HEIC stays refused with its current message. Decoding HEIC through Windows' own extensions (option C) would then be a separate decision.
 
 ## 6. Steps
@@ -78,7 +107,7 @@ Each is its own pull request, linked to #130:
 
 - Fixtures are made by a script in the repository and committed, as the VP9 fixtures are, because the encoders they need (x265, libaom) are not part of any shipped engine. No downloaded or personal photos are used.
 - The HEIC fixtures are tiles encoded with x265 and wrapped by the script in a HEIF container with a grid, rotation and mirroring, and a Display P3 profile. The AVIF fixtures are 8-bit and 10-bit, with and without alpha, with a P3 nclx description, and with several images, a gain map and animation. Damaged and oversized files are made from them.
-- Tests check the output's size, orientation and sampled pixel colours against the pattern the script drew.
+- Tests check, for each fixture: the output's size and orientation; sampled pixel colours against the pattern the script drew; the alpha of sampled transparent and opaque pixels in PNG and WebP output; that P3 output carries a P3 profile (the source's, or one made from nclx), since sampled colours alone would not show a missing profile; each notice; and the message of each refusal.
 
 ## Sources
 
