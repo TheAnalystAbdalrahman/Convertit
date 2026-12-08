@@ -183,7 +183,28 @@ test("one file's fields show its own tags; emptying one removes it, and Keep und
   await act(async () => button('Save a tagged copy')!.click());
   assert.deepEqual(saveCall()!.files, [0]);
   assert.deepEqual(saveCall()!.edit, { title: { change: 'clear' } });
-  await act(async () => finishRun());
+  await act(async () => {
+    send!({ kind: 'done' });
+    finishRun();
+  });
+});
+
+test('Keep returns focus to the field it kept, and the cover buttons hand focus on', async () => {
+  act(() => root.render(<TagsPanel desktop />));
+  await choose();
+  typeInto(field('Artist'), 'Someone');
+  await act(async () => {
+    button('Keep artist as it is')!.focus();
+    button('Keep artist as it is')!.click();
+  });
+  assert.strictEqual(document.activeElement, field('Artist'));
+  await act(async () => {
+    button('Remove the cover')!.focus();
+    button('Remove the cover')!.click();
+  });
+  assert.strictEqual(document.activeElement, button('Keep the cover as it is'));
+  await act(async () => button('Keep the cover as it is')!.click());
+  assert.strictEqual(document.activeElement, button('Choose a JPEG or PNG'));
 });
 
 test('a value the tags cannot hold is shown as a problem and blocks saving', async () => {
@@ -193,6 +214,7 @@ test('a value the tags cannot hold is shown as a problem and blocks saving', asy
   assert.strictEqual(field('Track').getAttribute('aria-invalid'), 'true');
   assert.include(text(), 'Type a track number from 1 to 9999.');
   assert.isTrue(button('Save 2 tagged copies')!.disabled);
+  assert.deepEqual(await axeProblems(container), []);
   typeInto(field('Track'), '3');
   assert.isFalse(button('Save 2 tagged copies')!.disabled);
 });
@@ -213,6 +235,75 @@ test('a chosen cover is named by its number, and the cover can be removed instea
   await act(async () => button('Keep the cover as it is')!.click());
   assert.isUndefined(button('Keep the cover as it is'));
   assert.isTrue(button('Save 2 tagged copies')!.disabled);
+});
+
+test('choosing other files drops a cover chosen or removed for the earlier ones', async () => {
+  act(() => root.render(<TagsPanel desktop />));
+  await choose();
+  await act(async () => button('Choose a JPEG or PNG')!.click());
+  assert.include(text(), 'New cover: front.png, 800 × 800.');
+  assert.deepEqual(await axeProblems(container), []);
+  await choose();
+  assert.notInclude(text(), 'New cover');
+  assert.isTrue(button('Save 2 tagged copies')!.disabled);
+  await act(async () => button('Remove the cover')!.click());
+  await choose();
+  assert.notInclude(text(), 'The cover will be removed.');
+  assert.isTrue(button('Save 2 tagged copies')!.disabled);
+});
+
+test('a temporary file that could not be removed is said, for a file and for a Stop', async () => {
+  act(() => root.render(<TagsPanel desktop />));
+  await choose();
+  typeInto(field('Genre'), 'Jazz');
+  await act(async () => button('Save 2 tagged copies')!.click());
+  await act(async () => {
+    send!({ kind: 'file', index: 0, saved: null, error: 'The drive is full.', cleaned: false });
+    send!({ kind: 'file', index: 1, saved: 'two tagged.flac', error: null, cleaned: true });
+    send!({ kind: 'done' });
+    finishRun();
+  });
+  const leftover = 'A temporary file could not be removed; Convertit removes it when it next starts.';
+  assert.include(text(), `The drive is full. ${leftover}`);
+  assert.include(statuses(), `Saved 1 tagged copy next to the originals. 1 could not be saved; each says why. ${leftover}`);
+  await act(async () => button('Save 2 tagged copies')!.click());
+  await act(async () => {
+    send!({ kind: 'cancelled', cleaned: false });
+    finishRun();
+  });
+  assert.include(statuses(), `No copies were saved. Stopped before the rest. ${leftover}`);
+});
+
+test('the page stays busy until the last update arrives, even after the call returns', async () => {
+  act(() => root.render(<TagsPanel desktop />));
+  await choose();
+  typeInto(field('Genre'), 'Jazz');
+  await act(async () => button('Save 2 tagged copies')!.click());
+  assert.deepEqual(await axeProblems(container), []);
+  await act(async () => finishRun());
+  assert.isTrue(button('Choose music files')!.disabled);
+  assert.isDefined(button('Stop'));
+  await act(async () => {
+    send!({ kind: 'file', index: 0, saved: 'one tagged.mp3', error: null, cleaned: true });
+    send!({ kind: 'file', index: 1, saved: 'two tagged.flac', error: null, cleaned: true });
+  });
+  assert.isTrue(button('Choose music files')!.disabled);
+  await act(async () => send!({ kind: 'done' }));
+  assert.isFalse(button('Choose music files')!.disabled);
+  assert.isUndefined(button('Stop'));
+  assert.include(statuses(), 'Saved 2 tagged copies next to the originals.');
+});
+
+test('a save that fails to start frees the page at once', async () => {
+  act(() => root.render(<TagsPanel desktop />));
+  await choose();
+  typeInto(field('Genre'), 'Jazz');
+  invoke.mockImplementationOnce(async () => {
+    throw 'The chosen files changed. Choose them again.';
+  });
+  await act(async () => button('Save 2 tagged copies')!.click());
+  assert.include(statuses(), 'The chosen files changed. Choose them again.');
+  assert.isFalse(button('Choose music files')!.disabled);
 });
 
 test('Stop asks Rust to stop this run, and the summary says it stopped', async () => {

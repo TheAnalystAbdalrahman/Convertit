@@ -135,9 +135,14 @@ export function coverLine(cover: Cover | null): string | null {
 const copies = (count: number) => `${count} tagged ${count === 1 ? 'copy' : 'copies'}`;
 
 /** The line after a save: what was saved, what could not be, and whether it was stopped. */
-export function saveSummary(saved: number, failed: number, stopped: boolean): string {
+export function saveSummary(saved: number, failed: number, stopped: boolean, leftover = false): string {
   const parts = [saved > 0 ? `Saved ${copies(saved)} next to the originals.` : 'No copies were saved.'];
   if (failed > 0) parts.push(`${failed} could not be saved; each says why.`);
   if (stopped) parts.push('Stopped before the rest.');
+  if (leftover) parts.push(LEFTOVER);
   return parts.join(' ');
 }
+
+/** Said when a copy's temporary file could not be removed. It stays recorded, and Convertit
+ * removes it when it next starts. */
+export const LEFTOVER = 'A temporary file could not be removed; Convertit removes it when it next starts.';

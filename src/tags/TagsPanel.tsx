@@ -1,5 +1,5 @@
 import { Channel, invoke } from '@tauri-apps/api/core';
-import { useId, useRef, useState } from 'react';
+import { useEffect, useId, useRef, useState } from 'react';
 import { newRunId } from '../checksums/model';
 import {
   type Change,
@@ -11,6 +11,7 @@ import {
   fieldProblem,
   FIELDS,
   LABELS,
+  LEFTOVER,
   saveSummary,
   shared,
   type TagFile,
@@ -61,6 +62,17 @@ export function TagsPanel({ desktop }: { desktop: boolean }) {
   const [outcomes, setOutcomes] = useState<(Outcome | undefined)[]>([]);
   const [saveStatus, setSaveStatus] = useState('');
   const run = useRef(0);
+  const chooseCoverButton = useRef<HTMLButtonElement>(null);
+  const keepCoverButton = useRef<HTMLButtonElement>(null);
+  /** Where focus goes once a control that had it is gone or disabled. */
+  const focusNext = useRef<HTMLElement | (() => HTMLElement | null) | null>(null);
+
+  useEffect(() => {
+    const target = focusNext.current;
+    if (!target) return;
+    focusNext.current = null;
+    (typeof target === 'function' ? target() : target)?.focus();
+  });
 
   const chosen = files.flatMap((file, index) => (selected[index] && file.tags ? [index] : []));
   const chosenTags = chosen.map((index) => files[index].tags as Tags);
@@ -88,8 +100,14 @@ export function TagsPanel({ desktop }: { desktop: boolean }) {
       setVersion(pick.version);
       setSelected(pick.files.map((file) => file.tags !== null));
       setDraft({});
+      // A cover chosen or removed for the earlier files is not carried over to these.
+      setCover({ change: 'keep' });
+      setChosenCover(null);
+      setCoverStatus('');
       setOutcomes([]);
       setSaveStatus('');
+      // Updates from an earlier save, however late, no longer change the page.
+      run.current = 0;
       const unreadable = pick.files.filter((file) => !file.tags).length;
       const notRead = unreadable ? ` ${unreadable} could not be read; each says why.` : '';
       setPickStatus(`${musicFiles(pick.files.length)} chosen.${notRead}${pick.skipped ? ` ${pick.skipped}.` : ''}`);
@@ -132,7 +150,12 @@ export function TagsPanel({ desktop }: { desktop: boolean }) {
     setSaveStatus('Saving…');
     let saved = 0;
     let failed = 0;
-    let stopped = false;
+    let leftover = false;
+    /** The save is over: its last update arrived, or the call failed. */
+    const end = () => {
+      setRunning(false);
+      setCancelling(false);
+    };
     const channel = new Channel<TagUpdate>((update) => {
       if (id !== run.current) return;
       switch (update.kind) {
@@ -140,9 +163,13 @@ export function TagsPanel({ desktop }: { desktop: boolean }) {
           setSaveStatus(`Saving ${update.count === 1 ? 'a tagged copy' : `${update.count} tagged copies`}…`);
           break;
         case 'file': {
-          const outcome: Outcome = update.saved ? { saved: update.saved } : { error: update.error ?? 'Not saved.' };
+          const error = update.error ?? 'Not saved.';
+          const outcome: Outcome = update.saved
+            ? { saved: update.saved }
+            : { error: update.cleaned ? error : `${error} ${LEFTOVER}` };
           if (update.saved) saved += 1;
           else failed += 1;
+          if (!update.cleaned) leftover = true;
           setOutcomes((previous) => {
             const next = [...previous];
             next[update.index] = outcome;
@@ -151,22 +178,23 @@ export function TagsPanel({ desktop }: { desktop: boolean }) {
           break;
         }
         case 'done':
-          setSaveStatus(saveSummary(saved, failed, false));
+          setSaveStatus(saveSummary(saved, failed, false, leftover));
+          end();
           break;
         case 'cancelled':
-          stopped = true;
-          setSaveStatus(saveSummary(saved, failed, stopped));
+          setSaveStatus(saveSummary(saved, failed, true, leftover || !update.cleaned));
+          end();
           break;
       }
     });
     try {
+      // The page stays busy until the save's last update arrives, which may come after this
+      // call returns: choosing other files or saving again waits for it.
       await invoke('save_tagged_copies', { version, run: id, files: chosen, edit, channel });
     } catch (error) {
-      if (id === run.current) setSaveStatus(errorText(error, 'The tagged copies could not be saved.'));
-    } finally {
       if (id === run.current) {
-        setRunning(false);
-        setCancelling(false);
+        setSaveStatus(errorText(error, 'The tagged copies could not be saved.'));
+        end();
       }
     }
   }
@@ -191,6 +219,8 @@ export function TagsPanel({ desktop }: { desktop: boolean }) {
       delete next[field];
       return next;
     });
+    // The Keep button goes away; the field it kept takes focus.
+    focusNext.current = () => document.getElementById(`${formId}-${field}-input`);
   }
 
   /** The current cover of the chosen files, in words. */
@@ -311,19 +341,38 @@ export function TagsPanel({ desktop }: { desktop: boolean }) {
             Cover. {currentCover()} {coverChange}
           </p>
           <div className="row">
-            <button type="button" className="btn btn-quiet" disabled={!desktop || busy || chosen.length === 0} onClick={() => void chooseCover()}>
+            <button
+              ref={chooseCoverButton}
+              type="button"
+              className="btn btn-quiet"
+              disabled={!desktop || busy || chosen.length === 0}
+              onClick={() => void chooseCover()}
+            >
               Choose a JPEG or PNG
             </button>
             <button
               type="button"
               className="btn btn-quiet"
               disabled={busy || chosen.length === 0 || cover.change === 'clear'}
-              onClick={() => setCover({ change: 'clear' })}
+              onClick={() => {
+                setCover({ change: 'clear' });
+                // This button is now disabled; the one that undoes it takes focus.
+                focusNext.current = () => keepCoverButton.current;
+              }}
             >
               Remove the cover
             </button>
             {cover.change !== 'keep' && (
-              <button type="button" className="btn btn-quiet" disabled={busy} onClick={() => setCover({ change: 'keep' })}>
+              <button
+                ref={keepCoverButton}
+                type="button"
+                className="btn btn-quiet"
+                disabled={busy}
+                onClick={() => {
+                  setCover({ change: 'keep' });
+                  focusNext.current = () => chooseCoverButton.current;
+                }}
+              >
                 Keep the cover as it is
               </button>
             )}
