@@ -44,7 +44,7 @@ export function PagesPanel({
   names: string[];
   details: (FileDetail | undefined)[];
   /** Why no chosen file can be read, when that is known. */
-  unreadable?: string | null;
+  unreadable?: string | Message | null;
   /** Called when a change has ended, however it ended. */
   onEnded?: () => void;
 }) {

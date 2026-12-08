@@ -29,17 +29,18 @@ interface AppInfo {
   version: string;
 }
 
+/** The tools, in the order they are shown. Each one's name and plan are in the catalogue. */
 const TOOLS = [
-  { name: 'Convert', plan: 'Convert audio, video, images and documents between formats.' },
-  { name: 'Compress', plan: 'Shrink audio, video, images and PDFs using quality presets.' },
-  { name: 'Merge', plan: 'Join PDFs, audio tracks or compatible video clips in your order.' },
-  { name: 'Split', plan: 'Cut PDFs by page range, and audio or video by time.' },
-  { name: 'Pages', plan: 'Rotate, delete or extract PDF pages without re-rendering them.' },
-  { name: 'Metadata', plan: 'Remove the location, or all personal data, from photos without changing them.' },
-  { name: 'Rename', plan: 'Rename many files with patterns, numbering and a preview first.' },
-  { name: 'Checksums', plan: 'Calculate SHA-256 checksums and compare them with an expected value.' },
-  { name: 'Tags', plan: 'Edit the title, artist, album and cover of music files, one or many at once.' },
-  { name: 'Duplicates', plan: 'Find files with the same content and move extra copies to the Recycle Bin.' },
+  'convert',
+  'compress',
+  'merge',
+  'split',
+  'pages',
+  'metadata',
+  'rename',
+  'checksums',
+  'tags',
+  'duplicates',
 ] as const;
 
 type Tool = (typeof TOOLS)[number];
@@ -60,62 +61,31 @@ type PickOutcome =
   | { kind: 'chosen'; names: string[]; skipped: string | null; generation: number }
   | { kind: 'cancelled' | 'stale' };
 
-const IGNORED_DROP =
-  'Dropped files were ignored. Files can only be dropped in Convert, Compress, Merge, Split, Pages or Metadata, and the chosen files are unchanged.';
-
-const OPEN_FAILED = 'The files Convertit was asked to open could not be opened. Choose them instead.';
-
-const ACTIVATE_FAILED =
-  'Could not enable dropping or choosing files. Switch tools and back to try again.';
-const LEAVE_FAILED =
-  'Could not leave this tool safely, so it is still showing. Try again, or restart Convertit.';
+const IGNORED_DROP: Message = { key: 'shell.ignoredDrop' };
+const OPEN_FAILED: Message = { key: 'shell.openFailed' };
+const ACTIVATE_FAILED: Message = { key: 'shell.activateFailed' };
+const LEAVE_FAILED: Message = { key: 'shell.leaveFailed' };
 
 /** The tools that share the chosen files; other tools have their own. */
-type InputTool = 'convert' | 'compress' | 'merge' | 'split' | 'pages' | 'metadata';
+const INPUT_TOOLS = ['convert', 'compress', 'merge', 'split', 'pages', 'metadata'] as const;
+type InputTool = (typeof INPUT_TOOLS)[number];
 
-/** The tool's name when it shares the chosen files, or `null`. */
+/** The tool when it shares the chosen files, or `null`. */
 function inputTool(tool: Tool): InputTool | null {
-  switch (tool.name) {
-    case 'Convert':
-      return 'convert';
-    case 'Compress':
-      return 'compress';
-    case 'Merge':
-      return 'merge';
-    case 'Split':
-      return 'split';
-    case 'Pages':
-      return 'pages';
-    case 'Metadata':
-      return 'metadata';
-    default:
-      return null;
-  }
+  return (INPUT_TOOLS as readonly Tool[]).includes(tool) ? (tool as InputTool) : null;
 }
 
 function usesInputs(tool: Tool) {
   return inputTool(tool) !== null;
 }
 
-const DROP_HINTS: Record<InputTool, string> = {
-  convert: 'Drop MP4, M4A or WAV files, or JPEG, PNG or WebP images, here, or',
-  compress: 'Drop the PDF files to compress here, or',
-  merge: 'Drop the MP4, M4A, WAV or PDF files to merge here, or',
-  split: 'Drop the MP4, M4A, WAV or PDF file to split here, or',
-  pages: 'Drop the PDF file to change here, or',
-  metadata: 'Drop the JPEG, PNG or WebP photos to clean here, or',
-};
-
-function countLabel(count: number) {
-  return `${count} file${count === 1 ? '' : 's'}`;
-}
-
-function itemLabel(count: number) {
-  return `${count} item${count === 1 ? '' : 's'}`;
-}
-
-function skippedSuffix(skipped: string | null) {
-  return skipped ? ` ${skipped}.` : '';
+/** "3 files chosen." or, with what Rust skipped, "3 files chosen. 1 item skipped: 1 folder." */
+function chosenMessage(
+  count: number,
+  skipped: string | null,
+  plain: 'shell.chosen' | 'shell.opened' | 'shell.dropped',
+): Message {
+  return skipped ? { key: `${plain}Skipped`, params: { count, skipped } } : { key: plain, params: { count } };
 }
 
 function InputPicker({
@@ -134,7 +104,7 @@ function InputPicker({
   /** True only once Rust has acknowledged that Convert is the active workspace. */
   ready: boolean;
   /** Workspace-level notice for drops that Rust ignored; `''` clears it. Must be stable. */
-  onDropNotice: (message: string) => void;
+  onDropNotice: (message: string | Message) => void;
   /** Rust holds files Convertit was started with, or started again with. Must be stable. */
   onFilesWaiting: () => void;
   /** Called when a conversion ends. */
@@ -144,9 +114,8 @@ function InputPicker({
   const [names, setNames] = useState<string[]>([]);
   const [picking, setPicking] = useState(false);
   const [dragging, setDragging] = useState(false);
-  const [status, setStatus] = useState(
-    desktop ? 'No files chosen.' : 'Open the desktop app to choose files.',
-  );
+  // Kept as a message, since the drop subscription below sets it with no translator.
+  const [status, setStatus] = useState<string | Message>({ key: desktop ? 'shell.noFiles' : 'shell.desktopOnly' });
   const [details, setDetails] = useState<(FileDetail | undefined)[]>([]);
   // Kept as a message, not text, so it follows the language. `inspect` itself uses no
   // translator, since the drop subscription below keeps the first `inspect` it was given.
@@ -154,7 +123,7 @@ function InputPicker({
   // While files are being read, their count is read out at most every few seconds.
   const [reading, setReading] = useState(false);
   // Set when no file can be read at all, so Convert says why instead of waiting.
-  const [unreadable, setUnreadable] = useState<string | null>(null);
+  const [unreadable, setUnreadable] = useState<string | Message | null>(null);
   // Counts accepted selections, so Convert can tell a new pick from the same names.
   const [selection, setSelection] = useState(0);
   // The native selection the details describe; Convert starts only from that one.
@@ -170,7 +139,7 @@ function InputPicker({
     setGeneration(null);
     setDetails([]);
     setUnreadable(null);
-    setInspectStatus(`Reading ${countLabel(count)}…`);
+    setInspectStatus({ key: 'shell.reading', params: { count } });
     setReading(true);
     let read = 0;
     let failed = 0;
@@ -186,7 +155,7 @@ function InputPicker({
             next[update.index] = detail;
             return next;
           });
-          setInspectStatus(`Read ${read} of ${countLabel(count)}…`);
+          setInspectStatus({ key: 'shell.readOf', params: { read, count } });
           break;
         }
         case 'done':
@@ -202,7 +171,7 @@ function InputPicker({
     });
     invoke('inspect_inputs', { generation: selected, channel }).catch((error) => {
       if (run === inspectRun.current) {
-        const message = typeof error === 'string' ? error : 'Files could not be read.';
+        const message: string | Message = typeof error === 'string' ? error : { key: 'shell.readFailed' };
         setInspectStatus(message);
         setReading(false);
         setUnreadable(message);
@@ -221,24 +190,23 @@ function InputPicker({
           break;
         case 'checking':
           onDropNotice('');
-          setStatus(
-            update.opened
-              ? `Checking ${itemLabel(update.count)} to open…`
-              : `Checking ${itemLabel(update.count)} from the drop…`,
-          );
+          setStatus({
+            key: update.opened ? 'shell.checkingOpen' : 'shell.checkingDrop',
+            params: { count: update.count },
+          });
           break;
         case 'accepted':
           setNames(update.names);
           inspect(update.names.length, update.generation);
           setStatus(
-            `${countLabel(update.names.length)} ${update.opened ? 'opened' : 'chosen from the drop'}.${skippedSuffix(update.skipped)}`,
+            chosenMessage(update.names.length, update.skipped, update.opened ? 'shell.opened' : 'shell.dropped'),
           );
           break;
         case 'filesWaiting':
           onFilesWaiting();
           break;
         case 'rejected':
-          setStatus(`${update.message} Previous selection kept.`);
+          setStatus({ key: 'shell.selectionKept', params: { error: update.message } });
           break;
         case 'ignored':
           onDropNotice(IGNORED_DROP);
@@ -248,37 +216,34 @@ function InputPicker({
       }
     });
     invoke('watch_input_drops', { channel }).catch(() =>
-      setStatus('Dropping files is unavailable. Use Choose files instead.'),
+      setStatus({ key: 'shell.dropUnavailable' }),
     );
   }, [desktop, onDropNotice, onFilesWaiting]);
 
   async function chooseFiles() {
     if (picking) return;
     setPicking(true);
-    setStatus('Waiting for the file dialog…');
+    setStatus({ key: 'shell.waiting' });
     try {
       const outcome = await invoke<PickOutcome>('choose_input_files');
       switch (outcome.kind) {
         case 'cancelled':
           setStatus(
-            names.length
-              ? `Dialog cancelled. Still ${countLabel(names.length)} chosen.`
-              : 'Dialog cancelled. No files chosen.',
+            names.length ? { key: 'shell.stillChosen', params: { count: names.length } } : { key: 'shell.noneChosen' },
           );
           break;
         case 'stale':
-          setStatus('You left Convert before the dialog closed. Previous selection kept.');
+          setStatus({ key: 'shell.stale' });
           break;
         case 'chosen':
           setNames(outcome.names);
           inspect(outcome.names.length, outcome.generation);
-          setStatus(`${countLabel(outcome.names.length)} chosen.${skippedSuffix(outcome.skipped)}`);
+          setStatus(chosenMessage(outcome.names.length, outcome.skipped, 'shell.chosen'));
           break;
       }
     } catch (error) {
-      setStatus(
-        `${typeof error === 'string' ? error : 'Could not choose files.'} Previous selection kept.`,
-      );
+      const failed: string | Message = typeof error === 'string' ? error : { key: 'shell.chooseFailed' };
+      setStatus({ key: 'shell.selectionKept', params: { error: failed } });
     } finally {
       setPicking(false);
     }
@@ -286,23 +251,23 @@ function InputPicker({
 
   return (
     <section className="picker" aria-labelledby="picker-title">
-      <h3 id="picker-title">Input files</h3>
+      <h3 id="picker-title">{t('shell.inputTitle')}</h3>
       <div className="dropzone" data-dragging={dragging || undefined} aria-busy={picking}>
-        <p>{dragging ? 'Release to add the dropped files.' : DROP_HINTS[tool]}</p>
+        <p>{t(dragging ? 'shell.release' : `shell.dropHint.${tool}`)}</p>
         <button
           type="button"
           className="btn"
           disabled={!desktop || !ready || picking}
           onClick={chooseFiles}
         >
-          {picking ? 'Choosing…' : 'Choose files'}
+          {t(picking ? 'shell.choosing' : 'shell.choose')}
         </button>
       </div>
-      <p role="status">{status}</p>
+      <p role="status">{say(status, t)}</p>
       {/* Always mounted, so its live region is in place before the first file is read. */}
       <StatusLine text={names.length > 0 ? say(inspectStatus, t) : ''} urgent={!reading} />
       {names.length > 0 && tool === 'convert' && (
-        <ol className="files" tabIndex={0} aria-label={`Chosen files, ${countLabel(names.length)}`}>
+        <ol className="files" tabIndex={0} aria-label={t('shell.chosenList', { count: names.length })}>
           {names.map((name, index) => {
             const detail = details[index];
             return (
@@ -388,13 +353,14 @@ function InputPicker({
 }
 
 function App() {
+  const { t } = useI18n();
   const desktop = isTauri();
   const [checking, setChecking] = useState(false);
-  const [status, setStatus] = useState(
-    desktop ? 'Connection unchecked.' : 'Open the desktop app to check the connection.',
-  );
+  const [status, setStatus] = useState<Message>({
+    key: desktop ? 'shell.unchecked' : 'shell.connectionDesktopOnly',
+  });
   const [active, setActive] = useState<Tool>(TOOLS[0]);
-  const [dropNotice, setDropNotice] = useState('');
+  const [dropNotice, setDropNotice] = useState<string | Message>('');
   // Rust says when files Convertit was started with, or started again with, are waiting,
   // and says it again until the page has taken them.
   const [filesWaiting, setFilesWaiting] = useState(false);
@@ -409,17 +375,12 @@ function App() {
   // synchronously; the state mirrors it for rendering.
   const transitionRef = useRef(desktop);
   const [transitioning, setTransitioning] = useState(desktop);
-  const isConvert = active.name === 'Convert';
-  const isCompress = active.name === 'Compress';
-  const isMerge = active.name === 'Merge';
-  const isSplit = active.name === 'Split';
-  const isPages = active.name === 'Pages';
-  const isMetadata = active.name === 'Metadata';
-  const hasInputs = usesInputs(active);
-  const isRename = active.name === 'Rename';
-  const isChecksums = active.name === 'Checksums';
-  const isTags = active.name === 'Tags';
-  const isDuplicates = active.name === 'Duplicates';
+  const input = inputTool(active);
+  const hasInputs = input !== null;
+  const isRename = active === 'rename';
+  const isChecksums = active === 'checksums';
+  const isTags = active === 'tags';
+  const isDuplicates = active === 'duplicates';
 
   function beginTransition() {
     transitionRef.current = true;
@@ -510,12 +471,12 @@ function App() {
 
   async function checkDesktopConnection() {
     setChecking(true);
-    setStatus('Checking connection…');
+    setStatus({ key: 'shell.checking' });
     try {
       const info = await invoke<AppInfo>('get_app_info');
-      setStatus(`Connected to ${info.name} ${info.version}.`);
+      setStatus({ key: 'shell.connected', params: { name: info.name, version: info.version } });
     } catch {
-      setStatus('Could not connect to the desktop runtime. Try again.');
+      setStatus({ key: 'shell.connectFailed' });
     } finally {
       setChecking(false);
     }
@@ -530,8 +491,8 @@ function App() {
         </h1>
         <section className="connection" aria-labelledby="connection-title">
           <div>
-            <h2 id="connection-title">Desktop connection</h2>
-            <p role="status">{status}</p>
+            <h2 id="connection-title">{t('shell.connectionTitle')}</h2>
+            <p role="status">{say(status, t)}</p>
           </div>
           <button
             type="button"
@@ -539,35 +500,35 @@ function App() {
             disabled={!desktop || checking}
             onClick={checkDesktopConnection}
           >
-            Check connection
+            {t('shell.checkConnection')}
           </button>
         </section>
       </header>
 
       {/* A landmark, so screen reader users can jump to the tools. */}
-      <nav className="tools" aria-label="Tools">
+      <nav className="tools" aria-label={t('shell.tools')}>
         {TOOLS.map((tool) => (
           <button
-            key={tool.name}
+            key={tool}
             type="button"
             className="tool"
-            data-tool={tool.name.toLowerCase()}
+            data-tool={tool}
             aria-pressed={tool === active}
             aria-disabled={transitioning || undefined}
             onClick={() => void selectTool(tool)}
           >
-            {tool.name}
+            {t(`shell.tool.${tool}`)}
           </button>
         ))}
       </nav>
 
-      <main className="workspace" data-tool={active.name.toLowerCase()}>
-        <h2>{active.name}</h2>
-        <p className="plan">Planned: {active.plan}</p>
+      <main className="workspace" data-tool={active}>
+        <h2>{t(`shell.tool.${active}`)}</h2>
+        <p className="plan">{t('shell.planned', { plan: t(`shell.plan.${active}`) })}</p>
         <div hidden={!hasInputs}>
           <InputPicker
             desktop={desktop}
-            tool={inputTool(active) ?? 'convert'}
+            tool={input ?? 'convert'}
             ready={ready}
             onDropNotice={setDropNotice}
             onFilesWaiting={onFilesWaiting}
@@ -588,25 +549,9 @@ function App() {
           <DuplicatesPanel desktop={desktop} />
         </div>
         <p className="drop-notice" role="status">
-          {dropNotice}
+          {say(dropNotice, t)}
         </p>
-        {!isRename && !isChecksums && !isTags && !isDuplicates && (
-          <p className="note">
-            {isConvert
-              ? 'Converted files are saved next to the originals, which are never changed.'
-              : isCompress
-                ? 'Smaller copies are saved next to the originals, which are never changed.'
-                : isMerge
-                  ? 'The merged file is saved next to the first file. The originals are never changed.'
-                  : isSplit
-                    ? 'Each part is saved next to the original, which is never changed.'
-                    : isPages
-                      ? 'The new PDF is saved next to the original, which is never changed.'
-                    : isMetadata
-                      ? 'Each new file is saved next to the original, which is never changed.'
-                    : 'Not available in this build. Convertit does not open, change or save any files yet.'}
-          </p>
-        )}
+        {input && <p className="note">{t(`shell.note.${input}`)}</p>}
       </main>
     </div>
   );
