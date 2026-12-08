@@ -206,11 +206,13 @@ export function DuplicatesPanel({ desktop }: { desktop: boolean }) {
       setGone(nextGone);
       setOutcomes(nextOutcomes);
       setChosen(new Set());
-      // A file that turned out not to be a copy is neither: its own line says where it is.
       const recycled = moved.filter((outcome) => outcome === 'recycled' || outcome === 'unchecked').length;
       const left = moved.filter((outcome) => !isMoved(outcome)).length;
+      // A file that turned out not to be a copy is in the Recycle Bin and must be restored.
+      const notCopies = moved.filter((outcome) => outcome === 'putBackFailed').length;
       const parts = [t('duplicates.moved', { count: recycled })];
       if (left > 0) parts.push(t('duplicates.leftInPlace', { count: left }));
+      if (notCopies > 0) parts.push(t('duplicates.needsRestoring', { count: notCopies }));
       setMoveStatus(parts.join(' '));
     } catch (error) {
       setMoveStatus(errorText(error, { key: 'duplicates.moveFailed' }));

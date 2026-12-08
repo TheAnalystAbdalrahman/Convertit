@@ -36,17 +36,18 @@ const GROUPS: GroupView[] = [
     size: 2048,
     sha256: 'a'.repeat(64),
     files: [
-      { name: 'Photos/beach.jpg', modified: Date.UTC(2024, 0, 1) },
-      { name: 'Backup/2024/beach.jpg', modified: Date.UTC(2024, 5, 1) },
-      { name: 'Photos/beach (1).jpg', modified: Date.UTC(2023, 0, 1) },
+      { name: 'Photos/beach.jpg', pathLength: 30, modified: Date.UTC(2024, 0, 1) },
+      { name: 'Backup/2024/beach.jpg', pathLength: 50, modified: Date.UTC(2024, 5, 1) },
+      { name: 'Photos/beach (1).jpg', pathLength: 45, modified: Date.UTC(2023, 0, 1) },
     ],
   },
   {
     size: 1024,
     sha256: 'b'.repeat(64),
     files: [
-      { name: 'Photos/notes.txt', modified: null },
-      { name: 'Backup/notes.txt', modified: Date.UTC(2022, 0, 1) },
+      // Names of the same length, but the second copy's full path is shorter.
+      { name: 'Photos/notes.txt', pathLength: 60, modified: null },
+      { name: 'Backup/notes.txt', pathLength: 35, modified: Date.UTC(2022, 0, 1) },
     ],
   },
 ];
@@ -168,7 +169,7 @@ test('keep-helpers tick every copy but the newest, the oldest or the shortest pa
   await click('Keep oldest');
   assert.deepEqual(ticked(), [true, true, false, true, false]);
   await click('Keep shortest path');
-  assert.deepEqual(ticked(), [false, true, true, false, true]);
+  assert.deepEqual(ticked(), [false, true, true, true, false]);
 });
 
 test('the last copy of a file left unticked cannot be ticked', async () => {
@@ -217,6 +218,20 @@ test('copies move only after confirming, and each says what happened', async () 
   assert.strictEqual(boxes().length, 4);
   assert.deepEqual(ticked(), [false, false, false, false]);
   assert.strictEqual(document.activeElement, container.querySelectorAll('[role="status"]')[2]);
+});
+
+test('the summary says when a file that is not a copy needs restoring from the Recycle Bin', async () => {
+  await scanned();
+  invoke.mockImplementation(async (command: string) =>
+    command === 'recycle_duplicates' ? ['putBackFailed', 'unchecked'] : undefined,
+  );
+  await click(boxes()[2]);
+  await click(boxes()[4]);
+  await click('Move 2 copies to the Recycle Bin');
+  await click('Move to the Recycle Bin');
+  const summary = 'Moved 1 copy to the Recycle Bin. 1 file that is not a copy went there too and needs restoring.';
+  assert.include(statuses(), summary);
+  assert.strictEqual(document.activeElement?.textContent, summary);
 });
 
 test('a refusal from Rust is shown and nothing is marked moved', async () => {

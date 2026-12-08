@@ -16,6 +16,8 @@ export interface Skipped {
 /** One copy, as Rust shows it: its chosen folder's name and the path below it, never a full path. */
 export interface FileView {
   name: string;
+  /** How many characters its full path has: the name leaves out the folders above the chosen one. */
+  pathLength: number;
   /** Last modified, in milliseconds since 1970. */
   modified: number | null;
 }
@@ -59,7 +61,7 @@ export const placeKey = ({ group, file }: Place) => `${group}:${file}`;
 
 /**
  * Which copy of `group` `rule` keeps, of those `gone` doesn't name: the newest or oldest by date
- * (a copy with no date comes last), or the shortest name. Ties keep the first.
+ * (a copy with no date comes last), or the shortest full path. Ties keep the first.
  */
 export function keptCopy(group: GroupView, rule: KeepRule, gone: (file: number) => boolean): number | null {
   const score = (file: FileView): number => {
@@ -69,7 +71,7 @@ export function keptCopy(group: GroupView, rule: KeepRule, gone: (file: number) 
       case 'oldest':
         return file.modified === null ? Infinity : file.modified;
       case 'shortest':
-        return [...file.name].length;
+        return file.pathLength;
     }
   };
   let best: number | null = null;

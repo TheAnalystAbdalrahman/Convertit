@@ -11,23 +11,25 @@ import {
   skippedNotes,
 } from './model';
 
-const group = (files: [string, number | null][], size = 10): GroupView => ({
+/** Copies as [name, modified, full path length]; the length is the name's unless given. */
+const group = (files: [string, number | null, number?][], size = 10): GroupView => ({
   size,
   sha256: files.map(([name]) => name).join(),
-  files: files.map(([name, modified]) => ({ name, modified })),
+  files: files.map(([name, modified, pathLength]) => ({ name, modified, pathLength: pathLength ?? name.length })),
 });
 
 const none = () => false;
 
-test('each rule keeps one copy: the newest, the oldest or the shortest name', () => {
+test('each rule keeps one copy: the newest, the oldest or the shortest full path', () => {
   const copies = group([
-    ['Photos/2019/beach.jpg', 2000],
-    ['Backup/beach.jpg', 3000],
-    ['Photos/beach (copy).jpg', 1000],
+    ['Photos/2019/beach.jpg', 2000, 40],
+    ['Backup/beach.jpg', 3000, 60],
+    ['Photos/beach (copy).jpg', 1000, 50],
   ]);
   assert.strictEqual(keptCopy(copies, 'newest', none), 1);
   assert.strictEqual(keptCopy(copies, 'oldest', none), 2);
-  assert.strictEqual(keptCopy(copies, 'shortest', none), 1);
+  // The shortest name is not the shortest path: names leave out the folders above the chosen one.
+  assert.strictEqual(keptCopy(copies, 'shortest', none), 0);
 });
 
 test('a copy with no date is kept only when no copy has one, and ties keep the first', () => {
@@ -39,8 +41,7 @@ test('a copy with no date is kept only when no copy has one, and ties keep the f
   assert.strictEqual(keptCopy(copies, 'newest', none), 1);
   assert.strictEqual(keptCopy(copies, 'oldest', none), 1);
   assert.strictEqual(keptCopy(group([['a', null], ['b', null]]), 'newest', none), 0);
-  // Names are measured in characters, not UTF-16 units.
-  assert.strictEqual(keptCopy(group([['📁/x', 1], ['ab/x', 1]]), 'shortest', none), 0);
+  assert.strictEqual(keptCopy(group([['a', 1, 9], ['b', 1, 9]]), 'shortest', none), 0);
 });
 
 test('copies already moved are neither kept nor chosen again', () => {

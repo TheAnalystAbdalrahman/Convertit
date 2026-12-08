@@ -263,6 +263,10 @@ export const en = {
     },
     moved: { one: 'Moved {count} copy to the Recycle Bin.', other: 'Moved {count} copies to the Recycle Bin.' },
     leftInPlace: { one: '{count} was left in place.', other: '{count} were left in place.' },
+    needsRestoring: {
+      one: '{count} file that is not a copy went there too and needs restoring.',
+      other: '{count} files that are not copies went there too and need restoring.',
+    },
   },
   compress: {
     title: 'Compress',

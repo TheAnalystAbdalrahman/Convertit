@@ -82,6 +82,9 @@ struct Group {
 pub struct FileView {
     /// The chosen folder's name, then the path below it.
     name: String,
+    /// How many characters its full path has, for keeping the copy with the shortest path:
+    /// the name leaves out the folders above the chosen one.
+    path_length: usize,
     /// Last modified, in milliseconds since 1970.
     modified: Option<u64>,
 }
@@ -666,6 +669,7 @@ fn view(roots: &[PathBuf], group: &Group) -> GroupView {
             .iter()
             .map(|file| FileView {
                 name: shown(roots, file),
+                path_length: file.path.to_string_lossy().chars().count(),
                 modified: file
                     .modified
                     .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
@@ -1106,6 +1110,36 @@ mod tests {
 
     fn names(group: &GroupView) -> Vec<&str> {
         group.files.iter().map(|file| file.name.as_str()).collect()
+    }
+
+    /// The page keeps the copy with the shortest full path, which its names can't tell: they
+    /// leave out the folders above the chosen ones.
+    #[test]
+    fn each_copy_says_how_long_its_full_path_is() {
+        let tmp = TempDir::new("path-length");
+        let deep = tmp.file(r"a very long folder name\x\a.txt", "same");
+        let shallow = tmp.file(r"Archive\a.txt", "same");
+        let roots = [
+            tmp.0.join(r"a very long folder name\x"),
+            tmp.0.join("Archive"),
+        ];
+        let (groups, _) = scanned(&roots);
+        let mut lengths: Vec<(&str, usize)> = groups[0]
+            .files
+            .iter()
+            .map(|file| (file.name.as_str(), file.path_length))
+            .collect();
+        lengths.sort();
+        let length = |path: &Path| path.to_string_lossy().chars().count();
+        assert_eq!(
+            lengths,
+            [
+                (r"Archive\a.txt", length(&shallow)),
+                (r"x\a.txt", length(&deep))
+            ]
+        );
+        // The shorter name has the longer path.
+        assert!(lengths[1].1 > lengths[0].1);
     }
 
     #[test]
