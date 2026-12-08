@@ -21,9 +21,6 @@
 //! counted against the size the archive declares, and the zip reader checks each file's
 //! CRC.
 
-// The extract job uses this in the next change.
-#![allow(dead_code)]
-
 use std::collections::HashMap;
 use std::io::{self, Read, Seek, Write};
 use std::path::{Path, PathBuf};

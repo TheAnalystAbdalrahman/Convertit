@@ -8,9 +8,6 @@
 //! nothing is ever replaced or merged into. Cancelling or failing removes the temporary
 //! folder and everything in it. The archive itself is only read.
 
-// The commands that start this come in the next change.
-#![allow(dead_code)]
-
 use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::{self, Read, Seek, SeekFrom};

@@ -28,6 +28,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "choose_zip_items",
             "clear_zip_items",
             "start_zip",
+            "choose_archive",
+            "start_unzip",
             "inspect_inputs",
             "inspect_image_metadata",
             "retry_conversion",

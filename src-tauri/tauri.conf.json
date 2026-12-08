@@ -46,6 +46,8 @@
             "allow-choose-zip-items",
             "allow-clear-zip-items",
             "allow-start-zip",
+            "allow-choose-archive",
+            "allow-start-unzip",
             "allow-inspect-inputs",
             "allow-inspect-image-metadata",
             "allow-retry-conversion",
