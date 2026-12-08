@@ -215,7 +215,10 @@ export const en = {
       one: '{count} folder was left out: it is not on a local drive, is reached through a link, or is a system folder.',
       other: '{count} folders were left out: each is not on a local drive, is reached through a link, or is a system folder.',
     },
-    listSeparator: ', ',
+    /** Two folder names in a list; a longer list nests one inside the next. */
+    namesJoin: '{first}, {next}',
+    /** One sentence after another. */
+    then: '{first} {next}',
     dialogCancelled: 'Dialog cancelled. No folders chosen.',
     dialogCancelledKept: 'Dialog cancelled. Previous folders kept.',
     chooseFailed: 'The folders could not be chosen.',
@@ -733,6 +736,9 @@ export const en = {
     saveFailed: 'The tagged copies could not be saved.',
   },
   shell: {
+    language: 'Language',
+    /** This language's name, in this language. */
+    languageName: 'English',
     tools: 'Tools',
     tool: {
       convert: 'Convert',

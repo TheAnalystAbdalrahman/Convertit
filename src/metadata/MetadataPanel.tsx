@@ -3,7 +3,7 @@ import { useEffect, useId, useRef, useState } from 'react';
 import { applyEvent, type BatchEvent, type BatchItem, isActive, type Row, rowStatus } from '../convert/queue';
 import { VirtualList } from '../convert/VirtualList';
 import { StatusLine } from '../StatusLine';
-import { say, useI18n } from '../i18n/i18n';
+import { type Message, say, useI18n } from '../i18n/i18n';
 import {
   describeFinding,
   type Finding,
@@ -34,7 +34,7 @@ interface Reading {
   failed: string | null;
 }
 
-function errorText(error: unknown, fallback: string) {
+function errorText(error: unknown, fallback: Message): string | Message {
   return typeof error === 'string' ? error : fallback;
 }
 
@@ -68,7 +68,7 @@ export function MetadataPanel({
   const [batch, setBatch] = useState<Run | null>(null);
   const [cancelling, setCancelling] = useState(false);
   const [stopping, setStopping] = useState<ReadonlySet<number>>(new Set());
-  const [notice, setNotice] = useState('');
+  const [notice, setNotice] = useState<string | Message>('');
   const run = useRef(0);
   const pending = useRef<{ run: number; cancel: boolean } | null>(null);
 
@@ -100,7 +100,7 @@ export function MetadataPanel({
       );
     });
     invoke('inspect_image_metadata', { generation, channel }).catch((error: unknown) => {
-      if (live) setReading({ generation, findings: new Map(), failed: errorText(error, '') });
+      if (live) setReading({ generation, findings: new Map(), failed: typeof error === 'string' ? error : '' });
     });
     return () => {
       live = false;
@@ -114,12 +114,12 @@ export function MetadataPanel({
   const current = reading?.generation === generation ? reading : null;
   const findingAt = (index: number): Finding | undefined =>
     current?.findings.get(index) ??
-    (current?.failed != null ? { error: current.failed || t('metadata.readFailed') } : undefined);
+    (current?.failed != null ? { error: current.failed || { key: 'metadata.readFailed' } } : undefined);
 
   const rowsPlanned: Row[] = [];
   const items: BatchItem[] = [];
   names.forEach((name, index) => {
-    const reason = metadataBlocker(findingAt(index), mode, t);
+    const reason = metadataBlocker(findingAt(index), mode);
     if (reason) {
       rowsPlanned.push({ name, item: null, state: { stage: 'skipped', reason }, outcome: null });
     } else {
@@ -164,7 +164,7 @@ export function MetadataPanel({
     } catch (error) {
       if (currentRun !== run.current) return;
       setBatch(null);
-      setNotice(errorText(error, t('metadata.startFailed')));
+      setNotice(errorText(error, { key: 'metadata.startFailed' }));
       return;
     } finally {
       // An older run answering late must not clear a newer run's pending start.
@@ -180,7 +180,7 @@ export function MetadataPanel({
     } catch (error) {
       if (currentRun !== run.current) return;
       setCancelling(false);
-      setNotice(errorText(error, t('metadata.cancelFailed')));
+      setNotice(errorText(error, { key: 'metadata.cancelFailed' }));
     }
   }
 
@@ -197,7 +197,7 @@ export function MetadataPanel({
     try {
       await invoke<boolean>('cancel_batch_item', { job: batch.job, item });
     } catch (error) {
-      setNotice(errorText(error, t('metadata.cancelFailed')));
+      setNotice(errorText(error, { key: 'metadata.cancelFailed' }));
     }
   }
 
@@ -207,7 +207,7 @@ export function MetadataPanel({
     try {
       await invoke('show_batch_output', { job: batch.job, item });
     } catch (error) {
-      setNotice(errorText(error, t('metadata.folderFailed')));
+      setNotice(errorText(error, { key: 'metadata.folderFailed' }));
     }
   }
 
@@ -222,7 +222,7 @@ export function MetadataPanel({
   function preview(index: number, row: Row): string {
     const finding = findingAt(index);
     if (!finding) return t('metadata.reading');
-    if ('error' in finding) return finding.error;
+    if ('error' in finding) return say(finding.error, t);
     const holds = describeFinding(finding, t);
     const plan = row.state.stage === 'skipped' ? say(row.state.reason, t) : t('metadata.willRemove');
     return t('metadata.preview', { holds, plan });
@@ -351,7 +351,7 @@ export function MetadataPanel({
         </button>
       )}
       <p role="alert" className="warning" hidden={!notice}>
-        {notice}
+        {say(notice, t)}
       </p>
     </section>
   );

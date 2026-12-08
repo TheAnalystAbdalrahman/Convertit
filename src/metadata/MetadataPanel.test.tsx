@@ -2,6 +2,7 @@
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, assert, beforeEach, test, vi } from 'vitest';
+import { I18nProvider, type Locale } from '../i18n/i18n';
 import { axeProblems } from '../testing/axe';
 import type { BatchEvent } from '../convert/queue';
 import type { Found, MetadataUpdate } from './model';
@@ -132,6 +133,23 @@ test('shows what each photo holds, then removes the location from those that hav
   assert.equal(rows()[1], 'b.pngCanon EOS R5 · Will be removed');
   assert.deepEqual(hints(), ['2 of 4 files have something to remove. The rest are skipped, with the reason shown.']);
   assert.equal(status(), '');
+});
+
+test('a running batch says why a file is skipped in the language shown', async () => {
+  respond();
+  const page = (locale: Locale) => (
+    <I18nProvider locale={locale}>
+      <MetadataPanel desktop selection={1} generation={4} names={['a.jpg', 'b.png']} />
+    </I18nProvider>
+  );
+  act(() => root.render(page('en')));
+  await settle();
+  read([PHONE, CAMERA]);
+  await act(async () => button('Remove location')!.click());
+  assert.include(rows()[1], 'Nothing to remove: it holds no location.');
+  act(() => root.render(page('ar')));
+  assert.include(rows()[1], 'لا شيء لإزالته: لا يحتوي على موقع.');
+  assert.notInclude(rows()[1], 'Nothing to remove');
 });
 
 test('all personal data takes every file holding any, and says when one had nothing', async () => {

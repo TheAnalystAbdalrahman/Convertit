@@ -24,6 +24,14 @@ function errorText(error: unknown, fallback: Message): string | Message {
   return typeof error === 'string' ? error : fallback;
 }
 
+/** Folder names as a list in the language shown: each joined to the next by a message, so
+ * the list follows a change of language. */
+function nameList(names: string[]): string | Message {
+  return names
+    .slice(1)
+    .reduce<string | Message>((first, next) => ({ key: 'duplicates.namesJoin', params: { first, next } }), names[0] ?? '');
+}
+
 type Progress = { phase: 'listing'; files: number } | { phase: 'comparing'; files: number; done: number; total: number };
 
 const RULES: { rule: KeepRule; key: 'duplicates.keepNewest' | 'duplicates.keepOldest' | 'duplicates.keepShortest' }[] = [
@@ -96,13 +104,16 @@ export function DuplicatesPanel({ desktop }: { desktop: boolean }) {
       setVersion(pick.version);
       clearResults();
       setScanStatus('');
-      const names = pick.names.join(t('duplicates.listSeparator'));
-      const chosenText = t('duplicates.chosen', { count: pick.names.length, names });
-      setPickStatus(pick.skipped ? `${chosenText} ${t('duplicates.leftOut', { count: pick.skipped })}` : chosenText);
+      const chosenText: Message = { key: 'duplicates.chosen', params: { count: pick.names.length, names: nameList(pick.names) } };
+      setPickStatus(
+        pick.skipped
+          ? { key: 'duplicates.then', params: { first: chosenText, next: { key: 'duplicates.leftOut', params: { count: pick.skipped } } } }
+          : chosenText,
+      );
     } catch (error) {
       const message = errorText(error, { key: 'duplicates.chooseFailed' });
       setPickStatus(
-        version === null ? message : { key: 'duplicates.previousKept', params: { message: say(message, t) } },
+        version === null ? message : { key: 'duplicates.previousKept', params: { message } },
       );
     } finally {
       setPicking(false);
@@ -210,10 +221,10 @@ export function DuplicatesPanel({ desktop }: { desktop: boolean }) {
       const left = moved.filter((outcome) => !isMoved(outcome)).length;
       // A file that turned out not to be a copy is in the Recycle Bin and must be restored.
       const notCopies = moved.filter((outcome) => outcome === 'putBackFailed').length;
-      const parts = [t('duplicates.moved', { count: recycled })];
-      if (left > 0) parts.push(t('duplicates.leftInPlace', { count: left }));
-      if (notCopies > 0) parts.push(t('duplicates.needsRestoring', { count: notCopies }));
-      setMoveStatus(parts.join(' '));
+      const parts: Message[] = [{ key: 'duplicates.moved', params: { count: recycled } }];
+      if (left > 0) parts.push({ key: 'duplicates.leftInPlace', params: { count: left } });
+      if (notCopies > 0) parts.push({ key: 'duplicates.needsRestoring', params: { count: notCopies } });
+      setMoveStatus(parts.reduce((first, next) => ({ key: 'duplicates.then', params: { first, next } })));
     } catch (error) {
       setMoveStatus(errorText(error, { key: 'duplicates.moveFailed' }));
     } finally {

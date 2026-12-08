@@ -2,8 +2,20 @@
 import { act, createElement } from 'react';
 import { createRoot } from 'react-dom/client';
 import { assert, test } from 'vitest';
+import { ar } from './ar';
 import { en } from './en';
-import { createI18n, I18nProvider, LOCALES, pickLocale, say, useI18n, type I18n, type Plural } from './i18n';
+import {
+  createI18n,
+  I18nProvider,
+  languageName,
+  LOCALES,
+  pickLocale,
+  say,
+  textDirection,
+  useI18n,
+  type I18n,
+  type Plural,
+} from './i18n';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -58,9 +70,83 @@ test('a key that names a group, or no message, is refused', () => {
 test('the language comes from the first wanted one Convertit has, else English', () => {
   assert.strictEqual(pickLocale(['en-GB', 'ar']), 'en');
   assert.strictEqual(pickLocale(['xx', 'EN-us']), 'en');
+  assert.strictEqual(pickLocale(['fr-FR', 'ar-EG']), 'ar');
   assert.strictEqual(pickLocale([]), 'en');
   assert.strictEqual(pickLocale(['zz']), 'en');
-  assert.deepEqual(LOCALES, ['en']);
+  assert.deepEqual(LOCALES, ['en', 'ar']);
+});
+
+test('Arabic is written right to left, and each language is named in itself', () => {
+  assert.strictEqual(textDirection('en'), 'ltr');
+  assert.strictEqual(textDirection('ar'), 'rtl');
+  assert.deepEqual(LOCALES.map(languageName), ['English', 'العربية']);
+});
+
+test('the Arabic catalogue counts files in each of its six forms', () => {
+  const { t } = createI18n('ar', ar);
+  const chosen = (count: number) => t('shell.chosen', { count });
+  const digits = new Intl.NumberFormat('ar');
+  assert.strictEqual(chosen(0), `اختير ${digits.format(0)} ملف.`);
+  assert.strictEqual(chosen(1), 'اختير ملف واحد.');
+  assert.strictEqual(chosen(2), 'اختير ملفان.');
+  assert.strictEqual(chosen(3), `اختير ${digits.format(3)} ملفات.`);
+  assert.strictEqual(chosen(11), `اختير ${digits.format(11)} ملفًا.`);
+  assert.strictEqual(chosen(100), `اختير ${digits.format(100)} ملف.`);
+  // After a preposition the dual takes its other form.
+  assert.strictEqual(t('shell.reading', { count: 2 }), 'جارٍ قراءة ملفين…');
+});
+
+test('Arabic counted lines keep their number, take the right case, and say آخر once', () => {
+  const { t } = createI18n('ar', ar);
+  const digits = new Intl.NumberFormat('ar');
+  // The dual after a preposition or a verbal noun takes its other form.
+  assert.strictEqual(t('merge.total', { count: 2 }), 'سيحتوي ملف PDF المدمج على صفحتين.');
+  assert.strictEqual(t('pages.makes', { count: 2, name: 'a.pdf' }), 'يُنشئ a.pdf من صفحتين.');
+  assert.strictEqual(t('rename.renamed', { count: 2 }), 'أُعيدت تسمية ملفين. يمكنك التراجع عن ذلك.');
+  assert.include(t('rename.unlisted', { count: 2 }), 'فحص مجلدين');
+  assert.strictEqual(t('inspect.read', { count: 2 }), 'تمت قراءة ملفين.');
+  assert.include(t('pages.hint', { count: 2 }), 'على صفحتين.');
+  assert.include(t('split.rangesHint', { count: 2 }), 'على صفحتين.');
+  // Counted on its own, the dual and its adjective are both nominative.
+  assert.strictEqual(t('rename.invalidCount', { count: 2 }), 'اسمان غير صالحان');
+  // "Merged with other files": آخر once, agreeing with its noun.
+  assert.strictEqual(t('history.mergeWith', { count: 1 }), 'دمج مع ملف آخر');
+  assert.strictEqual(t('history.mergeWith', { count: 2 }), 'دمج مع ملفين آخرين');
+  assert.strictEqual(t('history.mergeWith', { count: 3 }), `دمج مع ${digits.format(3)} ملفات أخرى`);
+  assert.strictEqual(t('history.mergeWith', { count: 11 }), `دمج مع ${digits.format(11)} ملفًا آخر`);
+  // The batch size is the files examined, not the files read.
+  assert.strictEqual(
+    t('inspect.someUnreadable', { count: 5, failed: 2 }),
+    `فُحصت الملفات (${digits.format(5)}). تعذّرت قراءة ${digits.format(2)} منها؛ والبقية جاهزة.`,
+  );
+  assert.strictEqual(t('duplicates.leftInPlace', { count: 2 }), 'بقيت نسختان في مكانهما.');
+  assert.strictEqual(t('job.notAac', { codec: t('job.unknownCodec') }).split('،')[0], 'هذا المسار بصيغة غير معروفة وليس AAC');
+});
+
+test('every Arabic message keeps the placeholders of its English one', () => {
+  const placeholders = (text: string) => [...text.matchAll(/\{(\w+)\}/g)].map((match) => match[1]).sort();
+  const walk = (english: unknown, arabic: unknown, path: string) => {
+    if (typeof english === 'string') {
+      assert.isString(arabic, path);
+      assert.deepEqual(placeholders(arabic as string), placeholders(english), path);
+      return;
+    }
+    const forms = english as Record<string, unknown>;
+    if (typeof forms.other === 'string') {
+      // Every form needs the same values, but a form may say its number in words, as in ملف واحد.
+      const wanted = placeholders(forms.other as string).filter((name) => name !== 'count');
+      for (const [form, text] of Object.entries(arabic as Record<string, string>)) {
+        assert.deepEqual(
+          placeholders(text).filter((name) => name !== 'count'),
+          wanted,
+          `${path}.${form}`,
+        );
+      }
+      return;
+    }
+    for (const [key, value] of Object.entries(forms)) walk(value, (arabic as Record<string, unknown>)[key], `${path}.${key}`);
+  };
+  walk(en, ar, 'ar');
 });
 
 test('every English message is text or plural forms with `other`', () => {

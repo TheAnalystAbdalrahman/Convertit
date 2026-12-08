@@ -6,7 +6,7 @@ import { parseAst } from 'rolldown/parseAst';
 import { assert, test } from 'vitest';
 
 /** The catalogues, where interface text belongs. */
-const CATALOGUES = new Set(['i18n/en.ts']);
+const CATALOGUES = new Set(['i18n/en.ts', 'i18n/ar.ts']);
 
 /** Words a file may still hold, by file, because they are not interface text. */
 const KEPT: Record<string, string[]> = {
