@@ -429,6 +429,14 @@ mod com {
 
     /// Moves `path` to the Recycle Bin, and says where it is there.
     pub(super) fn recycle(path: &Path) -> Result<Option<PathBuf>, RecycleError> {
+        recycle_then(path, || ())
+    }
+
+    /// As [`recycle`], calling `after_move` as soon as the shell is done.
+    pub(super) fn recycle_then(
+        path: &Path,
+        after_move: impl FnOnce(),
+    ) -> Result<Option<PathBuf>, RecycleError> {
         let Some(_apartment) = Apartment::enter() else {
             return Err(RecycleError::Failed);
         };
@@ -464,6 +472,7 @@ mod com {
             (table.unadvise)(operation.0, cookie);
             performed
         };
+        after_move();
         // SAFETY: `sink.0` is the `Sink` made above, still held.
         let state = unsafe { &*(sink.0 as *const Sink) };
         if state.refused.load(Ordering::Acquire) {
@@ -476,11 +485,10 @@ mod com {
         if performed < 0 || asked < 0 || aborted != 0 || recycled.is_null() {
             return Err(RecycleError::Failed);
         }
-        // Only a file gone from where it was counts as moved.
-        if std::fs::symlink_metadata(path).is_ok() {
-            return Err(RecycleError::Failed);
-        }
-        Ok(display_path(recycled))
+        // The shell has said the file is in the Recycle Bin, so whatever is at its old path
+        // now is another file. A place that holds nothing (the Recycle Bin emptied since)
+        // can't be checked.
+        Ok(display_path(recycled).filter(|at| std::fs::symlink_metadata(at).is_ok()))
     }
 
     /// Where a shell item is on disk.
@@ -605,6 +613,27 @@ mod tests {
         fs::remove_file(&file).unwrap();
         assert!(put_back(&recycled, &file));
         assert!(!recycled.exists() && !record.exists());
+        assert_eq!(fs::read_to_string(&file).unwrap(), "the same content");
+    }
+
+    /// A file made at the old path just after the move doesn't hide where the moved file went.
+    #[test]
+    fn a_file_made_in_its_place_after_the_move_does_not_hide_it() {
+        let tmp = TempDir::new("remade");
+        let file = tmp.0.join("copy.txt");
+        fs::write(&file, "the same content").unwrap();
+        let path = file.clone();
+        let result = std::thread::spawn(move || {
+            com::recycle_then(&path, || fs::write(&path, "a new file").unwrap())
+        })
+        .join()
+        .unwrap();
+        let recycled = result.unwrap().expect("the shell names the recycled item");
+        assert_eq!(fs::read_to_string(&recycled).unwrap(), "the same content");
+        assert_eq!(fs::read_to_string(&file).unwrap(), "a new file");
+        assert!(!put_back(&recycled, &file));
+        fs::remove_file(&file).unwrap();
+        assert!(put_back(&recycled, &file));
         assert_eq!(fs::read_to_string(&file).unwrap(), "the same content");
     }
 
