@@ -3,6 +3,7 @@ import type { Row } from '../convert/queue';
 import { applyEvent, batchStatus } from '../convert/queue';
 import { compressBlocker, compressRowStatus, compressStatus, savingText, sizeText } from './model';
 import { t } from '../testing/english';
+import { say } from '../i18n/i18n';
 
 test('sizes read as Rust writes them', () => {
   assert.equal(sizeText(300), '1 KB');
@@ -10,17 +11,18 @@ test('sizes read as Rust writes them', () => {
   assert.equal(sizeText(5 * 1024 * 1024 + 300 * 1024), '5.3 MB');
   assert.equal(sizeText(12 * 1024 * 1024 + 300 * 1024), '12 MB');
   assert.equal(sizeText(1.5 * 1024 ** 3), '1.5 GB');
-  assert.equal(savingText({ before: 2_000_000, after: 1_500_000 }), '1.9 MB to 1.4 MB, 25% smaller');
-  assert.equal(savingText({ before: 1_000_000, after: 999_000 }), '977 KB to 976 KB, slightly smaller');
+  assert.equal(savingText({ before: 2_000_000, after: 1_500_000 }, t), '1.9 MB to 1.4 MB, 25% smaller');
+  assert.equal(savingText({ before: 1_000_000, after: 999_000 }, t), '977 KB to 976 KB, slightly smaller');
   // Exact savings are not rounded down by floating point.
-  assert.equal(savingText({ before: 100_000, after: 71_000 }), '98 KB to 69 KB, 29% smaller');
+  assert.equal(savingText({ before: 100_000, after: 71_000 }, t), '98 KB to 69 KB, 29% smaller');
 });
 
 test('only PDFs that could be read are compressed', () => {
   assert.isNull(compressBlocker({ pdf: { pages: 3, repaired: false } }));
-  assert.equal(compressBlocker(undefined), 'Wait until this file has been read.');
+  assert.deepEqual(compressBlocker(undefined), { key: 'compress.notRead' });
   assert.equal(compressBlocker({ error: 'This PDF needs a password.' }), 'This PDF needs a password.');
-  assert.equal(compressBlocker({ image: { format: 'png', width: 2, height: 2 } }), 'Only PDFs can be compressed so far.');
+  assert.deepEqual(compressBlocker({ image: { format: 'png', width: 2, height: 2 } }), { key: 'compress.onlyPdf' });
+  assert.equal(say(compressBlocker(undefined)!, t), 'Wait until this file has been read.');
 });
 
 const waiting = (name: string, item: number | null = 0): Row => ({
