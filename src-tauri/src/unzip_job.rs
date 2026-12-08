@@ -65,7 +65,10 @@ pub fn run(archive: &Path, cancel: &AtomicBool, report: &mut dyn FnMut(JobUpdate
         }
     };
     let discard = |message: String| {
-        let cleaned = fs::remove_dir_all(&temp).is_ok() || !temp.exists();
+        // Gone only if it is not there at all: any other error may hide what is left.
+        let cleaned = fs::remove_dir_all(&temp).is_ok()
+            || fs::symlink_metadata(&temp)
+                .is_err_and(|error| error.kind() == io::ErrorKind::NotFound);
         if cancelled() {
             JobEnd::Cancelled { cleaned }
         } else {
@@ -235,12 +238,7 @@ fn folder_stem(archive: &Path) -> String {
 /// or merges into anything already there.
 fn publish(temp: &Path, dir: &Path, stem: &str) -> Result<PathBuf, String> {
     for n in 1..=MAX_SUFFIX {
-        let name = if n == 1 {
-            stem.to_owned()
-        } else {
-            format!("{stem} ({n})")
-        };
-        let target = dir.join(name);
+        let target = dir.join(folder_name(stem, n));
         match rename_no_replace(temp, &target) {
             Ok(()) => return Ok(target),
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
@@ -255,18 +253,45 @@ fn publish(temp: &Path, dir: &Path, stem: &str) -> Result<PathBuf, String> {
     Err("No free name is left for the unpacked folder next to the archive.".into())
 }
 
+/// `stem`, or `stem (n)` from the second try on, cut so the whole name fits in the 255
+/// UTF-16 units NTFS allows one name, without the dots and spaces Windows drops.
+fn folder_name(stem: &str, n: u32) -> String {
+    use crate::output_path::{MAX_COMPONENT_UTF16, truncate_utf16};
+    let suffix = if n == 1 {
+        String::new()
+    } else {
+        format!(" ({n})")
+    };
+    let cut = truncate_utf16(stem, MAX_COMPONENT_UTF16 - suffix.len()).trim_end_matches(['.', ' ']);
+    format!("{}{suffix}", if cut.is_empty() { "Unpacked" } else { cut })
+}
+
 /// Renames `from` to `to`, failing with `AlreadyExists` when `to` exists.
 #[cfg(windows)]
 fn rename_no_replace(from: &Path, to: &Path) -> io::Result<()> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
-    let wide = |path: &Path| -> Vec<u16> {
-        path.as_os_str()
+    // MoveFileExW reads a plain path only up to 260 characters; a verbatim one, of a full
+    // path with its `.` and `..` resolved, has no such limit.
+    let wide = |path: &Path| -> io::Result<Vec<u16>> {
+        let full: Vec<u16> = std::path::absolute(path)?
+            .as_os_str()
             .encode_wide()
-            .chain(std::iter::once(0))
-            .collect()
+            .collect();
+        let prefix: Vec<u16> = r"\\?\".encode_utf16().collect();
+        let unc: Vec<u16> = r"\\?\UNC\".encode_utf16().collect();
+        let device: Vec<u16> = r"\\.\".encode_utf16().collect();
+        let mut out = if full.starts_with(&prefix) || full.starts_with(&device) {
+            full
+        } else if let Some(share) = full.strip_prefix(&prefix[..2]) {
+            [&unc[..], share].concat()
+        } else {
+            [&prefix[..], &full[..]].concat()
+        };
+        out.push(0);
+        Ok(out)
     };
-    let (from, to) = (wide(from), wide(to));
+    let (from, to) = (wide(from)?, wide(to)?);
     // SAFETY: both are NUL-terminated UTF-16 paths that outlive the call. No flags: an
     // existing `to` is never replaced.
     if unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), 0) } == 0 {
@@ -428,6 +453,46 @@ mod tests {
         assert_eq!(folder_stem(Path::new(r"C:\x\notes..zip")), "notes");
         assert_eq!(folder_stem(Path::new(r"C:\x\a.tar.zip")), "a.tar");
         assert_eq!(folder_stem(Path::new(r"C:\x\ .zip")), "Unpacked");
+    }
+
+    #[test]
+    fn a_numbered_name_still_fits_in_one_name() {
+        let long = "a".repeat(300);
+        assert_eq!(folder_name(&long, 1), "a".repeat(255));
+        assert_eq!(folder_name(&long, 2), format!("{} (2)", "a".repeat(251)));
+        assert_eq!(
+            folder_name(&long, 9999),
+            format!("{} (9999)", "a".repeat(248))
+        );
+        assert_eq!(folder_name("Photos", 3), "Photos (3)");
+        // A character outside the BMP takes two units and is never cut in half.
+        let wide = format!("{}\u{1F600}b", "a".repeat(250));
+        assert_eq!(folder_name(&wide, 2), format!("{} (2)", "a".repeat(250)));
+        // What the cut leaves at the end is trimmed as Windows would.
+        let dots = format!("{}. .x", "a".repeat(249));
+        assert_eq!(folder_name(&dots, 2), format!("{} (2)", "a".repeat(249)));
+        assert_eq!(folder_name(&".".repeat(300), 2), "Unpacked (2)");
+        for n in [1, 2, 9999] {
+            assert!(folder_name(&long, n).encode_utf16().count() <= 255);
+        }
+    }
+
+    #[test]
+    fn publishes_past_the_old_path_length_limit() {
+        let made = TempDir::new("long");
+        let dir = made.0.join("d".repeat(200)).join("e".repeat(100));
+        fs::create_dir_all(&dir).unwrap();
+        let temp = make_temp(&dir).unwrap();
+        fs::write(temp.join("f.txt"), b"x").unwrap();
+        let stem = "s".repeat(120);
+        let first = publish(&temp, &dir, &stem).unwrap();
+        assert!(first.as_os_str().len() > 260, "{}", first.display());
+        assert_eq!(fs::read(first.join("f.txt")).unwrap(), b"x");
+        // A second one takes the next name, and the first is untouched.
+        let temp = make_temp(&dir).unwrap();
+        let second = publish(&temp, &dir, &stem).unwrap();
+        assert_eq!(second, dir.join(format!("{stem} (2)")));
+        assert_eq!(names(&first), ["f.txt"]);
     }
 
     fn item(path: &str, folder: bool, size: u64) -> unzip::Item {
