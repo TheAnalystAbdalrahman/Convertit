@@ -11,9 +11,6 @@
 //! entry with the same writer as Zip archives. The decoder never gives an entry more than
 //! its declared size and checks every CRC.
 
-// The extract job uses this in the next change.
-#![allow(dead_code)]
-
 use std::collections::HashMap;
 use std::io::{self, Read, Seek};
 use std::path::Path;

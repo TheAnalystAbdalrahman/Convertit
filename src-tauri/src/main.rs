@@ -49,6 +49,7 @@ mod tag_tool;
 mod un7z;
 mod unzip;
 mod unzip_job;
+mod unzip_session;
 mod zip_create;
 mod zip_job;
 mod zip_session;
@@ -1819,6 +1820,7 @@ fn main() -> Result<(), tauri::Error> {
         .manage(duplicates::DuplicateState::default())
         .manage(tag_tool::TagState::default())
         .manage(zip_session::ZipState::default())
+        .manage(unzip_session::UnzipState::default())
         .manage(media_inspect::EngineCache::default())
         .manage(pdf_engine::PdfEngineCache::default())
         .manage(convert_job::ActiveJob::default())
@@ -1865,6 +1867,8 @@ fn main() -> Result<(), tauri::Error> {
             zip_session::choose_zip_items,
             zip_session::clear_zip_items,
             zip_session::start_zip,
+            unzip_session::choose_archive,
+            unzip_session::start_unzip,
             inspect_inputs,
             start_merge,
             retry_conversion,
