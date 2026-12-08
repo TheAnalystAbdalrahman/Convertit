@@ -19,6 +19,8 @@ use tauri::Manager;
 use tauri::ipc::Channel;
 use tauri_plugin_dialog::DialogExt;
 
+use crate::job_history::{JobHistory, Ledger};
+use crate::job_store::Partial;
 use crate::output_file::{PublishError, ReservedOutput};
 use crate::output_path::OutputPlanner;
 use crate::{checksum_list, inputs};
@@ -588,6 +590,7 @@ pub async fn export_checksums(
     }
     let _picking = claim(&state.picking).ok_or("The file dialog is already open.")?;
     let parent = window.clone();
+    let app = window.app_handle().clone();
     tauri::async_runtime::spawn_blocking(move || {
         let Some(picked) = parent
             .dialog()
@@ -603,7 +606,8 @@ pub async fn export_checksums(
         let target = picked
             .into_path()
             .map_err(|_| NOT_LOCAL_EXPORT.to_string())?;
-        let (count, saved) = export_to(&target, &paths, &hashes)?;
+        let history = app.state::<JobHistory>();
+        let (count, saved) = export_held(&target, &paths, &hashes, history.inner(), &mut || {})?;
         let name = inputs::display_names(std::slice::from_ref(&saved)).remove(0);
         Ok(ExportOutcome::Saved { count, name })
     })
@@ -674,22 +678,15 @@ fn write_reserved(reserved: &ReservedOutput, bytes: &[u8]) -> std::io::Result<()
 }
 
 /// Saves the checksums of `paths` that have one as a checksum file named like `target`, and
-/// returns how many it lists and where it went. Like every Convertit output, the list never
-/// replaces a file: it is written to a temporary file of its own and then takes the first
-/// free name, `target` or `name (1).ext` and so on, in the same folder.
-fn export_to(
-    target: &Path,
-    paths: &[PathBuf],
-    hashes: &[Option<String>],
-) -> Result<(usize, PathBuf), String> {
-    export_held(target, paths, hashes, &mut || {})
-}
-
-/// [`export_to`], calling `written` just before the list takes its name.
+/// returns how many it lists and where it went, calling `written` just before the list takes
+/// its name. Like every Convertit output, the list never replaces a file: it is written to a
+/// temporary file of its own, recorded in `ledger` while it is there, and then takes the
+/// first free name, `target` or `name (1).ext` and so on, in the same folder.
 fn export_held(
     target: &Path,
     paths: &[PathBuf],
     hashes: &[Option<String>],
+    ledger: &dyn Ledger,
     written: &mut dyn FnMut(),
 ) -> Result<(usize, PathBuf), String> {
     let folder = target.parent().ok_or(NOT_LOCAL_EXPORT)?;
@@ -718,11 +715,17 @@ fn export_held(
                 .into(),
         );
     }
-    let failed = |error: PublishError| format!("The checksum list could not be saved. {error}");
-    let mut reserved = ReservedOutput::create(folder).map_err(failed)?;
-    reserved.keep().map_err(failed)?;
-    write_reserved(&reserved, text.as_bytes())
-        .map_err(|_| "The checksum list could not be saved.".to_string())?;
+    let (reserved, partial) = reserve_list(folder, ledger)?;
+    // Forgotten only once the file is known to be gone.
+    let unsaved = |reserved: ReservedOutput| {
+        if reserved.discard().is_ok() {
+            ledger.forget(&partial);
+        }
+        "The checksum list could not be saved.".to_string()
+    };
+    if write_reserved(&reserved, text.as_bytes()).is_err() {
+        return Err(unsaved(reserved));
+    }
     written();
     // Planned from the bare name, so the name itself is the first candidate.
     let wanted = Path::new(name);
@@ -744,8 +747,37 @@ fn export_held(
         .unwrap_or_default();
     let mut planner = OutputPlanner::new(folder, existing);
     let candidates = std::iter::from_fn(|| planner.plan(wanted, &extension).ok());
-    let saved = reserved.publish_first_free(candidates).map_err(failed)?;
+    let saved = reserved.publish_first_free(candidates);
+    // A list that could not take a name removes itself as it is dropped; one that could not
+    // be removed stays recorded, and the next launch removes it.
+    if saved.is_ok() || fs::symlink_metadata(&partial.path).is_err() {
+        ledger.forget(&partial);
+    }
+    let saved = saved.map_err(saving_failed)?;
     Ok((files.len(), saved))
+}
+
+fn saving_failed(error: PublishError) -> String {
+    format!("The checksum list could not be saved. {error}")
+}
+
+/// Reserves the list's temporary file in `folder` and records it in `ledger` before keeping
+/// it. The file deletes itself if the process ends before it is recorded, and is removed at
+/// the next launch if the process ends after.
+fn reserve_list(folder: &Path, ledger: &dyn Ledger) -> Result<(ReservedOutput, Partial), String> {
+    let mut reserved = ReservedOutput::create(folder).map_err(saving_failed)?;
+    let partial = Partial::reserved(&reserved);
+    // Not recorded: dropping it removes it.
+    ledger
+        .record(&partial)
+        .map_err(|error| format!("The checksum list could not be saved. {error}"))?;
+    if let Err(error) = reserved.keep() {
+        if reserved.discard().is_ok() {
+            ledger.forget(&partial);
+        }
+        return Err(saving_failed(error));
+    }
+    Ok((reserved, partial))
 }
 
 /// Hashes `paths` in order and reports each step to `send`. Progress counts each file at
@@ -805,7 +837,44 @@ pub fn cancel_checksums(run: u64, state: tauri::State<'_, ChecksumState>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::RefCell;
     use std::sync::atomic::AtomicUsize;
+
+    /// A ledger in memory: what is recorded now, and whether recording is refused.
+    #[derive(Default)]
+    struct Book {
+        kept: RefCell<Vec<Partial>>,
+        refuse: bool,
+    }
+
+    impl Ledger for Book {
+        fn record(&self, partial: &Partial) -> Result<(), String> {
+            if self.refuse {
+                return Err("The job history could not be saved.".into());
+            }
+            // The file is still deleting itself: it is recorded before it is kept.
+            assert!(partial.path.exists());
+            self.kept.borrow_mut().push(partial.clone());
+            Ok(())
+        }
+
+        fn forget(&self, partial: &Partial) {
+            assert!(!partial.path.exists(), "forgotten while still there");
+            self.kept.borrow_mut().retain(|kept| kept != partial);
+        }
+    }
+
+    /// [`export_held`] with a fresh ledger, checking it holds nothing afterwards.
+    fn export_to(
+        target: &Path,
+        paths: &[PathBuf],
+        hashes: &[Option<String>],
+    ) -> Result<(usize, PathBuf), String> {
+        let book = Book::default();
+        let saved = export_held(target, paths, hashes, &book, &mut || {});
+        assert!(book.kept.borrow().is_empty(), "{saved:?} left a record");
+        saved
+    }
 
     /// A temporary folder that this test run created exclusively, and so may remove.
     struct TempDir(PathBuf);
@@ -1142,11 +1211,83 @@ not a line
         let source = tmp.file("source.txt", b"keep");
         let target = tmp.0.join("list.txt");
         let hashes = [Some(hash(&source).unwrap())];
-        let saved = export_held(&target, std::slice::from_ref(&source), &hashes, &mut || {
-            fs::rename(&source, &target).unwrap();
-        });
+        let book = Book::default();
+        let saved = export_held(
+            &target,
+            std::slice::from_ref(&source),
+            &hashes,
+            &book,
+            &mut || {
+                fs::rename(&source, &target).unwrap();
+            },
+        );
         assert_eq!(saved, Ok((1, tmp.0.join("list (1).txt"))));
         assert_eq!(fs::read(&target).unwrap(), b"keep");
+        assert!(book.kept.borrow().is_empty());
+    }
+
+    /// The list's temporary file is recorded from before it is kept until it takes its name,
+    /// and a list that cannot be recorded is not saved.
+    #[test]
+    fn the_list_is_recorded_while_it_is_written() {
+        let tmp = TempDir::new("export-ledger");
+        let source = tmp.file("source.txt", b"abc");
+        let hashes = [Some(hash(&source).unwrap())];
+        let book = Book::default();
+        let mut while_written = Vec::new();
+        let saved = export_held(
+            &tmp.0.join("list.txt"),
+            std::slice::from_ref(&source),
+            &hashes,
+            &book,
+            &mut || {
+                while_written = book.kept.borrow().clone();
+            },
+        );
+        assert_eq!(saved, Ok((1, tmp.0.join("list.txt"))));
+        // The temporary file, which is gone now that the list has its name.
+        assert_eq!(while_written.len(), 1);
+        assert!(!while_written[0].path.exists());
+        assert!(book.kept.borrow().is_empty());
+
+        let refusing = Book {
+            refuse: true,
+            ..Book::default()
+        };
+        let refused = export_held(
+            &tmp.0.join("other.txt"),
+            std::slice::from_ref(&source),
+            &hashes,
+            &refusing,
+            &mut || panic!("an unrecorded list was written"),
+        );
+        assert_eq!(
+            refused,
+            Err("The checksum list could not be saved. The job history could not be saved.".into())
+        );
+        let mut entries: Vec<_> = fs::read_dir(&tmp.0)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        entries.sort();
+        assert_eq!(entries, ["list.txt", "source.txt"]);
+    }
+
+    /// The process ends after the list's file is kept and before it takes its name: the next
+    /// launch removes it.
+    #[test]
+    fn a_list_a_crash_leaves_is_removed_at_the_next_launch() {
+        let tmp = TempDir::new("export-crash");
+        let jobs = tmp.0.join("jobs");
+        let history = JobHistory::new(Some(jobs.clone()));
+        let (reserved, _) = reserve_list(&tmp.0, &history).unwrap();
+        let temp = reserved.temp_path().to_path_buf();
+        write_reserved(&reserved, b"half a list").unwrap();
+        reserved.abandon();
+        drop(history);
+        assert!(temp.exists());
+        JobHistory::new(Some(jobs)).with(|_| Ok(())).unwrap();
+        assert!(!temp.exists());
     }
 
     /// Before the list takes its name, neither the folder nor one above it can be moved and
@@ -1167,6 +1308,7 @@ not a line
                 &output.join("important.txt"),
                 std::slice::from_ref(&source),
                 &hashes,
+                &Book::default(),
                 &mut || {
                     let renamed = fs::rename(&moved, tmp.0.join("moved"));
                     if renamed.is_ok() {

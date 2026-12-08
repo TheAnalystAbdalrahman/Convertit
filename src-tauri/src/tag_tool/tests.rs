@@ -49,7 +49,7 @@ struct Book {
 impl Ledger for Book {
     fn record(&self, partial: &Partial) -> Result<(), String> {
         if self.refuse {
-            return Err("The copy could not be started.".into());
+            return Err("The job history could not be saved.".into());
         }
         // The file is still deleting itself: it is recorded before it is kept.
         assert!(partial.path.exists());
