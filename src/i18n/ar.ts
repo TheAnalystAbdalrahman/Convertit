@@ -42,7 +42,7 @@ const TRACK: Noun = { one: 'مسار صوتي واحد', two: 'مساران صو
 const FOLDER: Noun = { one: 'مجلد واحد', two: 'مجلدان', few: '{count} مجلدات', many: '{count} مجلدًا', other: '{count} مجلد' };
 const FOLDERS: Noun = { ...FOLDER, two: 'مجلدين' };
 const CONFLICT: Noun = { one: 'تعارض واحد', two: 'تعارضان', few: '{count} تعارضات', many: '{count} تعارضًا', other: '{count} تعارض' };
-const BAD_NAME: Noun = { one: 'اسم غير صالح', two: 'اسمان غير صالحين', few: '{count} أسماء غير صالحة', many: '{count} اسمًا غير صالح', other: '{count} اسم غير صالح' };
+const BAD_NAME: Noun = { one: 'اسم غير صالح', two: 'اسمان غير صالحان', few: '{count} أسماء غير صالحة', many: '{count} اسمًا غير صالح', other: '{count} اسم غير صالح' };
 const COPY_PLAIN: Noun = { one: 'نسخة واحدة', two: 'نسختان', few: '{count} نسخ', many: '{count} نسخة', other: '{count} نسخة' };
 const COPY_OBJECT: Noun = { ...COPY_PLAIN, two: 'نسختين' };
 const COPY: Noun = { one: 'نسخة موسومة واحدة', two: 'نسختان موسومتان', few: '{count} نسخ موسومة', many: '{count} نسخة موسومة', other: '{count} نسخة موسومة' };
@@ -168,7 +168,7 @@ export const ar: Catalogue = {
     image: '{format} · {width} × {height}',
     pdf: plural((n) => `PDF · ${n}`, PAGE),
     pdfRepaired: plural((n) => `PDF · ${n} · تالف لكنه مقروء`, PAGE),
-    read: plural((n) => `تمت قراءة ${n}.`, FILE),
+    read: plural((n) => `تمت قراءة ${n}.`, FILES),
     oneUnreadable: 'تعذّرت قراءة الملف.',
     noneRead: { other: 'تعذّرت قراءة أي من الملفات وعددها {count}.' },
     someUnreadable: { other: 'فُحصت الملفات ({count}). تعذّرت قراءة {failed} منها؛ والبقية جاهزة.' },
@@ -420,7 +420,7 @@ export const ar: Catalogue = {
     allPages: 'الكل',
     hint: plural(
       (n) => `اكتب صفحات ونطاقات تفصل بينها فواصل، مثل 1-3، 5 أو 9-7 للترتيب العكسي. يحتوي ملف PDF هذا على ${n}.`,
-      PAGE,
+      PAGES,
     ),
     makes: plural((n) => `يُنشئ {name} من ${n}.`, PAGES),
     typeToDelete: 'اكتب الصفحات المراد حذفها.',
@@ -458,7 +458,7 @@ export const ar: Catalogue = {
     ranges: 'النطاقات',
     rangesHint: plural(
       (n) => `اكتب صفحات ونطاقات تفصل بينها فواصل، مثل 1-3، 5 أو 8- من الصفحة 8 إلى النهاية. يحتوي ملف PDF هذا على ${n}.`,
-      PAGE,
+      PAGES,
     ),
     makes: 'يُنشئ {list}.',
     makesOverlapping: 'يُنشئ {list}. بعض الصفحات في أكثر من ملف.',

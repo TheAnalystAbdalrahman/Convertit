@@ -104,6 +104,11 @@ test('Arabic counted lines keep their number, take the right case, and say آخ�
   assert.strictEqual(t('pages.makes', { count: 2, name: 'a.pdf' }), 'يُنشئ a.pdf من صفحتين.');
   assert.strictEqual(t('rename.renamed', { count: 2 }), 'أُعيدت تسمية ملفين. يمكنك التراجع عن ذلك.');
   assert.include(t('rename.unlisted', { count: 2 }), 'فحص مجلدين');
+  assert.strictEqual(t('inspect.read', { count: 2 }), 'تمت قراءة ملفين.');
+  assert.include(t('pages.hint', { count: 2 }), 'على صفحتين.');
+  assert.include(t('split.rangesHint', { count: 2 }), 'على صفحتين.');
+  // Counted on its own, the dual and its adjective are both nominative.
+  assert.strictEqual(t('rename.invalidCount', { count: 2 }), 'اسمان غير صالحان');
   // "Merged with other files": آخر once, agreeing with its noun.
   assert.strictEqual(t('history.mergeWith', { count: 1 }), 'دمج مع ملف آخر');
   assert.strictEqual(t('history.mergeWith', { count: 2 }), 'دمج مع ملفين آخرين');
