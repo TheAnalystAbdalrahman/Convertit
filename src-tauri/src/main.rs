@@ -39,6 +39,7 @@ mod pdf_optimize;
 mod pdf_pages;
 mod pdf_split;
 mod portable;
+mod recycle;
 mod rename_apply;
 mod rename_preview;
 mod rename_session;
@@ -1787,6 +1788,7 @@ fn main() -> Result<(), tauri::Error> {
             duplicates::choose_duplicate_folders,
             duplicates::scan_duplicates,
             duplicates::cancel_duplicates,
+            duplicates::recycle_duplicates,
             inspect_inputs,
             start_merge,
             retry_conversion,

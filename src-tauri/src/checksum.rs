@@ -162,6 +162,16 @@ pub(crate) fn hash_file(
     cancelled: &dyn Fn() -> bool,
     progress: &mut dyn FnMut(u64),
 ) -> Result<Hashed, HashError> {
+    hash_held(path, cancelled, progress).map(|(hashed, _)| hashed)
+}
+
+/// [`hash_file`], also handing back the handle the file was read through. While it is open,
+/// nobody can write, rename or delete the file, so it stays as it was read.
+pub(crate) fn hash_held(
+    path: &Path,
+    cancelled: &dyn Fn() -> bool,
+    progress: &mut dyn FnMut(u64),
+) -> Result<(Hashed, File), HashError> {
     still_local(path)?;
     let before = fs::symlink_metadata(path).map_err(|_| HashError::Unreadable)?;
     if !before.is_file() {
@@ -213,11 +223,12 @@ pub(crate) fn hash_file(
     };
     #[cfg(not(windows))]
     let (id, attributes) = (None, 0);
-    Ok(Hashed {
+    let hashed = Hashed {
         sha256: hex(&hasher.finalize()),
         id,
         attributes,
-    })
+    };
+    Ok((hashed, file))
 }
 
 fn hex(bytes: &[u8]) -> String {

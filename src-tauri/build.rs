@@ -19,6 +19,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "choose_duplicate_folders",
             "scan_duplicates",
             "cancel_duplicates",
+            "recycle_duplicates",
             "inspect_inputs",
             "retry_conversion",
             "conversion_limits",
