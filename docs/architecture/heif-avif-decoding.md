@@ -13,7 +13,7 @@ From #130:
 - 10-bit AVIF converts correctly, and transparency is kept in PNG and WebP.
 - A file with several images converts its main (primary) image and says so.
 - Damaged or oversized files are refused with a clear message.
-- HDR gain maps are ignored with a notice. Animated AVIF converts its first frame with a notice.
+- HDR gain maps are ignored with a notice. Animated AVIF converts its first frame with a notice. Section 4 meets this through the still image, which AVIF writers usually make from the first frame. A file whose still image is another frame converts that still image, the one viewers show.
 
 Decoding stays local, reads only the chosen file, and keeps to the existing limits: 100 megapixels and 256 MiB per source (`src-tauri/src/image_convert.rs`).
 
@@ -40,7 +40,7 @@ Option A. Convertit ships `convertit-heif.exe`, a helper written for Convertit i
 |---|---|---|---|
 | libheif | 1.23.7 | LGPL-3.0 | Reads the HEIF and AVIF containers, joins grids, applies rotation, mirroring and crop, adds the alpha layer, and returns the colour profile. Built with decoders only, no encoders and no plugin loading (`ENABLE_PLUGIN_LOADING=OFF`). |
 | dav1d | 1.5.5 | BSD-2-Clause | Decodes AV1, for AVIF. |
-| HEVC decoder | FFmpeg 9.1's `libavcodec`, with only the `hevc` decoder | LGPL-2.1-or-later | Decodes HEVC, for HEIC, through libheif's FFmpeg decoder (`WITH_FFMPEG_DECODER`). Built without `--enable-version3`, as the FFmpeg engine is. |
+| HEVC decoder | FFmpeg 9.1's `libavcodec` and `libavutil`, with only the `hevc` decoder | LGPL-2.1-or-later | Decodes HEVC, for HEIC, through libheif's FFmpeg decoder (`WITH_FFMPEG_DECODER`). Built without `--enable-version3`, as the FFmpeg engine is. |
 
 Why libavcodec for HEVC rather than libde265 (LGPL-3.0), libheif's default: Convertit already ships FFmpeg's HEVC decoder in its media engine. It is built from the same pinned FFmpeg 9.1 source, so there is one HEVC decoder to patch and review. FFmpeg's decoder is fuzzed continuously by OSS-Fuzz. libheif's README says libde265 is maintained by a single developer. FFmpeg's decoder reads 8, 9, 10 and 12 bits per sample; phones write 8 or 10. A file with another bit depth is refused as unreadable. If the build step finds a blocker, libde265 1.1.3 is the fallback, and the same change updates this document and the table in [licensing.md](../licensing.md).
 
@@ -68,7 +68,7 @@ An animated AVIF usually has both: its writers store the first frame as the stil
 
 Convertit refuses the result unless: the JSON is at most 4 KiB; `width` × `height` is at most `MAX_PIXELS`; `bits` is 8 to 16; `icc_bytes` is at most 4 MiB; and the output file is exactly `width` × `height` × channels × bytes per sample + `icc_bytes` long, with 4 channels when `alpha` is true and 3 otherwise. It checks the length before reading, so it reads at most 800,000,000 bytes of pixels (100 megapixels of 16-bit RGBA). The pixels become the image it then encodes, without another copy. A refused result is a damaged file.
 
-**Pixels.** Samples above 8 bits are scaled to the full 16-bit range (`value × 65535 / (2^bits − 1)`, rounded). PNG output keeps 16 bits and alpha. JPEG and WebP output have 8 bits, as Convertit's encoders write today, which reduce 16-bit samples with the image crate's full-range conversion. Premultiplied alpha is turned into straight alpha first, which is what PNG and WebP store.
+**Pixels.** The helper writes samples as decoded, without scaling. Convertit, once, scales samples above 8 bits to the full 16-bit range (`value × 65535 / (2^bits − 1)`, rounded). PNG output keeps 16 bits and alpha. JPEG and WebP output have 8 bits, as Convertit's encoders write today, which reduce 16-bit samples with the image crate's full-range conversion. Premultiplied alpha is turned into straight alpha first, which is what PNG and WebP store.
 
 **Colour.**
 - An ICC profile passes through to the output, as today.
@@ -97,11 +97,12 @@ Depth maps and Live Photo video, which is a separate file, are ignored without a
 Each is its own pull request, linked to #130:
 
 1. This decision, and the licensing record in [licensing.md](../licensing.md).
-2. The helper's source, build script and CI workflow. A manual run from `main` publishes it as a prerelease with its sources, as the FFmpeg engine is. This step records its size.
-3. Pinning it: a lock file, `scripts/fetch_engines.py`, the checks before first use, the notices and the installer.
-4. Decoding in Rust through the helper, with committed fixtures and tests.
-5. Accepting `.heic`, `.heif` and `.avif` in the app and Explorer's menu, with the notices in English and Arabic.
-6. README.
+2. The fixtures and the script that makes them (section 7).
+3. The helper's source, build script and CI workflow. A manual run from `main` publishes it as a prerelease with its sources, as the FFmpeg engine is. This step records its size.
+4. Pinning it: a lock file, `scripts/fetch_engines.py`, the checks before first use, the notices and the installer.
+5. Decoding in Rust through the helper, with its tests.
+6. Accepting `.heic`, `.heif` and `.avif` in the app and Explorer's menu, with the notices in English and Arabic.
+7. README.
 
 ## 7. Fixtures and tests
 
