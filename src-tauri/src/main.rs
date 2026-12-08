@@ -783,6 +783,9 @@ fn run_preset(
         job_store::JobPreset::Image(preset) => {
             image_convert::run_image_job(source, preset, cancel, reserved)
         }
+        job_store::JobPreset::Metadata(preset) => {
+            image_metadata::job::run(source, preset.metadata, cancel, reserved)
+        }
         job_store::JobPreset::Cut(preset) => match engine() {
             Ok(engine) => convert_job::run_cut(
                 &engine,
@@ -1159,6 +1162,13 @@ fn batch_sources(
                 .map_err(String::from)
         })
         .collect::<Result<Vec<_>, _>>()?;
+    if matches!(preset, job_store::JobPreset::Metadata(_))
+        && !sources
+            .iter()
+            .all(|source| inputs::has_image_extension(source))
+    {
+        return Err("Metadata can only be removed from JPEG, PNG and WebP images.".into());
+    }
     let optimize = matches!(preset, job_store::JobPreset::Optimize(_));
     if optimize
         && !sources
@@ -2351,6 +2361,34 @@ mod tests {
         assert_eq!(
             batch_sources(&selection, generation, &items(&[0, 1]), optimize),
             Err("Only PDFs can be optimized.".to_string())
+        );
+    }
+
+    #[test]
+    fn metadata_is_removed_only_from_images_as_a_batch() {
+        let selection = in_convert();
+        let token = selection.begin().expect("begin").expect("in Convert");
+        settle(
+            &selection,
+            token,
+            offer(&["a.jpg", "b.pdf", "c.WEBP", "d.png"]),
+            "chosen",
+        );
+        let (_, generation) = selection.snapshot().expect("snapshot");
+        let items = |indices: &[usize]| -> Vec<BatchItem> {
+            indices
+                .iter()
+                .map(|&index| BatchItem { index, track: None })
+                .collect()
+        };
+        let metadata = job_store::JobPreset::Metadata(job_store::MetadataPreset {
+            metadata: image_metadata::Mode::Location,
+        });
+        let sources = batch_sources(&selection, generation, &items(&[3, 0, 2]), metadata).unwrap();
+        assert!(sources[0].ends_with("d.png") && sources[2].ends_with("c.WEBP"));
+        assert_eq!(
+            batch_sources(&selection, generation, &items(&[0, 1]), metadata),
+            Err("Metadata can only be removed from JPEG, PNG and WebP images.".to_string())
         );
     }
 

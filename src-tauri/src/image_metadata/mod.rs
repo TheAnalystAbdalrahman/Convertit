@@ -3,11 +3,9 @@
 //! Unlike conversion, which decodes and re-encodes the pixels, this tool keeps the file's
 //! type and its image data byte for byte, and only drops or rewrites metadata.
 
-// The tool reaches the app in the last change of #129.
-#![cfg_attr(not(test), allow(dead_code))]
+use serde::{Deserialize, Serialize};
 
-use serde::Serialize;
-
+pub mod job;
 pub mod jpeg;
 pub mod png;
 pub mod tiff;
@@ -28,8 +26,9 @@ pub struct Found {
     pub personal: bool,
 }
 
-/// What the tool removes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// What the tool removes, stored as `"location"` or `"all"`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub enum Mode {
     /// Only what says where the photo was taken; the camera, date and the rest stay.
     Location,
@@ -40,6 +39,50 @@ pub enum Mode {
 /// The file is not one the tool can read: not of its type, or damaged.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Unreadable;
+
+/// The image formats the tool reads, told apart by their first bytes, whatever the
+/// file's name says.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Format {
+    Jpeg,
+    Png,
+    Webp,
+}
+
+impl Format {
+    fn of(bytes: &[u8]) -> Result<Self, Unreadable> {
+        if bytes.starts_with(&[0xFF, 0xD8]) {
+            Ok(Self::Jpeg)
+        } else if bytes.starts_with(png::SIGNATURE) {
+            Ok(Self::Png)
+        } else if bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP") {
+            Ok(Self::Webp)
+        } else {
+            Err(Unreadable)
+        }
+    }
+}
+
+/// What the metadata of a JPEG, PNG or WebP holds.
+// The page asks for it in the next change of #129.
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn inspect(bytes: &[u8]) -> Result<Found, Unreadable> {
+    match Format::of(bytes)? {
+        Format::Jpeg => jpeg::inspect(bytes),
+        Format::Png => png::inspect(bytes),
+        Format::Webp => webp::inspect(bytes),
+    }
+}
+
+/// A JPEG, PNG or WebP without what `mode` removes, in the same format, or None when
+/// there is nothing to remove.
+pub fn remove(bytes: &[u8], mode: Mode) -> Result<Option<Vec<u8>>, Unreadable> {
+    match Format::of(bytes)? {
+        Format::Jpeg => jpeg::remove::remove(bytes, mode),
+        Format::Png => png::remove::remove(bytes, mode),
+        Format::Webp => webp::remove::remove(bytes, mode),
+    }
+}
 
 /// Whether `text`, such as an XMP packet, names a latitude or longitude, in any case and
 /// any namespace: `exif:GPSLatitude`, `drone-dji:GpsLongitude` and the like.

@@ -16,7 +16,7 @@ use super::{Found, Unreadable, mentions_location};
 
 pub mod remove;
 
-const SIGNATURE: &[u8] = b"\x89PNG\r\n\x1a\n";
+pub(crate) const SIGNATURE: &[u8] = b"\x89PNG\r\n\x1a\n";
 /// The most bytes compressed text is inflated to, across a file. Text past it counts as
 /// location, unread.
 const MAX_INFLATED: usize = 16 << 20;
