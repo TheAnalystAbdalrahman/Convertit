@@ -30,6 +30,8 @@ const MOVED = [
   'checksums/ChecksumsPanel.tsx',
   'rename/model.ts',
   'rename/RenameWorkspace.tsx',
+  'tags/model.ts',
+  'tags/TagsPanel.tsx',
 ];
 
 /** Words a moved file may still hold, by file, because they are not interface text. */
