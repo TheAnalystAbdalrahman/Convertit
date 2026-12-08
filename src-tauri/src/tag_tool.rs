@@ -29,7 +29,7 @@ use tauri_plugin_dialog::DialogExt;
 use crate::audio_tags::write::{self, CoverImage, TagEdit};
 use crate::audio_tags::{self, AudioFormat, TagError, Tags};
 use crate::convert_job::{self, JobEnd};
-use crate::job_history::JobHistory;
+use crate::job_history::{JobHistory, Ledger};
 use crate::job_store::Partial;
 use crate::output_file::{PublishError, ReservedOutput, drive_full};
 use crate::{free_space, image_convert, inputs, media_split};
@@ -285,26 +285,6 @@ impl TagState {
 /// waiting to start; the limit only bounds a page that sends Stops for saves it never asks
 /// for, and then the Stops already kept stay.
 const EARLY_STOPS: usize = 64;
-
-/// Where a copy's temporary file is recorded before it stops deleting itself, so one that a
-/// crash leaves behind is removed at the next launch.
-pub trait Ledger {
-    fn record(&self, partial: &Partial) -> Result<(), String>;
-    /// Called once the file is gone, published or removed.
-    fn forget(&self, partial: &Partial);
-}
-
-impl Ledger for JobHistory {
-    fn record(&self, partial: &Partial) -> Result<(), String> {
-        self.with(|store| store.record_loose(partial.clone()))
-            .map_err(|error| format!("The copy could not be started. {error}"))
-    }
-
-    fn forget(&self, partial: &Partial) {
-        // Left recorded if this fails: the next launch finds the file gone and forgets it.
-        let _ = self.with(|store| store.forget_loose(partial));
-    }
-}
 
 /// Clears a flag however the command ends.
 struct Flag<'a>(&'a AtomicBool);
@@ -850,7 +830,7 @@ fn reserve(dir: &Path, ledger: &dyn Ledger) -> Result<(ReservedOutput, Partial),
     // Not recorded: dropping it removes it.
     ledger
         .record(&partial)
-        .map_err(|message| failed(message, true))?;
+        .map_err(|error| failed(format!("The copy could not be started. {error}"), true))?;
     if let Err(error) = reserved.keep() {
         let cleaned = reserved.discard().is_ok();
         if cleaned {

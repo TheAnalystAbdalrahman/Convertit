@@ -12,8 +12,29 @@ use std::sync::Mutex;
 use serde::Serialize;
 
 use crate::convert_job::JobEnd;
-use crate::job_store::{Details, JobError, JobPreset, JobRecord, JobState, JobStore};
+use crate::job_store::{Details, JobError, JobPreset, JobRecord, JobState, JobStore, Partial};
 use crate::output_file;
+
+/// Where an output reserved outside any job, such as a tagged copy or a checksum list, is
+/// recorded before it stops deleting itself, so one that a crash leaves behind is removed at
+/// the next launch.
+pub trait Ledger {
+    /// Records `partial`, or says why it could not be recorded.
+    fn record(&self, partial: &Partial) -> Result<(), String>;
+    /// Called once the file is gone, published or removed.
+    fn forget(&self, partial: &Partial);
+}
+
+impl Ledger for JobHistory {
+    fn record(&self, partial: &Partial) -> Result<(), String> {
+        self.with(|store| store.record_loose(partial.clone()))
+    }
+
+    fn forget(&self, partial: &Partial) {
+        // Left recorded if this fails: the next launch finds the file gone and forgets it.
+        let _ = self.with(|store| store.forget_loose(partial));
+    }
+}
 
 pub const IN_USE: &str = "Another Convertit window is converting files. Close it to convert here.";
 
