@@ -3,6 +3,7 @@
  * it writes anything. */
 import type { ConvertEvent } from '../convert/job';
 import { isBlank, MAX_PAGES_TEXT, readPages, trim } from '../merge/pages';
+import { type Message, say, type Translate } from '../i18n/i18n';
 
 export type PageAction = 'rotate' | 'delete' | 'extract';
 /** A clockwise turn in degrees; 270 turns a quarter counterclockwise. */
@@ -10,32 +11,23 @@ export type Turn = 90 | 180 | 270;
 /** What Rust is asked to do, as its `PageEdit` reads it. */
 export type PageEdit = { rotate: Turn } | 'delete' | 'extract';
 
-export const ACTIONS: { value: PageAction; label: string; button: string; hint: string }[] = [
-  {
-    value: 'rotate',
-    label: 'Rotate',
-    button: 'Rotate pages',
-    hint: 'Turns the chosen pages. Leave Pages blank to turn every page.',
-  },
-  {
-    value: 'delete',
-    label: 'Delete pages',
-    button: 'Delete pages',
-    hint: 'Leaves the chosen pages out of the new PDF.',
-  },
-  {
-    value: 'extract',
-    label: 'Extract pages',
-    button: 'Extract pages',
-    hint: 'Copies the chosen pages into a new PDF, in the order typed. A page may be typed more than once.',
-  },
-];
+/** The changes the page offers, in the language of `t`. */
+export function actions(t: Translate): { value: PageAction; label: string; button: string; hint: string }[] {
+  return [
+    { value: 'rotate', label: t('pages.rotate'), button: t('pages.rotateButton'), hint: t('pages.rotateHint') },
+    { value: 'delete', label: t('pages.delete'), button: t('pages.delete'), hint: t('pages.deleteHint') },
+    { value: 'extract', label: t('pages.extract'), button: t('pages.extract'), hint: t('pages.extractHint') },
+  ];
+}
 
-export const TURNS: { value: Turn; label: string }[] = [
-  { value: 90, label: '90° clockwise' },
-  { value: 180, label: '180°' },
-  { value: 270, label: '90° counterclockwise' },
-];
+/** The turns the page offers, in the language of `t`. */
+export function turns(t: Translate): { value: Turn; label: string }[] {
+  return [
+    { value: 90, label: t('pages.clockwise') },
+    { value: 180, label: t('pages.halfTurn') },
+    { value: 270, label: t('pages.counterclockwise') },
+  ];
+}
 
 export function editOf(action: PageAction, turn: Turn): PageEdit {
   return action === 'rotate' ? { rotate: turn } : action;
@@ -63,18 +55,20 @@ function distinctPages(text: string): number {
 }
 
 /** How many pages the new PDF will hold, or why the pages typed cannot be used. */
-export function planPages(action: PageAction, text: string, pages: number): { pages: number } | { error: string } {
+export function planPages(action: PageAction, text: string, pages: number): { pages: number } | { error: Message } {
   // In Rust's order: a list too long, blank pages to delete or extract, a PDF with no pages,
   // then the pages themselves.
-  if (new TextEncoder().encode(text).length > MAX_PAGES_TEXT) return { error: 'This page list is too long.' };
-  if (action !== 'rotate' && isBlank(text)) return { error: `Type the pages to ${action}.` };
-  if (pages === 0) return { error: 'This PDF has no pages.' };
+  if (new TextEncoder().encode(text).length > MAX_PAGES_TEXT) return { error: { key: 'pageList.tooLong' } };
+  if (action !== 'rotate' && isBlank(text)) {
+    return { error: { key: action === 'delete' ? 'pages.typeToDelete' : 'pages.typeToExtract' } };
+  }
+  if (pages === 0) return { error: { key: 'pages.noPages' } };
   const read = readPages(text, pages);
   if ('error' in read) return read;
   if (action === 'rotate') return { pages };
   if (action === 'extract') return { pages: read.count };
   const left = pages - distinctPages(text);
-  return left === 0 ? { error: 'A PDF needs at least one page, so not every page can be deleted.' } : { pages: left };
+  return left === 0 ? { error: { key: 'pages.keepOne' } } : { pages: left };
 }
 
 /** Longest file-name component NTFS accepts, in UTF-16 code units, less the 8 Rust keeps
@@ -100,7 +94,8 @@ export function outputName(name: string, action: PageAction): string {
 export type PagesState =
   | { stage: 'idle' }
   | { stage: 'running'; step: 'reading' | 'writing' | 'checking' }
-  | { stage: 'ended'; ok: boolean; message: string; saved: string | null };
+  // The ending is Rust's words or a message, written in the language shown.
+  | { stage: 'ended'; ok: boolean; message: string | Message; saved: string | null };
 
 /** The state after `event`. Rust sends updates, then exactly one ending. */
 export function pagesAdvance(state: PagesState, event: ConvertEvent): PagesState {
@@ -111,13 +106,13 @@ export function pagesAdvance(state: PagesState, event: ConvertEvent): PagesState
     case 'validating':
       return { stage: 'running', step: 'checking' };
     case 'finished':
-      return { stage: 'ended', ok: true, saved: event.name, message: `Saved ${event.name} next to the original.` };
+      return { stage: 'ended', ok: true, saved: event.name, message: { key: 'pages.saved', params: { name: event.name } } };
     case 'cancelled':
       return {
         stage: 'ended',
         ok: false,
         saved: null,
-        message: event.cleaned ? 'Cancelled. No new PDF was kept.' : 'Cancelled, but a temporary file could not be removed.',
+        message: { key: event.cleaned ? 'pages.cancelled' : 'pages.cancelledNotCleaned' },
       };
     case 'failed':
     // A change to pages never ends this way; read as a failure if it did.
@@ -126,7 +121,9 @@ export function pagesAdvance(state: PagesState, event: ConvertEvent): PagesState
         stage: 'ended',
         ok: false,
         saved: null,
-        message: event.cleaned ? event.message : `${event.message} A temporary file could not be removed.`,
+        message: event.cleaned
+          ? event.message
+          : { key: 'pages.failedNotCleaned', params: { message: event.message } },
       };
     default:
       // Updates only other jobs send.
@@ -135,17 +132,13 @@ export function pagesAdvance(state: PagesState, event: ConvertEvent): PagesState
 }
 
 /** The status line: what is happening, then how it ended. */
-export function pagesText(state: PagesState): string {
+export function pagesText(state: PagesState, t: Translate): string {
   switch (state.stage) {
     case 'idle':
       return '';
     case 'running':
-      return state.step === 'reading'
-        ? 'Reading the PDF…'
-        : state.step === 'writing'
-          ? 'Writing the new PDF…'
-          : 'Checking the new PDF…';
+      return t(state.step === 'reading' ? 'pages.reading' : state.step === 'writing' ? 'pages.writing' : 'pages.checking');
     case 'ended':
-      return state.message;
+      return say(state.message, t);
   }
 }

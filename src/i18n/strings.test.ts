@@ -16,7 +16,16 @@ const MOVED = [
   'compress/CompressPanel.tsx',
   'merge/model.ts',
   'merge/MergePanel.tsx',
+  'merge/pages.ts',
+  'pages/model.ts',
+  'pages/PagesPanel.tsx',
 ];
+
+/** Words a moved file may still hold, by file, because they are not interface text. */
+const KEPT: Record<string, string[]> = {
+  // The labels in the new PDF's name, as Rust names it; the name is shown as it is.
+  'pages/model.ts': ['pages deleted', 'pages extracted'],
+};
 
 /** The interface's source files, by their path under src. */
 const SOURCES = Object.fromEntries(
@@ -222,5 +231,10 @@ test('the finder catches written text and lets keys, classes and catalogue looku
 test.each(MOVED)('%s writes no interface text of its own', (path) => {
   const source = SOURCES[path];
   assert.isString(source, path);
-  assert.deepEqual(writtenText(source, path.endsWith('.tsx') ? 'tsx' : 'ts'), []);
+  const kept = KEPT[path] ?? [];
+  const found = writtenText(source, path.endsWith('.tsx') ? 'tsx' : 'ts');
+  assert.deepEqual(
+    found.filter((entry) => !kept.includes(entry.replace(/^\d+: /, ''))),
+    [],
+  );
 });

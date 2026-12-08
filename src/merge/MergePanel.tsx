@@ -225,7 +225,7 @@ export function MergePanel({
                       const read = picked.get(index);
                       return read && 'error' in read ? (
                         <span className="file-detail" data-error id={`${id}-pages-${index}`}>
-                          {read.error}
+                          {say(read.error, t)}
                         </span>
                       ) : null;
                     })()}

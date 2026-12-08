@@ -1,5 +1,13 @@
 import { assert, test } from 'vitest';
-import { editOf, outputName, pagesAdvance, pagesText, planPages, type PagesState } from './model';
+import { editOf, outputName, pagesAdvance, pagesText, planPages as plan, type PagesState } from './model';
+import { say } from '../i18n/i18n';
+import { t } from '../testing/english';
+
+/** A plan, with its error written in English. */
+const planPages = (...args: Parameters<typeof plan>) => {
+  const planned = plan(...args);
+  return 'error' in planned ? { error: say(planned.error, t) } : planned;
+};
 
 test('Rust is asked for the change chosen', () => {
   assert.deepEqual(editOf('rotate', 270), { rotate: 270 });
@@ -85,36 +93,37 @@ test('the new PDF is named as Rust names it', () => {
 
 test('a change reads as it runs, then says how it ended', () => {
   let state: PagesState = { stage: 'running', step: 'reading' };
-  assert.equal(pagesText(state), 'Reading the PDF…');
+  assert.equal(pagesText(state, t), 'Reading the PDF…');
   state = pagesAdvance(state, { kind: 'cutting' });
-  assert.equal(pagesText(state), 'Writing the new PDF…');
+  assert.equal(pagesText(state, t), 'Writing the new PDF…');
   // Updates only other jobs send change nothing.
   assert.deepEqual(pagesAdvance(state, { kind: 'merging' }), state);
   state = pagesAdvance(state, { kind: 'validating' });
-  assert.equal(pagesText(state), 'Checking the new PDF…');
+  assert.equal(pagesText(state, t), 'Checking the new PDF…');
   state = pagesAdvance(state, { kind: 'finished', name: 'report rotated.pdf' });
   assert.deepEqual(state, {
     stage: 'ended',
     ok: true,
     saved: 'report rotated.pdf',
-    message: 'Saved report rotated.pdf next to the original.',
+    message: { key: 'pages.saved', params: { name: 'report rotated.pdf' } },
   });
+  assert.equal(pagesText(state, t), 'Saved report rotated.pdf next to the original.');
   // Nothing after the ending changes it.
   assert.deepEqual(pagesAdvance(state, { kind: 'cancelled', cleaned: true }), state);
-  assert.equal(pagesText({ stage: 'idle' }), '');
+  assert.equal(pagesText({ stage: 'idle' }, t), '');
 });
 
 test('a cancelled or failed change says whether a temporary file was left', () => {
   const running: PagesState = { stage: 'running', step: 'writing' };
-  assert.equal(pagesText(pagesAdvance(running, { kind: 'cancelled', cleaned: true })), 'Cancelled. No new PDF was kept.');
+  assert.equal(pagesText(pagesAdvance(running, { kind: 'cancelled', cleaned: true }), t), 'Cancelled. No new PDF was kept.');
   assert.equal(
-    pagesText(pagesAdvance(running, { kind: 'cancelled', cleaned: false })),
+    pagesText(pagesAdvance(running, { kind: 'cancelled', cleaned: false }), t),
     'Cancelled, but a temporary file could not be removed.',
   );
   const failed = pagesAdvance(running, { kind: 'failed', message: 'This PDF needs a password.', cleaned: true });
   assert.deepEqual(failed, { stage: 'ended', ok: false, saved: null, message: 'This PDF needs a password.' });
   assert.equal(
-    pagesText(pagesAdvance(running, { kind: 'failed', message: 'qpdf stopped.', cleaned: false })),
+    pagesText(pagesAdvance(running, { kind: 'failed', message: 'qpdf stopped.', cleaned: false }), t),
     'qpdf stopped. A temporary file could not be removed.',
   );
 });

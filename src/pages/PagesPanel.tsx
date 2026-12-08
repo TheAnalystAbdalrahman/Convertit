@@ -4,25 +4,22 @@ import { describeDetail, type FileDetail } from '../convert/inspection';
 import type { ConvertEvent } from '../convert/job';
 import { StatusLine } from '../StatusLine';
 import {
-  ACTIONS,
+  actions,
   editOf,
   outputName,
   pagesAdvance,
   pagesText,
   planPages,
-  TURNS,
+  turns,
   type PageAction,
   type PagesState,
   type Turn,
 } from './model';
-import { say, useI18n } from '../i18n/i18n';
+import { type Message, say, useI18n } from '../i18n/i18n';
 
-function errorText(error: unknown, fallback: string) {
+/** Rust's own words for a failure, or `fallback` when it gave none. */
+function errorText(error: unknown, fallback: Message): string | Message {
   return typeof error === 'string' ? error : fallback;
-}
-
-function pageCount(pages: number) {
-  return pages === 1 ? '1 page' : `${pages.toLocaleString('en-US')} pages`;
 }
 
 /**
@@ -61,7 +58,8 @@ export function PagesPanel({
   // The native ID of the running change, once Rust has claimed it. Cancel names it.
   const [job, setJob] = useState<number | null>(null);
   const [cancelling, setCancelling] = useState(false);
-  const [notice, setNotice] = useState('');
+  // Rust's words, or a message written in the language shown.
+  const [notice, setNotice] = useState<string | Message>('');
   // The file of the last change started and, once claimed, its job ID.
   const [run, setRun] = useState<{ name: string; job: number | null } | null>(null);
   const runs = useRef(0);
@@ -87,14 +85,14 @@ export function PagesPanel({
   const pdf = detail && 'pdf' in detail ? detail.pdf : null;
   const plan = pdf ? planPages(action, typed, pdf.pages) : null;
   const reason = !detail
-    ? 'Wait until this file has been read.'
+    ? ({ key: 'pages.notRead' } as const)
     : 'error' in detail
       ? detail.error
       : !pdf
-        ? 'Choose a PDF to change its pages.'
+        ? ({ key: 'pages.notPdf' } as const)
         : null;
   const pagesError = plan && 'error' in plan ? plan.error : null;
-  const chosen = ACTIONS.find((item) => item.value === action)!;
+  const chosen = actions(t).find((item) => item.value === action)!;
 
   async function start() {
     if (running || generation === null || reason || !plan || 'error' in plan) return;
@@ -127,7 +125,7 @@ export function PagesPanel({
       }
     } catch (error) {
       if (current !== runs.current) return;
-      setState({ stage: 'ended', ok: false, saved: null, message: errorText(error, 'The change could not start.') });
+      setState({ stage: 'ended', ok: false, saved: null, message: errorText(error, { key: 'pages.startFailed' }) });
     }
   }
 
@@ -138,7 +136,7 @@ export function PagesPanel({
       await invoke<boolean>('cancel_conversion', { job });
     } catch (error) {
       setCancelling(false);
-      setNotice(errorText(error, 'The change could not be cancelled.'));
+      setNotice(errorText(error, { key: 'pages.cancelFailed' }));
     }
   }
 
@@ -148,7 +146,7 @@ export function PagesPanel({
     try {
       await invoke('show_conversion_output', { job: run.job });
     } catch (error) {
-      setNotice(errorText(error, 'The folder could not be opened.'));
+      setNotice(errorText(error, { key: 'convert.folderFailed' }));
     }
   }
 
@@ -156,15 +154,12 @@ export function PagesPanel({
 
   return (
     <section className="convert-panel pages-panel" aria-labelledby={`${id}-title`}>
-      <h3 id={`${id}-title`}>Pages</h3>
-      <p className="hint">
-        The new PDF is saved next to the original, which is never changed. Pages are not re-rendered:
-        their content is copied as it is.
-      </p>
+      <h3 id={`${id}-title`}>{t('pages.title')}</h3>
+      <p className="hint">{t('pages.about')}</p>
       <div className="convert-fields">
         {names.length > 1 && (
           <label className="field">
-            <span>PDF to change</span>
+            <span>{t('pages.pdfToChange')}</span>
             <select
               value={index}
               disabled={running}
@@ -191,8 +186,8 @@ export function PagesPanel({
         </p>
         {pdf && (
           <fieldset className="presets" disabled={running}>
-            <legend>Change</legend>
-            {ACTIONS.map((item) => (
+            <legend>{t('pages.change')}</legend>
+            {actions(t).map((item) => (
               <label key={item.value} className="preset">
                 <input
                   type="radio"
@@ -213,8 +208,8 @@ export function PagesPanel({
         )}
         {pdf && action === 'rotate' && (
           <fieldset className="presets" disabled={running}>
-            <legend>Turn</legend>
-            {TURNS.map((item) => (
+            <legend>{t('pages.turn')}</legend>
+            {turns(t).map((item) => (
               <label key={item.value} className="preset">
                 <input
                   type="radio"
@@ -232,12 +227,12 @@ export function PagesPanel({
         )}
         {pdf && (
           <label className="field">
-            <span>Pages</span>
+            <span>{t('pages.pages')}</span>
             <input
               type="text"
               spellCheck={false}
               autoComplete="off"
-              placeholder={action === 'rotate' ? 'All' : '1-3, 5'}
+              placeholder={action === 'rotate' ? t('pages.allPages') : '1-3, 5'}
               aria-invalid={pagesError !== null || undefined}
               aria-describedby={pagesError ? `${id}-pages-error ${id}-pages-hint` : `${id}-pages-hint`}
               disabled={running}
@@ -251,23 +246,23 @@ export function PagesPanel({
         )}
         {pdf && pagesError && (
           <p className="file-detail" data-error id={`${id}-pages-error`}>
-            {pagesError}
+            {say(pagesError, t)}
           </p>
         )}
         {pdf && (
           <p className="hint" id={`${id}-pages-hint`}>
-            {`Type pages and ranges separated by commas, such as 1-3, 5 or 9-7 for backwards. This PDF has ${pageCount(pdf.pages)}.`}
+            {t('pages.hint', { count: pdf.pages })}
           </p>
         )}
         {pdf && plan && 'pages' in plan && (
-          <p className="hint">{`Makes ${outputName(name, action)} with ${pageCount(plan.pages)}.`}</p>
+          <p className="hint">{t('pages.makes', { name: outputName(name, action), count: plan.pages })}</p>
         )}
       </div>
 
       <div className="row">
         {running ? (
           <button type="button" className="btn" disabled={job === null || cancelling} onClick={() => void cancel()}>
-            {cancelling ? 'Cancelling…' : 'Cancel'}
+            {t(cancelling ? 'convert.cancelling' : 'convert.cancel')}
           </button>
         ) : (
           <button
@@ -284,22 +279,22 @@ export function PagesPanel({
 
       {running && (
         <div className="job">
-          <progress max={1} aria-label="Progress" />
+          <progress max={1} aria-label={t('pages.progress')} />
         </div>
       )}
       <StatusLine
         className="job-status"
         ok={state.stage === 'ended' ? state.ok : undefined}
-        text={running && cancelling ? 'Cancelling…' : pagesText(state)}
+        text={running && cancelling ? t('convert.cancelling') : pagesText(state, t)}
         urgent={!running || cancelling}
       />
       {state.stage === 'ended' && state.saved && run?.job != null && (
         <button type="button" className="btn btn-quiet" onClick={() => void showOutput()}>
-          Show in folder
+          {t('convert.showInFolder')}
         </button>
       )}
       <p role="alert" className="warning" hidden={!notice}>
-        {notice}
+        {say(notice, t)}
       </p>
     </section>
   );

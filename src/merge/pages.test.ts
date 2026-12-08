@@ -1,5 +1,13 @@
 import { describe, expect, it } from 'vitest';
-import { readPages } from './pages';
+import { readPages as read } from './pages';
+import { say } from '../i18n/i18n';
+import { t } from '../testing/english';
+
+/** What `text` picks, with any error written in English. */
+const readPages = (text: string, pages: number) => {
+  const picked = read(text, pages);
+  return 'error' in picked ? { error: say(picked.error, t) } : picked;
+};
 
 describe('typed pages', () => {
   it('counts pages and ranges in any direction, with repeats', () => {
