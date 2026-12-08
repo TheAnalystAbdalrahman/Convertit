@@ -11,7 +11,7 @@
 //! so one a crash leaves is removed at the next launch. The source is held open, with no
 //! writer allowed, while it is copied. Closing the window stops a save and waits for it.
 
-use std::collections::VecDeque;
+use std::collections::HashSet;
 use std::fs::{File, Metadata, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
@@ -64,11 +64,12 @@ struct Runs {
     /// The running save was asked to stop. It stays asked until the save ends.
     stop: bool,
     /// Saves the page asked to stop before they were let in, so a Stop sent with a slow start
-    /// still stops it. Only saves not yet seen are kept: a late Stop never takes the place
-    /// of the one the page means. Kept short.
+    /// still stops it. Each stays until its save is let in or refused. Only saves not yet
+    /// seen are kept, and a full list takes no more, so no Stop takes another's place.
     early: Vec<u64>,
-    /// The latest saves let in or refused. A Stop for one of them is late, and ignored.
-    seen: VecDeque<u64>,
+    /// Every save let in or refused since launch, one number each. A Stop for one of them
+    /// is late, and ignored: the page numbers saves at random, so only this tells.
+    seen: HashSet<u64>,
     /// The window asked to close: close it once the save has cleaned up.
     close_after: bool,
 }
@@ -77,12 +78,7 @@ impl Runs {
     /// Notes that save `run` was let in or refused, so a Stop for it from now on is late.
     fn see(&mut self, run: u64) {
         self.early.retain(|&early| early != run);
-        if !self.seen.contains(&run) {
-            if self.seen.len() == SEEN {
-                self.seen.pop_front();
-            }
-            self.seen.push_back(run);
-        }
+        self.seen.insert(run);
     }
 }
 
@@ -136,7 +132,6 @@ impl TagState {
             .lock()
             .map_err(|_| "The copies could not be saved.")?;
         runs.stop = runs.early.contains(&run);
-        runs.early.clear();
         runs.active = run;
         runs.close_after = false;
         runs.see(run);
@@ -150,8 +145,8 @@ impl TagState {
         }
     }
 
-    /// Asks save `run` to stop. A Stop for a save not yet let in or refused is kept for it;
-    /// one for any other save is ignored, so a late Stop never stops the next.
+    /// Asks save `run` to stop. A Stop for a save not yet let in or refused is kept until it
+    /// is; one for a save already seen is ignored, so a late Stop never stops another.
     fn cancel(&self, run: u64) {
         let Ok(mut runs) = self.runs.lock() else {
             return;
@@ -161,10 +156,10 @@ impl TagState {
         }
         if runs.active == run {
             runs.stop = true;
-        } else if runs.active == 0 && !runs.seen.contains(&run) && !runs.early.contains(&run) {
-            if runs.early.len() == EARLY_STOPS {
-                runs.early.remove(0);
-            }
+        } else if !runs.seen.contains(&run)
+            && !runs.early.contains(&run)
+            && runs.early.len() < EARLY_STOPS
+        {
             runs.early.push(run);
         }
     }
@@ -244,11 +239,10 @@ impl TagState {
     }
 }
 
-/// How many early Stops are kept. The page sends one, for its one save waiting to start.
-const EARLY_STOPS: usize = 8;
-
-/// How many saves let in or refused are remembered, to tell a late Stop.
-const SEEN: usize = 256;
+/// How many early Stops are kept at once. The page sends at most one, for its one save
+/// waiting to start; the limit only bounds a page that sends Stops for saves it never asks
+/// for, and then the Stops already kept stay.
+const EARLY_STOPS: usize = 64;
 
 /// Where a copy's temporary file is recorded before it stops deleting itself, so one that a
 /// crash leaves behind is removed at the next launch.
