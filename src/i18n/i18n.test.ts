@@ -207,6 +207,9 @@ test('a name written the other way keeps its own direction inside a sentence', (
   assert.strictEqual(arabic('job.saved', { name: 'report\u2069 (1).pdf' }), `حُفظ \u2068report (1).pdf\u2069 بجوار الأصل.`);
   assert.strictEqual(arabic('job.saved', { name: 'report\u2068 (1).pdf' }), `حُفظ \u2068report\u2068 (1).pdf\u2069\u2069 بجوار الأصل.`);
   assert.strictEqual(isolate('a\u2069b\u2067c'), '\u2068ab\u2067c\u2069\u2069');
+  // A name written the page's way is not wrapped, but an isolate it leaves open is still closed.
+  assert.strictEqual(arabic('job.saved', { name: 'تقرير\u2066' }), 'حُفظ تقرير\u2066\u2069 بجوار الأصل.');
+  assert.strictEqual(english('job.saved', { name: 'report\u2067' }), 'Saved report\u2067\u2069 next to the original.');
   // An override or embedding mark is isolated even in text written the page's way.
   assert.strictEqual(english('job.saved', { name: 'abc\u202Edef' }), `Saved \u2068abc\u202Edef\u2069 next to the original.`);
   // Arabic digits and punctuation are not letters written right to left.
