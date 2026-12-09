@@ -15,11 +15,14 @@ export interface MediaSummary {
   audio: AudioTrack[];
 }
 
+/** The image formats Convertit writes. */
 export type ImageFormat = 'jpeg' | 'png' | 'webp';
+/** The image formats Convertit reads: those it writes, and HEIC and AVIF. */
+export type SourceImageFormat = ImageFormat | 'heic' | 'avif';
 
 /** An image's type, and its size as it is shown, after its orientation. */
 export interface ImageSummary {
-  format: ImageFormat;
+  format: SourceImageFormat;
   width: number;
   height: number;
 }
@@ -51,7 +54,13 @@ export type FileDetail =
   /** Rust's own reason, or a message when it gave none. */
   | { error: string | Message };
 
-export const IMAGE_FORMAT_NAMES: Record<ImageFormat, string> = { jpeg: 'JPEG', png: 'PNG', webp: 'WebP' };
+export const IMAGE_FORMAT_NAMES: Record<SourceImageFormat, string> = {
+  jpeg: 'JPEG',
+  png: 'PNG',
+  webp: 'WebP',
+  heic: 'HEIC',
+  avif: 'AVIF',
+};
 
 /** What one inspection update says about its file. */
 export function detailOf(update: {

@@ -66,6 +66,9 @@ test('images read as their type and shown size, and updates become details', () 
   assert.strictEqual(describeDetail(silent, t), 'This file could not be read.');
   assert.strictEqual(describeDetail({ image }, t), 'WebP · 1200 × 800');
   assert.strictEqual(describeDetail({ error: 'Damaged.' }, t), 'Damaged.');
+  // HEIC and AVIF are read, though not written.
+  assert.strictEqual(describeImage({ format: 'heic', width: 3024, height: 4032 }, t), 'HEIC · 3024 × 4032');
+  assert.strictEqual(describeImage({ format: 'avif', width: 64, height: 48 }, t), 'AVIF · 64 × 48');
 });
 
 test('PDFs read as their page count, noting a repair', () => {
