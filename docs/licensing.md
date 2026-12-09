@@ -126,7 +126,7 @@ Decided on 2026-12-08: Convertit reads HEIC and AVIF photos with `convertit-heif
 
 - **Source offer.** libheif and FFmpeg are LGPL and linked statically. As for the FFmpeg engine, each build is published as a prerelease in this repository with the exact source tarballs, the helper's source and the build script, so anyone can rebuild and relink it.
 - **Open for the review before release:** how LGPL-3.0 (libheif) and LGPL-2.1-or-later (libavcodec) apply together to the one statically linked helper, and whether LGPL-3.0's rule on installation information applies. This document does not decide either.
-- **Size.** Recorded here when the helper is first built.
+- **Size.** `convertit-heif.exe` is about 7.0 MiB (7,363,072 bytes in a local build with Ubuntu 24.04's mingw-w64 GCC 13), and its zip about 2.8 MB. Each build's `BUILD-INFO.txt` records the exact size and SHA-256. `scripts/build_heif.sh` builds it, and `.github/workflows/heif-engine.yml` publishes each build with its sources and these licence texts.
 - **Patents.** Several patent pools and companies say they hold patents on HEVC, and distributing an HEVC decoder may need a licence in some countries. Convertit's FFmpeg engine already ships one. The codec patent review in [ffmpeg-packaging.md](architecture/ffmpeg-packaging.md) section 8 must cover this helper too before a release includes it. If HEVC cannot ship, the helper is built for AVIF only.
 - **Not chosen:** extending the FFmpeg engine, which would need Convertit's own HEIF container reader; Windows' own codecs, which many PCs lack; and libde265 as the HEVC decoder, which stays the fallback. If the build switches to it, the same change updates this table: libde265 1.1.3, LGPL-3.0, its `COPYING`.
 
