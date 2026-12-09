@@ -8,8 +8,10 @@
 //!   libheif's own fraction arithmetic ([`Fraction`]), and clipped to the image.
 //! - Before decoding, libheif sizes the image with each crop rounded but not clipped, and the
 //!   helper refuses that size, or the `ispe` size, over [`MAX_PIXELS`]; so does this.
-//! - A file with no visible primary item, an image sequence alone, is shown at the size its
-//!   first visual (`pict` or `vide`) track's sample entry gives, the frame the helper decodes.
+//! - A file whose `meta` box does not describe images (its handler is not `pict`), or that has
+//!   none, an image sequence alone, is shown at the size its first visual (`pict` or `vide`)
+//!   track's frames have, the frame the helper decodes. An image `meta` box with no primary
+//!   item, or a hidden one, is refused, as libheif refuses it.
 //!
 //! Only box headers and the first `meta` and `moov` boxes are read, each at most [`MAX_BOX`].
 //! Anything malformed is [`ImageError::Unreadable`]; damage in the coded pictures shows only
@@ -160,43 +162,55 @@ impl Fields<'_> {
     }
 }
 
-/// The primary item's shown size, from the `meta` box's body; `None` when the file has no
-/// primary item, or a hidden one, so libheif finds no image to show.
+/// The primary item's shown size, from the `meta` box's body; `None` when the `meta` box does
+/// not describe images (its handler is not `pict`), so libheif looks for a track instead. An
+/// image `meta` box without a primary item, or with a hidden one, fails in libheif, and here.
 fn primary_size(meta: &[u8]) -> Result<Option<(u32, u32)>, ImageError> {
     let mut fields = Fields(meta);
     fields.version()?;
     let boxes = children(fields.0)?;
-    let Some(pitm) = child(&boxes, b"pitm") else {
+    let Some(hdlr) = child(&boxes, b"hdlr") else {
         return Ok(None);
     };
-    let mut pitm = Fields(pitm);
+    let mut hdlr = Fields(hdlr);
+    hdlr.version()?;
+    hdlr.skip(4)?;
+    if hdlr.take::<4>()? != *b"pict" {
+        return Ok(None);
+    }
+    let mut pitm = Fields(child(&boxes, b"pitm").ok_or(ImageError::Unreadable)?);
     let primary = match pitm.version()?.0 {
         0 => u32::from(pitm.u16()?),
         1 => pitm.u32()?,
         _ => return Err(ImageError::Unreadable),
     };
+    child(&boxes, b"iloc").ok_or(ImageError::Unreadable)?;
     if hidden(
         child(&boxes, b"iinf").ok_or(ImageError::Unreadable)?,
         primary,
     )? {
-        return Ok(None);
+        return Err(ImageError::Unreadable);
     }
     let iprp = children(child(&boxes, b"iprp").ok_or(ImageError::Unreadable)?)?;
     let properties = children(child(&iprp, b"ipco").ok_or(ImageError::Unreadable)?)?;
-    let mut associated = Vec::new();
+    // libheif joins the ipma boxes in order and takes the item's first entry.
+    let mut entry = None;
     for (_, ipma) in iprp.iter().filter(|(kind, _)| kind == b"ipma") {
-        for index in associations(ipma, primary)? {
-            let property = index
-                .checked_sub(1)
-                .and_then(|i| properties.get(i))
-                .ok_or(ImageError::Unreadable)?;
-            associated.push(*property);
+        let found = associations(ipma, primary)?;
+        entry = entry.or(found);
+    }
+    let mut associated = Vec::new();
+    for index in entry.ok_or(ImageError::Unreadable)? {
+        // Index 0 means no property.
+        if index > 0 {
+            associated.push(*properties.get(index - 1).ok_or(ImageError::Unreadable)?);
         }
     }
     sized(&associated).map(Some)
 }
 
-/// Whether item `item` is hidden, from the `iinf` box's body.
+/// Whether item `item` is hidden, from the `iinf` box's body; an item it does not list is
+/// refused, as libheif then has no primary image.
 fn hidden(iinf: &[u8], item: u32) -> Result<bool, ImageError> {
     let mut fields = Fields(iinf);
     let count = match fields.version()?.0 {
@@ -215,33 +229,35 @@ fn hidden(iinf: &[u8], item: u32) -> Result<bool, ImageError> {
             return Ok(flags & 1 == 1);
         }
     }
-    Ok(false)
+    Err(ImageError::Unreadable)
 }
 
-/// The property indices (from 1) an `ipma` box associates with `item`, in order.
-fn associations(ipma: &[u8], item: u32) -> Result<Vec<usize>, ImageError> {
+/// The property indices (from 1, 0 meaning none) of `item`'s first entry in an `ipma` box,
+/// in order. Every entry is read, so a damaged one is refused as libheif refuses it.
+fn associations(ipma: &[u8], item: u32) -> Result<Option<Vec<usize>>, ImageError> {
     let mut fields = Fields(ipma);
     let (version, flags) = fields.version()?;
     if version > 1 {
         return Err(ImageError::Unreadable);
     }
-    let mut found = Vec::new();
+    let mut found = None;
     for _ in 0..fields.u32()? {
         let id = if version < 1 {
             u32::from(fields.u16()?)
         } else {
             fields.u32()?
         };
+        let mut indices = Vec::new();
         for _ in 0..fields.u8()? {
             // The top bit marks an essential property.
-            let index = if flags & 1 == 1 {
+            indices.push(if flags & 1 == 1 {
                 usize::from(fields.u16()? & 0x7FFF)
             } else {
                 usize::from(fields.u8()? & 0x7F)
-            };
-            if id == item {
-                found.push(index);
-            }
+            });
+        }
+        if id == item && found.is_none() {
+            found = Some(indices);
         }
     }
     Ok(found)
@@ -253,7 +269,9 @@ fn sized(properties: &[Child]) -> Result<(u32, u32), ImageError> {
     let mut coded = None;
     for (_, body) in properties.iter().filter(|(kind, _)| kind == b"ispe") {
         let mut fields = Fields(body);
-        fields.version()?;
+        if fields.version()?.0 != 0 {
+            return Err(ImageError::Unreadable);
+        }
         coded = Some((fields.u32()?, fields.u32()?));
     }
     let coded = coded.ok_or(ImageError::Unreadable)?;
@@ -463,8 +481,9 @@ impl Clap {
     }
 }
 
-/// The size of the first visual track's sample entry, from the `moov` box's body: the frame
-/// the helper decodes from a sequence with no still image.
+/// The size of the first visual track's frames, from the `moov` box's body: the frame the
+/// helper decodes from a sequence with no still image. As libheif reads it (track_visual.cc),
+/// that is the size in the sample entry chunk 1 uses, and the track must have chunks.
 fn track_size(moov: &[u8]) -> Result<(u32, u32), ImageError> {
     for (_, trak) in children(moov)?.iter().filter(|(kind, _)| kind == b"trak") {
         let mdia = descend(trak, &[b"mdia"])?;
@@ -474,10 +493,25 @@ fn track_size(moov: &[u8]) -> Result<(u32, u32), ImageError> {
         if !matches!(&hdlr.take::<4>()?, b"pict" | b"vide") {
             continue;
         }
-        let mut stsd = Fields(descend(mdia, &[b"minf", b"stbl", b"stsd"])?);
+        let stbl = children(descend(mdia, &[b"minf", b"stbl"])?)?;
+        let mut chunks = Fields(
+            child(&stbl, b"stco")
+                .or_else(|| child(&stbl, b"co64"))
+                .ok_or(ImageError::Unreadable)?,
+        );
+        chunks.version()?;
+        if chunks.u32()? == 0 {
+            return Err(ImageError::Unreadable);
+        }
+        let entry = chunk_one_entry(child(&stbl, b"stsc").ok_or(ImageError::Unreadable)?)?;
+        let mut stsd = Fields(child(&stbl, b"stsd").ok_or(ImageError::Unreadable)?);
         stsd.version()?;
         stsd.u32()?;
-        let (_, entry) = *children(stsd.0)?.first().ok_or(ImageError::Unreadable)?;
+        let (_, entry) = *entry
+            .checked_sub(1)
+            .and_then(|index| children(stsd.0).ok()?.get(index as usize).copied())
+            .as_ref()
+            .ok_or(ImageError::Unreadable)?;
         // VisualSampleEntry: 6 reserved bytes, the data reference, 16 more bytes, the size.
         let mut entry = Fields(entry);
         entry.skip(24)?;
@@ -488,6 +522,27 @@ fn track_size(moov: &[u8]) -> Result<(u32, u32), ImageError> {
         return Ok((width, height));
     }
     Err(ImageError::Unreadable)
+}
+
+/// The sample description index (from 1) of chunk 1, from an `stsc` box's body: that of the
+/// last entry starting at or before it. Entries must be in order, as libheif requires.
+fn chunk_one_entry(stsc: &[u8]) -> Result<u32, ImageError> {
+    let mut fields = Fields(stsc);
+    if fields.version()?.0 > 0 {
+        return Err(ImageError::Unreadable);
+    }
+    let (mut previous, mut found) = (0, None);
+    for _ in 0..fields.u32()? {
+        let (first_chunk, _samples, description) = (fields.u32()?, fields.u32()?, fields.u32()?);
+        if first_chunk <= previous {
+            return Err(ImageError::Unreadable);
+        }
+        previous = first_chunk;
+        if first_chunk <= 1 {
+            found = Some(description);
+        }
+    }
+    found.ok_or(ImageError::Unreadable)
 }
 
 #[cfg(test)]
@@ -580,8 +635,21 @@ mod tests {
         boxed(b"irot", &[1])
     }
 
-    /// A file whose item 1, the primary, has `properties` in that order.
-    fn still(properties: &[Vec<u8>], hidden: bool) -> Vec<u8> {
+    /// An `ipma` body giving item 1 `indices`, each marked essential.
+    fn ipma_entry(indices: &[u8]) -> Vec<u8> {
+        let mut entry = vec![0, 1, indices.len() as u8];
+        entry.extend(indices.iter().map(|index| index | 0x80));
+        entry
+    }
+
+    /// A file with a `meta` box of handler `handler` whose item 1, the primary, has the
+    /// properties `ipma` (bodies of entries) gives it from `properties`.
+    fn image_file(
+        handler: &[u8; 4],
+        properties: &[Vec<u8>],
+        entries: &[Vec<u8>],
+        hidden: bool,
+    ) -> Vec<u8> {
         let infe = full(
             b"infe",
             2,
@@ -590,15 +658,20 @@ mod tests {
         );
         let mut iinf = 1u16.to_be_bytes().to_vec();
         iinf.extend(infe);
-        let mut ipma = vec![0, 0, 0, 1, 0, 1, properties.len() as u8];
-        ipma.extend((1..=properties.len() as u8).map(|index| index | 0x80));
+        let mut ipma = (entries.len() as u32).to_be_bytes().to_vec();
+        ipma.extend(entries.concat());
         let iprp = [
             boxed(b"ipco", &properties.concat()),
             full(b"ipma", 0, 0, &ipma),
         ]
         .concat();
+        let mut hdlr = vec![0; 4];
+        hdlr.extend_from_slice(handler);
+        hdlr.extend([0; 13]);
         let meta = [
+            full(b"hdlr", 0, 0, &hdlr),
             full(b"pitm", 0, 0, &[0, 1]),
+            full(b"iloc", 0, 0, &[0, 0, 0, 0]),
             full(b"iinf", 0, 0, &iinf),
             boxed(b"iprp", &iprp),
         ]
@@ -608,6 +681,12 @@ mod tests {
             full(b"meta", 0, 0, &meta),
         ]
         .concat()
+    }
+
+    /// An image file whose primary item has `properties` in that order.
+    fn still(properties: &[Vec<u8>], hidden: bool) -> Vec<u8> {
+        let indices: Vec<u8> = (1..=properties.len() as u8).collect();
+        image_file(b"pict", properties, &[ipma_entry(&indices)], hidden)
     }
 
     #[test]
@@ -691,27 +770,47 @@ mod tests {
         );
     }
 
-    fn track(handler: &[u8; 4], width: u16, height: u16) -> Vec<u8> {
+    /// A track of handler `handler` with these sample entry sizes, chunk 1 using entry
+    /// `description` (from 1), and `chunks` chunks.
+    fn track(handler: &[u8; 4], sizes: &[(u16, u16)], description: u32, chunks: u32) -> Vec<u8> {
         let mut hdlr = vec![0; 4];
         hdlr.extend_from_slice(handler);
-        hdlr.extend([0; 12]);
-        let mut entry = vec![0; 24];
-        entry.extend(width.to_be_bytes());
-        entry.extend(height.to_be_bytes());
-        entry.extend([0; 50]);
-        let mut stsd = 1u32.to_be_bytes().to_vec();
-        stsd.extend(boxed(b"av01", &entry));
-        let stbl = boxed(b"stbl", &full(b"stsd", 0, 0, &stsd));
-        let mdia = [full(b"hdlr", 0, 0, &hdlr), boxed(b"minf", &stbl)].concat();
+        hdlr.extend([0; 13]);
+        let mut stsd = (sizes.len() as u32).to_be_bytes().to_vec();
+        for (width, height) in sizes {
+            let mut entry = vec![0; 24];
+            entry.extend(width.to_be_bytes());
+            entry.extend(height.to_be_bytes());
+            entry.extend([0; 50]);
+            stsd.extend(boxed(b"av01", &entry));
+        }
+        let stsc: Vec<u8> = [1, 1, 1, description]
+            .iter()
+            .flat_map(|value: &u32| value.to_be_bytes())
+            .collect();
+        let mut stco = chunks.to_be_bytes().to_vec();
+        stco.extend((0..chunks).flat_map(|_| 0u32.to_be_bytes()));
+        let stbl = [
+            full(b"stsd", 0, 0, &stsd),
+            full(b"stsc", 0, 0, &stsc),
+            full(b"stco", 0, 0, &stco),
+        ]
+        .concat();
+        let mdia = [
+            full(b"hdlr", 0, 0, &hdlr),
+            boxed(b"minf", &boxed(b"stbl", &stbl)),
+        ]
+        .concat();
         boxed(b"trak", &boxed(b"mdia", &mdia))
     }
 
     #[test]
-    fn a_sequence_without_a_shown_still_image_uses_its_first_visual_track() {
-        let moov = boxed(
-            b"moov",
-            &[track(b"soun", 9, 9), track(b"pict", 640, 360)].concat(),
-        );
+    fn a_file_without_an_image_meta_box_uses_its_first_visual_track() {
+        let tracks = [
+            track(b"soun", &[(9, 9)], 1, 1),
+            track(b"pict", &[(320, 180), (640, 360)], 2, 1),
+        ];
+        let moov = boxed(b"moov", &tracks.concat());
         let alone = [
             boxed(b"ftyp", b"avisavis"),
             moov.clone(),
@@ -719,13 +818,36 @@ mod tests {
         ]
         .concat();
         assert_eq!(size_of(alone), Ok((640, 360)));
-        // A hidden primary image is not shown, so the track is.
-        let mut hidden = still(&[ispe(64, 48)], true);
-        hidden.extend(&moov);
-        assert_eq!(size_of(hidden), Ok((640, 360)));
+        // A meta box that does not describe images leaves the track to be shown.
+        let mut other = image_file(b"null", &[ispe(64, 48)], &[ipma_entry(&[1])], false);
+        other.extend(&moov);
+        assert_eq!(size_of(other), Ok((640, 360)));
         let mut shown = still(&[ispe(64, 48)], false);
         shown.extend(&moov);
         assert_eq!(size_of(shown), Ok((64, 48)));
+        // libheif refuses an image meta box with a hidden primary item, and a track with no
+        // chunks has no size.
+        let mut hidden = still(&[ispe(64, 48)], true);
+        hidden.extend(&moov);
+        assert_eq!(size_of(hidden), Err(ImageError::Unreadable));
+        let empty = boxed(b"moov", &track(b"vide", &[(640, 360)], 1, 0));
+        let no_chunks = [boxed(b"ftyp", b"avisavis"), empty].concat();
+        assert_eq!(size_of(no_chunks), Err(ImageError::Unreadable));
+    }
+
+    #[test]
+    fn index_0_is_no_property_and_the_first_entry_for_an_item_counts() {
+        let properties = [ispe(64, 48), turn()];
+        let entries = [ipma_entry(&[0, 1]), ipma_entry(&[1, 2])];
+        assert_eq!(
+            size_of(image_file(b"pict", &properties, &entries, false)),
+            Ok((64, 48))
+        );
+        let missing = [ipma_entry(&[1, 3])];
+        assert_eq!(
+            size_of(image_file(b"pict", &properties, &missing, false)),
+            Err(ImageError::Unreadable)
+        );
     }
 
     #[test]
@@ -756,6 +878,9 @@ mod tests {
             past_end,
             changed(at(b"pitm") + 8, 2),
             changed(at(b"ipma") + 8, 2),
+            changed(at(b"ispe") + 8, 1),
+            // A primary item iinf does not list.
+            changed(at(b"pitm") + 13, 2),
             boxed(b"ftyp", b"heicmif1"),
             Vec::new(),
         ] {
