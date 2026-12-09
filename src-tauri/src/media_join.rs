@@ -498,6 +498,7 @@ mod tests {
                 side_data: Some(String::new()),
                 ..StreamDetails::default()
             },
+            labels: Default::default(),
         }
     }
 
@@ -525,6 +526,7 @@ mod tests {
                 side_data: Some(String::new()),
                 ..StreamDetails::default()
             },
+            labels: Default::default(),
         }
     }
 

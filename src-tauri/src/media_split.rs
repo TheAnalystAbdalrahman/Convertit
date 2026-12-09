@@ -495,6 +495,7 @@ mod tests {
                 height: (kind == StreamKind::Video).then_some(120),
                 ..StreamDetails::default()
             },
+            labels: Default::default(),
         }
     }
 

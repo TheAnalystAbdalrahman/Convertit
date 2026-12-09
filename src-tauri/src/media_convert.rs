@@ -512,6 +512,7 @@ mod tests {
             language: None,
             duration_seconds: Some(1.0),
             details: Default::default(),
+            labels: Default::default(),
         }
     }
 
