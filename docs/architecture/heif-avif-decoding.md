@@ -83,6 +83,8 @@ Convertit refuses the result unless: the JSON is at most 4 KiB; `width` × `heig
 
 Depth maps and Live Photo video, which is a separate file, are ignored without a notice. A panorama is an ordinary large image and is converted within the limits.
 
+**Before converting.** Convert shows each chosen image's type and size. For HEIC and AVIF, Convertit reads them itself from the file's boxes, without the helper: the primary image's size (`ispe`), then its crop (`clap`) and turn (`irot`), or for a sequence with no still image its first track's size (`tkhd`). It reads at most 16 MiB of item or track tables, and refuses an image over `MAX_PIXELS` as for other formats. Damage in the coded pictures shows only when converting.
+
 **Refusals.** A damaged file, an unsupported codec or bit depth, HDR, or an image over the limits ends the job with a message that names the reason. The source is never changed.
 
 ## 5. Patents

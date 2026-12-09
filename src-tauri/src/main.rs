@@ -22,6 +22,7 @@ mod engine_process;
 mod free_space;
 mod heif_decode;
 mod heif_engine;
+mod heif_header;
 mod image_convert;
 mod image_metadata;
 mod job_history;

@@ -1166,12 +1166,33 @@ pub fn check(written: &[u8], source: &DynamicImage, format: Format) -> Result<()
     Ok(())
 }
 
+/// The formats Convertit reads: those it writes, and HEIC and AVIF.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SourceFormat {
+    Jpeg,
+    Png,
+    Webp,
+    Heic,
+    Avif,
+}
+
+impl From<Format> for SourceFormat {
+    fn from(format: Format) -> Self {
+        match format {
+            Format::Jpeg => Self::Jpeg,
+            Format::Png => Self::Png,
+            Format::Webp => Self::Webp,
+        }
+    }
+}
+
 /// What Convert shows about an image before converting it: its type and the size it is
 /// shown at, after its orientation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ImageSummary {
-    pub format: Format,
+    pub format: SourceFormat,
     pub width: u32,
     pub height: u32,
 }
@@ -1180,7 +1201,7 @@ pub struct ImageSummary {
 /// what a conversion would refuse before decoding: other formats, animation, and files
 /// over the size limits. Damage in the pixel data shows only when converting. WebP files
 /// are read whole, so their chunks can be checked first; others only as far as their
-/// headers.
+/// headers, HEIC and AVIF as far as their item or track tables (`heif_header`).
 pub fn inspect(path: &Path) -> Result<ImageSummary, ImageError> {
     let mut file = fs::File::open(path).map_err(|_| ImageError::Unreadable)?;
     let len = file.metadata().map_err(|_| ImageError::Unreadable)?.len();
@@ -1192,6 +1213,19 @@ pub fn inspect(path: &Path) -> Result<ImageSummary, ImageError> {
         .take(16)
         .read_to_end(&mut head)
         .map_err(|_| ImageError::Unreadable)?;
+    if let Some(kind) = heif_kind(&head) {
+        let (width, height) = crate::heif_header::shown_size(&mut file)?;
+        let format = match kind {
+            "AVIF" => SourceFormat::Avif,
+            _ => SourceFormat::Heic,
+        };
+        return shown(
+            format,
+            width,
+            height,
+            image::metadata::Orientation::NoTransforms,
+        );
+    }
     let format = sniff(&head)?;
     file.rewind().map_err(|_| ImageError::Unreadable)?;
     if format == Format::Webp {
@@ -1361,7 +1395,7 @@ fn summarize(reader: impl BufRead + Seek, format: Format) -> Result<ImageSummary
 
 /// The summary of an image `width` by `height` that `orientation` turns for display.
 fn shown(
-    format: Format,
+    format: impl Into<SourceFormat>,
     width: u32,
     height: u32,
     orientation: image::metadata::Orientation,
@@ -1383,7 +1417,7 @@ fn shown(
         (width, height)
     };
     Ok(ImageSummary {
-        format,
+        format: format.into(),
         width,
         height,
     })
@@ -2270,7 +2304,7 @@ mod tests {
         assert_eq!(
             inspect(&turned),
             Ok(ImageSummary {
-                format: Format::Jpeg,
+                format: SourceFormat::Jpeg,
                 width: 16,
                 height: 32
             })
@@ -2283,7 +2317,7 @@ mod tests {
         assert_eq!(
             inspect(&png),
             Ok(ImageSummary {
-                format: Format::Png,
+                format: SourceFormat::Png,
                 width: 40,
                 height: 30
             })
@@ -2766,6 +2800,33 @@ mod tests {
             "{end:?}"
         );
         assert_eq!(tmp.names(), vec!["photo.png".to_string()]);
+    }
+
+    #[test]
+    fn heic_and_avif_are_inspected_from_their_boxes() {
+        let heif = Path::new(env!("CARGO_MANIFEST_DIR")).join("../fixtures/heif");
+        let summary = |format, width, height| {
+            Ok(ImageSummary {
+                format,
+                width,
+                height,
+            })
+        };
+        assert_eq!(
+            inspect(&heif.join("grid-rotated.heic")),
+            summary(SourceFormat::Heic, 112, 176)
+        );
+        assert_eq!(
+            inspect(&heif.join("alpha-10bit.avif")),
+            summary(SourceFormat::Avif, 64, 48)
+        );
+        assert_eq!(
+            inspect(&heif.join("oversized.heic")),
+            Err(ImageError::TooLarge {
+                width: 10_000,
+                height: 20_000
+            })
+        );
     }
 
     #[test]
