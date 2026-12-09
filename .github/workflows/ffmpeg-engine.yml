@@ -38,12 +38,12 @@ jobs:
       - name: Install the cross toolchain
         run: |
           sudo apt-get update -q
-          sudo apt-get install -y -q --no-install-recommends mingw-w64 nasm make pkg-config zip xz-utils
+          sudo apt-get install -y -q --no-install-recommends mingw-w64 nasm make meson ninja-build pkg-config zip xz-utils
 
       - name: Test the notices script
         run: python3 -m unittest discover -s scripts -p 'test_ffmpeg_notices.py'
 
-      - name: Build FFmpeg and LAME
+      - name: Build FFmpeg, LAME and libass
         env:
           BUILD: ${{ github.event_name == 'workflow_dispatch' && inputs.build || '1' }}
         run: bash scripts/build_ffmpeg.sh "$RUNNER_TEMP/engine" "$BUILD"
@@ -101,6 +101,26 @@ jobs:
             -show_entries stream=codec_name,width,height -of csv=p=0 clip.mp4)
           echo "clip.mp4: $video"
           [ "$video" = "h264,322,180" ] || { echo "::error::clip.mp4 has $video"; exit 1; }
+          # Subtitles: an Arabic and a Latin line burned in through libass with Windows' fonts,
+          # each adding detail to a flat picture, and a SubRip track kept whole through Matroska
+          # and back out as .srt.
+          printf '1\r\n00:00:00,000 --> 00:00:02,000\r\nمرحبا بالعالم\r\n\r\n' > arabic.srt
+          printf '1\r\n00:00:00,000 --> 00:00:02,000\r\nHello, world\r\n\r\n' > latin.srt
+          flat=(-f lavfi -i "color=c=gray:size=640x360:rate=10:duration=2")
+          "$bin/ffmpeg.exe" -hide_banner -loglevel error "${flat[@]}" -c:v mpeg4 -q:v 2 -f matroska plain.mkv
+          for cues in arabic latin; do
+            "$bin/ffmpeg.exe" -hide_banner -loglevel error "${flat[@]}" -vf "subtitles=$cues.srt" \
+              -c:v mpeg4 -q:v 2 -f matroska "$cues.mkv"
+            plain=$(stat -c %s plain.mkv) burned=$(stat -c %s "$cues.mkv")
+            echo "$cues: $burned bytes burned, $plain plain"
+            [ "$burned" -gt $((plain + 500)) ] || { echo "::error::no $cues text was drawn"; exit 1; }
+          done
+          "$bin/ffmpeg.exe" -hide_banner -loglevel error -i plain.mkv -i arabic.srt -map 0 -map 1 -c copy \
+            -f matroska with-subs.mkv
+          "$bin/ffmpeg.exe" -hide_banner -loglevel error -i with-subs.mkv -map 0:s:0 -c copy -f srt out.srt
+          tr -d '\r' < arabic.srt > want.txt
+          tr -d '\r' < out.srt > got.txt
+          diff want.txt got.txt || { echo "::error::the extracted SubRip track differs"; exit 1; }
 
   publish:
     name: Publish the prerelease
