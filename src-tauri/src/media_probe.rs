@@ -23,7 +23,7 @@ const MAX_DETAIL_LEN: usize = 512;
 /// and HDR metadata take a few hundred bytes.
 const MAX_SIDE_DATA_LEN: usize = 4096;
 
-const SHOW_ENTRIES: &str = "format=format_name,duration:stream=index,codec_type,codec_name,channels,duration,profile,sample_rate,channel_layout,width,height,pix_fmt,sample_aspect_ratio,r_frame_rate,time_base,extradata_size,extradata_hash,color_range,color_space,color_transfer,color_primaries,chroma_location,field_order:stream_tags=language,alpha_mode:stream_disposition=attached_pic:stream_side_data_list";
+const SHOW_ENTRIES: &str = "format=format_name,duration:stream=index,codec_type,codec_name,channels,duration,profile,sample_rate,channel_layout,width,height,pix_fmt,sample_aspect_ratio,r_frame_rate,avg_frame_rate,time_base,bit_rate,extradata_size,extradata_hash,color_range,color_space,color_transfer,color_primaries,chroma_location,field_order:stream_tags=language,alpha_mode:stream_disposition=attached_pic:stream_side_data_list";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProbeError {
@@ -132,7 +132,12 @@ pub struct StreamDetails {
     pub pixel_format: Option<String>,
     pub sample_aspect_ratio: Option<Ratio>,
     pub frame_rate: Option<Ratio>,
+    /// The average frame rate, which a variable-rate video reports more usefully than
+    /// `frame_rate`.
+    pub average_frame_rate: Option<Ratio>,
     pub time_base: Option<Ratio>,
+    /// Bits a second, when the container records it. Many Matroska files do not.
+    pub bit_rate: Option<u64>,
     /// The size of the codec's setup data (extradata), such as H.264 parameter sets, an
     /// AAC configuration or Vorbis codebooks; 0 when there is none.
     pub extradata_size: u32,
@@ -201,7 +206,9 @@ struct RawStream {
     pix_fmt: Option<String>,
     sample_aspect_ratio: Option<String>,
     r_frame_rate: Option<String>,
+    avg_frame_rate: Option<String>,
     time_base: Option<String>,
+    bit_rate: Option<String>,
     extradata_size: Option<u32>,
     extradata_hash: Option<String>,
     #[serde(default)]
@@ -281,7 +288,12 @@ pub fn parse_probe_output(stdout: &[u8]) -> Result<MediaInfo, ProbeError> {
                 pixel_format: detail(stream.pix_fmt, &mut truncated),
                 sample_aspect_ratio: stream.sample_aspect_ratio.as_deref().and_then(parse_ratio),
                 frame_rate: stream.r_frame_rate.as_deref().and_then(parse_ratio),
+                average_frame_rate: stream.avg_frame_rate.as_deref().and_then(parse_ratio),
                 time_base: stream.time_base.as_deref().and_then(parse_ratio),
+                bit_rate: stream
+                    .bit_rate
+                    .and_then(|rate| rate.trim().parse().ok())
+                    .filter(|&rate| rate > 0),
                 extradata_size: stream.extradata_size.unwrap_or(0),
                 extradata_hash: stream.extradata_hash.filter(|hash| is_sha256(hash)),
                 attached_picture: stream.disposition.attached_pic == Some(1),
@@ -413,10 +425,12 @@ mod tests {
             br#"{"streams":[
                 {"index":0,"codec_name":"h264","codec_type":"video","profile":"High",
                  "width":1280,"height":720,"pix_fmt":"yuv420p","sample_aspect_ratio":"1:1",
-                 "r_frame_rate":"30000/1001","time_base":"1/30000"},
+                 "r_frame_rate":"30000/1001","avg_frame_rate":"24000/1001",
+                 "time_base":"1/30000","bit_rate":"2500000"},
                 {"index":1,"codec_name":"aac","codec_type":"audio","profile":"LC",
                  "sample_rate":"48000","channels":2,"channel_layout":"stereo",
-                 "r_frame_rate":"0/0","time_base":"1/48000"}],
+                 "r_frame_rate":"0/0","avg_frame_rate":"0/0","time_base":"1/48000",
+                 "bit_rate":"N/A"}],
                 "format":{"format_name":"mov,mp4,m4a,3gp,3g2,mj2","duration":"2.0"}}"#,
         )
         .unwrap();
@@ -433,11 +447,21 @@ mod tests {
             })
         );
         assert_eq!(video.time_base, Some(Ratio { num: 1, den: 30000 }));
+        assert_eq!(
+            video.average_frame_rate,
+            Some(Ratio {
+                num: 24000,
+                den: 1001
+            })
+        );
+        assert_eq!(video.bit_rate, Some(2_500_000));
         assert_eq!(video.sample_rate, None);
         let audio = &info.streams[1].details;
         assert_eq!(audio.sample_rate, Some(48_000));
         assert_eq!(audio.channel_layout.as_deref(), Some("stereo"));
         assert_eq!(audio.frame_rate, None, "0/0 is unknown");
+        assert_eq!(audio.average_frame_rate, None);
+        assert_eq!(audio.bit_rate, None, "N/A is unknown");
         assert_eq!(
             audio.time_base,
             Some(Ratio {
