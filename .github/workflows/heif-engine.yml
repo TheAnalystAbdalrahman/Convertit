@@ -125,5 +125,5 @@ jobs:
           } > notes.md
           gh release create "$tag" --repo "$GITHUB_REPOSITORY" --verify-tag --prerelease \
             --title "HEIC and AVIF helper $version (build $BUILD)" --notes-file notes.md \
-            "$zip" "$zip.sha256" BUILD-INFO.txt sources/*.tar.* sources/*.asc sources/build_heif.sh \
+            "$zip" "$zip.sha256" BUILD-INFO.txt sources/*.tar.* sources/ffmpeg-release-key.asc sources/build_heif.sh \
             sources/convertit_heif.c licences/*

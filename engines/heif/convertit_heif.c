@@ -314,9 +314,12 @@ int wmain(int argc, wchar_t **argv)
         /* A frame's depth is known only once it is decoded, and converting it to 16-bit RGB
            would widen an 8-bit frame and drop its nclx. So the frame is decoded as coded first,
            then again to RGB at its own depth, from a second context because a track cannot
-           rewind. */
+           rewind. Passthrough keeps the frame as coded: without it, libheif converts a frame
+           whose nclx is not sRGB and tags it sRGB. */
+        options->output_image_nclx_profile_passthrough = 1;
         err = heif_track_decode_next_image(track, &coded, heif_colorspace_undefined,
                                            heif_chroma_undefined, options);
+        options->output_image_nclx_profile_passthrough = 0;
         heif_track_release(track);
         if (err.code != heif_error_Ok) {
             return refuse_heif(err);

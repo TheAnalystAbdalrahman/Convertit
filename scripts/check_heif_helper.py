@@ -37,9 +37,10 @@ CASES = {
     "animated.avif": dict(size=(64, 48), bits=8, alpha=False, icc=False, sequence=True,
                           quadrants=(RED, RED, RED, RED)),
 }
-# animated.avif with its still image hidden: the helper must fall back to the first frame of
-# the track, at the frame's own depth and with its colour description.
-SEQUENCE_ONLY = dict(size=(64, 48), bits=8, alpha=False, icc=False, nclx=(1, 13, 6), images=0,
+# animated.avif with its still image hidden and its track tagged Display P3 (see
+# sequence_only): the helper must fall back to the first frame of the track, at the frame's own
+# depth and with its colour description.
+SEQUENCE_ONLY = dict(size=(64, 48), bits=8, alpha=False, icc=False, nclx=(12, 13, 6), images=0,
                      sequence=True, from_sequence=True, quadrants=(RED, RED, RED, RED))
 REFUSED = {"damaged.avif": "unreadable", "oversized.heic": "too_large"}
 
@@ -60,18 +61,45 @@ def run(helper, source, output):
     return result.returncode, json.loads(lines[0])
 
 
-def without_meta(data):
-    """The file with its top-level meta box renamed to free: same offsets, no still image."""
-    data, at = bytearray(data), 0
-    while at + 8 <= len(data):
-        size, kind = struct.unpack_from(">I4s", data, at)
-        if size < 8:
+def find_box(data, start, end, kind):
+    """The offset and size of the first `kind` box among the boxes from start to end."""
+    at = start
+    while at + 8 <= end:
+        size, found = struct.unpack_from(">I4s", data, at)
+        if size < 8 or at + size > end:
             break
-        if kind == b"meta":
-            data[at + 4:at + 8] = b"free"
-            return bytes(data)
+        if found == kind:
+            return at, size
         at += size
-    raise ValueError("no top-level meta box")
+    raise ValueError(f"no {kind.decode()} box")
+
+
+def sequence_only(data):
+    """animated.avif with no still image, and its track's sample entry tagged nclx (12, 13, 6),
+    limited range as the frames are coded.
+
+    The meta box becomes a free box, and the colr box added to the av01 sample entry takes its
+    bytes from that free box, so every offset after it stays the same.
+    """
+    data = bytearray(data)
+    free, free_size = find_box(data, 0, len(data), b"meta")
+    data[free + 4:free + 8] = b"free"
+    colr = struct.pack(">I4s4sHHHB", 19, b"colr", b"nclx", 12, 13, 6, 0)
+    # Each box on the way and where its children start: moov, trak, mdia, minf and stbl after
+    # their header, stsd after its version, flags and count, av01 after its 78-byte entry.
+    path = [(b"moov", 8), (b"trak", 8), (b"mdia", 8), (b"minf", 8), (b"stbl", 8),
+            (b"stsd", 16), (b"av01", 78)]
+    start, end, boxes = 0, len(data), []
+    for kind, children in path:
+        at, size = find_box(data, start, end, kind)
+        boxes.append(at)
+        start, end = at + children, at + size
+    for at in boxes:
+        struct.pack_into(">I", data, at, struct.unpack_from(">I", data, at)[0] + len(colr))
+    data[end:end] = colr
+    struct.pack_into(">I", data, free, free_size - len(colr))
+    del data[free + free_size - len(colr):free + free_size]
+    return bytes(data)
 
 
 def sample(data, info, x, y):
@@ -88,10 +116,10 @@ def main():
     version = subprocess.run([helper, "--version"], capture_output=True, check=True, timeout=30)
     print(version.stdout.decode("ascii").strip())
     with tempfile.TemporaryDirectory() as temp:
-        sequence_only = Path(temp) / "sequence-only.avif"
-        sequence_only.write_bytes(without_meta((fixtures / "animated.avif").read_bytes()))
+        derived = Path(temp) / "sequence-only.avif"
+        derived.write_bytes(sequence_only((fixtures / "animated.avif").read_bytes()))
         cases = [(fixtures / name, want) for name, want in CASES.items()]
-        cases.append((sequence_only, SEQUENCE_ONLY))
+        cases.append((derived, SEQUENCE_ONLY))
         for source, want in cases:
             name = source.name
             output = Path(temp) / f"{name}.raw"
