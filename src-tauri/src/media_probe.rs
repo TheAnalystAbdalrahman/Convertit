@@ -15,6 +15,8 @@ use serde::{Deserialize, Serialize};
 pub const MAX_PROBE_OUTPUT_BYTES: usize = 1 << 20;
 const MAX_CODEC_LEN: usize = 64;
 const MAX_LANGUAGE_LEN: usize = 16;
+/// A track's title, as shown in a list of tracks.
+const MAX_TITLE_LEN: usize = 256;
 const MAX_CONTAINER_LEN: usize = 256;
 
 /// Long enough for any channel layout FFmpeg names, up to 64 channels.
@@ -23,7 +25,7 @@ const MAX_DETAIL_LEN: usize = 512;
 /// and HDR metadata take a few hundred bytes.
 const MAX_SIDE_DATA_LEN: usize = 4096;
 
-const SHOW_ENTRIES: &str = "format=format_name,duration:stream=index,codec_type,codec_name,channels,duration,profile,sample_rate,channel_layout,width,height,pix_fmt,sample_aspect_ratio,r_frame_rate,avg_frame_rate,time_base,bit_rate,extradata_size,extradata_hash,color_range,color_space,color_transfer,color_primaries,chroma_location,field_order:stream_tags=language,alpha_mode:stream_disposition=attached_pic:stream_side_data_list";
+const SHOW_ENTRIES: &str = "format=format_name,duration:stream=index,codec_type,codec_name,codec_tag_string,channels,duration,profile,sample_rate,channel_layout,width,height,pix_fmt,sample_aspect_ratio,r_frame_rate,avg_frame_rate,time_base,bit_rate,extradata_size,extradata_hash,color_range,color_space,color_transfer,color_primaries,chroma_location,field_order:stream_tags=language,alpha_mode,title:stream_disposition=attached_pic,default,forced:stream_side_data_list";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProbeError {
@@ -108,6 +110,20 @@ pub struct StreamInfo {
     pub duration_seconds: Option<f64>,
     /// What joining files without re-encoding must find equal in each.
     pub details: StreamDetails,
+    /// What tells tracks apart in a list, which joining does not compare.
+    pub labels: StreamLabels,
+}
+
+/// A track's title, its codec tag and its default and forced flags.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StreamLabels {
+    pub title: Option<String>,
+    /// The four-character tag the container gives, such as `wvtt` for a WebVTT track in
+    /// MP4, which FFmpeg reads as data with no codec.
+    pub codec_tag: Option<String>,
+    pub default: bool,
+    pub forced: bool,
 }
 
 /// A ratio such as a frame rate (30000/1001) or a time base (1/90000), as FFprobe prints
@@ -196,6 +212,7 @@ struct RawStream {
     index: u32,
     codec_type: Option<String>,
     codec_name: Option<String>,
+    codec_tag_string: Option<String>,
     channels: Option<u32>,
     duration: Option<String>,
     profile: Option<String>,
@@ -227,12 +244,15 @@ struct RawStream {
 #[derive(Deserialize, Default)]
 struct RawDisposition {
     attached_pic: Option<u8>,
+    default: Option<u8>,
+    forced: Option<u8>,
 }
 
 #[derive(Deserialize, Default)]
 struct RawTags {
     language: Option<String>,
     alpha_mode: Option<String>,
+    title: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -312,6 +332,14 @@ pub fn parse_probe_output(stdout: &[u8]) -> Result<MediaInfo, ProbeError> {
                     }
                 },
                 truncated,
+            },
+            labels: StreamLabels {
+                title: bounded(stream.tags.title, MAX_TITLE_LEN),
+                // FFprobe prints a missing tag as `[0][0][0][0]`.
+                codec_tag: bounded(stream.codec_tag_string, MAX_CODEC_LEN)
+                    .filter(|tag| tag.bytes().all(|b| b.is_ascii_alphanumeric())),
+                default: stream.disposition.default == Some(1),
+                forced: stream.disposition.forced == Some(1),
             },
         });
     }
@@ -537,6 +565,35 @@ mod tests {
         );
         let info = parse_probe_output(long.as_bytes()).unwrap();
         assert_eq!(info.streams[0].details.side_data, None);
+    }
+
+    #[test]
+    fn reads_titles_codec_tags_and_default_and_forced_flags() {
+        let output = br#"{"streams":[
+            {"index":0,"codec_name":"subrip","codec_type":"subtitle","codec_tag_string":"[0][0][0][0]",
+             "tags":{"language":"ara","title":" Arabic, forced "},
+             "disposition":{"default":0,"forced":1,"attached_pic":0}},
+            {"index":1,"codec_type":"data","codec_tag_string":"wvtt",
+             "disposition":{"default":1,"forced":0}},
+            {"index":2,"codec_name":"ass","codec_type":"subtitle","tags":{"title":""}}],
+            "format":{"format_name":"mov,mp4,m4a,3gp,3g2,mj2"}}"#;
+        let info = parse_probe_output(output).unwrap();
+        let labels: Vec<_> = info.streams.iter().map(|stream| &stream.labels).collect();
+        assert_eq!(
+            labels[0],
+            &StreamLabels {
+                title: Some("Arabic, forced".into()),
+                codec_tag: None,
+                default: false,
+                forced: true,
+            }
+        );
+        assert_eq!(info.streams[1].kind, StreamKind::Data);
+        assert_eq!(labels[1].codec_tag.as_deref(), Some("wvtt"));
+        assert!(labels[1].default && !labels[1].forced);
+        assert_eq!(labels[2], &StreamLabels::default());
+        // Labels tell tracks apart; joining compares only the details.
+        assert!(SHOW_ENTRIES.contains("stream_disposition=attached_pic,default,forced"));
     }
 
     #[test]

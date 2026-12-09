@@ -77,10 +77,30 @@ impl OutputPlanner {
 
     /// Returns `dir/<name>.<extension>` and records the name as taken.
     pub fn plan(&mut self, source: &Path, extension: &str) -> Result<PathBuf, PlanError> {
+        self.plan_tagged(source, None, extension)
+    }
+
+    /// Like [`Self::plan`], with `.tag` added to the stem, as in `film.ar.srt` or
+    /// `film.ar (1).srt`, so that players find a subtitle file by the video's name.
+    pub fn plan_tagged(
+        &mut self,
+        source: &Path,
+        tag: Option<&str>,
+        extension: &str,
+    ) -> Result<PathBuf, PlanError> {
         let extension = validate_extension(extension)?;
         let source_name = source.file_name().ok_or(PlanError::MissingSourceName)?;
         let source_key = same_dir(source.parent(), &self.dir).then(|| fold(source_name));
-        let stem = clean_stem(&source.file_stem().unwrap_or(source_name).to_string_lossy());
+        let mut stem = source
+            .file_stem()
+            .unwrap_or(source_name)
+            .to_string_lossy()
+            .into_owned();
+        if let Some(tag) = tag {
+            stem.push('.');
+            stem.push_str(tag);
+        }
+        let stem = clean_stem(&stem);
 
         for n in 0..=MAX_SUFFIX {
             let name = candidate(&stem, n, &extension);

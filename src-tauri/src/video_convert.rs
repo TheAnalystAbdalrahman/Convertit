@@ -703,6 +703,7 @@ mod tests {
             language: None,
             duration_seconds: Some(10.0),
             details: Default::default(),
+            labels: Default::default(),
         }
     }
 

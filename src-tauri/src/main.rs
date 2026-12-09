@@ -47,6 +47,7 @@ mod recycle;
 mod rename_apply;
 mod rename_preview;
 mod rename_session;
+mod subtitle_extract;
 mod tag_tool;
 mod un7z;
 mod unzip;
