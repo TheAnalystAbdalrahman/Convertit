@@ -63,9 +63,12 @@ export function splitBlocker(
   // A PDF is split by its pages, which are checked on their own.
   if ('pdf' in detail) return null;
   if (lengthMs(detail) === null) return { key: 'split.noLength' };
-  // A fast cut keeps the file's type, and Rust writes only MP4, M4A and WAV.
+  const silent = detail.summary.audio.length === 0;
+  // A fast cut keeps the file's type, and Rust writes only MP4, M4A and WAV; an accurate
+  // cut keeps only the audio. A file of another type with no audio has neither.
+  if (!keepsType(name) && silent) return { key: 'split.cannotCut' };
   if (!accurate && !keepsType(name)) return { key: 'split.fastType' };
-  if (accurate && detail.summary.audio.length === 0) return { key: 'split.noAudio' };
+  if (accurate && silent) return { key: 'split.noAudio' };
   return null;
 }
 

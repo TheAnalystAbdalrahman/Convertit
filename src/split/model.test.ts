@@ -67,6 +67,9 @@ test('a file is split by its length, rounded up', () => {
   assert.include(splitBlocker(song(2), false, 'a.WebM')!, 'Choose an accurate cut');
   assert.isNull(splitBlocker(song(2), true, 'a.mkv'));
   assert.isNull(splitBlocker(song(2), false, 'a.M4A'));
+  // With no audio either, neither cut works, and the hint does not send the user back and forth.
+  assert.include(splitBlocker(song(2, 0), false, 'a.mov')!, 'cannot be split');
+  assert.include(splitBlocker(song(2, 0), true, 'a.mov')!, 'cannot be split');
   assert.isNull(splitBlocker({ pdf: { pages: 2, repaired: false } }, false, 'a.pdf'));
 });
 

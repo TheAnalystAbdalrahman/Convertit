@@ -556,6 +556,8 @@ export const en = {
     image: 'This is an image. Choose an audio or video file to split.',
     noLength: 'Convertit cannot tell how long this file is, so it cannot be split.',
     noAudio: 'This file has no audio track to cut accurately. Choose a fast cut.',
+    cannotCut:
+      "This file cannot be split: a fast cut keeps the file's type, which Convertit does not write, and it has no audio to cut accurately.",
     fastType: "A fast cut keeps the file's type, and Convertit writes only MP4, M4A and WAV files. Choose an accurate cut to save the audio.",
     addOne: 'Add at least one part to cut.',
     tooMany: { other: 'Cut at most {count} parts at a time.' },
@@ -876,7 +878,7 @@ export const en = {
       convert: 'Drop MP4, MOV, MKV, WebM, M4A or WAV files, or JPEG, PNG or WebP images, here, or',
       compress: 'Drop the PDF files to compress here, or',
       merge: 'Drop the MP4, M4A, WAV or PDF files to merge here, or',
-      split: 'Drop the MP4, M4A, WAV or PDF file to split here, or',
+      split: 'Drop the MP4, MOV, MKV, WebM, M4A, WAV or PDF file to split here, or',
       pages: 'Drop the PDF file to change here, or',
       passwords: 'Drop the PDF file here, or',
       metadata: 'Drop the JPEG, PNG or WebP photos to clean here, or',
