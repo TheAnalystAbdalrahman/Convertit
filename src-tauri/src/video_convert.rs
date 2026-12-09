@@ -434,6 +434,263 @@ pub fn dropped_note(dropped: &[Dropped]) -> Option<String> {
     (!groups.is_empty()).then(|| format!("Not carried over: {}.", groups.join(", ")))
 }
 
+/// The most a copied track whose rate FFprobe does not report is taken to need: E-AC-3 at
+/// its highest, an independent and a dependent substream of 4,096-byte one-block frames at
+/// 48 kHz. The other copied codecs stay below it.
+const COPIED_AUDIO_CEILING: u64 = 12_288_000;
+/// Room for the MP4 header, whose sample tables grow with the length.
+const HEADER_ROOM: u64 = 1024 * 1024;
+
+/// A duration that is finite and above zero; anything else counts as unknown.
+fn positive(seconds: Option<f64>) -> Option<f64> {
+    seconds.filter(|s| s.is_finite() && *s > 0.0)
+}
+
+/// The length FFprobe gives the stream `index` of `info`, if positive.
+fn stream_length(info: &MediaInfo, index: u32) -> Option<f64> {
+    let stream = info.streams.iter().find(|stream| stream.index == index);
+    positive(stream.and_then(|stream| stream.duration_seconds))
+}
+
+/// The most the output may take, for the free-space check, over the longer of the file's
+/// and the video's length: half again the video target (an unconstrained bitrate can run
+/// over), each encoded track at its rate, and each copied track at its source rate. A
+/// copied track whose rate is unknown counts at [`COPIED_AUDIO_CEILING`], though all such
+/// tracks together never at more than the whole source file (`source_bytes`). `None` when
+/// the length is unknown.
+pub fn size_estimate(
+    plan: &VideoPlan,
+    source: &MediaInfo,
+    source_bytes: Option<u64>,
+) -> Option<u64> {
+    let video = source
+        .streams
+        .iter()
+        .find(|stream| stream.index == plan.video);
+    let seconds = [
+        positive(source.duration_seconds),
+        positive(video.and_then(|stream| stream.duration_seconds)),
+    ]
+    .into_iter()
+    .flatten()
+    .reduce(f64::max)?;
+    let mut rate = plan.bitrate as f64 * 1.5;
+    let mut unknown = 0_u32;
+    for track in &plan.audio {
+        match track.codec {
+            AudioCodec::Aac(kbps) => rate += f64::from(kbps) * 1000.0,
+            AudioCodec::Copy => match source
+                .streams
+                .iter()
+                .find(|stream| stream.index == track.index)
+                .and_then(|stream| stream.details.bit_rate)
+            {
+                Some(bits) => rate += bits as f64,
+                None => unknown += 1,
+            },
+        }
+    }
+    let mut bits = seconds * rate;
+    if unknown > 0 {
+        let ceiling = seconds * f64::from(unknown) * COPIED_AUDIO_CEILING as f64;
+        bits += source_bytes.map_or(ceiling, |bytes| ceiling.min(bytes as f64 * 8.0));
+    }
+    // A cast from a float past u64's range saturates, which over-reserves.
+    let bytes = (bits / 8.0).ceil() as u64;
+    Some(bytes.saturating_add(HEADER_ROOM))
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum ValidationError {
+    /// The output must hold one video stream and the planned audio tracks, nothing else.
+    UnexpectedStreams {
+        video: usize,
+        audio: usize,
+        other: usize,
+    },
+    WrongVideo {
+        found: Option<String>,
+    },
+    WrongSize {
+        expected: (u32, u32),
+        found: (Option<u32>, Option<u32>),
+    },
+    WrongAudio {
+        track: usize,
+        expected: String,
+        found: Option<String>,
+    },
+    WrongChannels {
+        track: usize,
+        expected: u32,
+        found: Option<u32>,
+    },
+    MissingDuration,
+    DurationMismatch {
+        expected: f64,
+        found: f64,
+    },
+}
+
+impl fmt::Display for ValidationError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("The converted file did not pass its check: ")?;
+        let unknown = |value: Option<u32>| value.map_or("?".into(), |v| v.to_string());
+        match self {
+            Self::UnexpectedStreams {
+                video,
+                audio,
+                other,
+            } => write!(
+                f,
+                "it has {video} video, {audio} audio and {other} other tracks."
+            ),
+            Self::WrongVideo { found } => write!(
+                f,
+                "its video is {} instead of H.264.",
+                found.as_deref().unwrap_or("unknown")
+            ),
+            Self::WrongSize { expected, found } => write!(
+                f,
+                "its picture is {} × {} instead of {} × {}.",
+                unknown(found.0),
+                unknown(found.1),
+                expected.0,
+                expected.1
+            ),
+            Self::WrongAudio {
+                track,
+                expected,
+                found,
+            } => write!(
+                f,
+                "audio track {} is {} instead of {expected}.",
+                track + 1,
+                found.as_deref().unwrap_or("unknown")
+            ),
+            Self::WrongChannels {
+                track,
+                expected,
+                found,
+            } => write!(
+                f,
+                "audio track {} has {} channels instead of {expected}.",
+                track + 1,
+                unknown(*found)
+            ),
+            Self::MissingDuration => f.write_str("its length is unknown."),
+            Self::DurationMismatch { expected, found } => write!(
+                f,
+                "it is {found:.2} s long instead of about {expected:.2} s."
+            ),
+        }
+    }
+}
+
+impl std::error::Error for ValidationError {}
+
+/// How far the output's length may differ from the source's: a quarter of a second, or
+/// 0.5% for long files.
+pub fn duration_tolerance(expected: f64) -> f64 {
+    (expected * 0.005).max(0.25)
+}
+
+/// Checks the FFprobe details of a finished output against `plan` and its `source`: one
+/// H.264 stream of the planned size, the planned audio tracks in order (copied ones keep
+/// their codec, the rest are AAC), nothing else, and the source's length within
+/// [`duration_tolerance`].
+pub fn validate_output(
+    plan: &VideoPlan,
+    source: &MediaInfo,
+    output: &MediaInfo,
+) -> Result<(), ValidationError> {
+    let video: Vec<&StreamInfo> = output
+        .streams
+        .iter()
+        .filter(|stream| stream.kind == StreamKind::Video)
+        .collect();
+    let audio: Vec<&StreamInfo> = output.audio_streams().collect();
+    let other = output.streams.len() - video.len() - audio.len();
+    let [video] = video.as_slice() else {
+        return Err(ValidationError::UnexpectedStreams {
+            video: video.len(),
+            audio: audio.len(),
+            other,
+        });
+    };
+    if audio.len() != plan.audio.len() || other != 0 {
+        return Err(ValidationError::UnexpectedStreams {
+            video: 1,
+            audio: audio.len(),
+            other,
+        });
+    }
+    if video.codec.as_deref() != Some("h264") {
+        return Err(ValidationError::WrongVideo {
+            found: video.codec.clone(),
+        });
+    }
+    let found = (video.details.width, video.details.height);
+    if found != (Some(plan.width), Some(plan.height)) {
+        return Err(ValidationError::WrongSize {
+            expected: (plan.width, plan.height),
+            found,
+        });
+    }
+    for (track, (planned, made)) in plan.audio.iter().zip(&audio).enumerate() {
+        let source_track = source
+            .streams
+            .iter()
+            .find(|stream| stream.index == planned.index);
+        let expected = match planned.codec {
+            AudioCodec::Aac(_) => Some("aac"),
+            AudioCodec::Copy => source_track.and_then(|stream| stream.codec.as_deref()),
+        };
+        if made.codec.as_deref() != expected {
+            return Err(ValidationError::WrongAudio {
+                track,
+                expected: expected.unwrap_or("unknown").to_string(),
+                found: made.codec.clone(),
+            });
+        }
+        // Neither copying nor encoding changes the channel count, so a track out of place
+        // shows here even when the codecs match.
+        if let Some(expected) = source_track.and_then(|stream| stream.channels)
+            && made.channels != Some(expected)
+        {
+            return Err(ValidationError::WrongChannels {
+                track,
+                expected,
+                found: made.channels,
+            });
+        }
+    }
+    // Lengths are compared like for like. The output's video always has a length of its
+    // own; it is compared with the source video's, which copied audio running longer does
+    // not hide. A source video with no length of its own, as in Matroska, leaves the whole
+    // files to compare. A source of unknown length leaves nothing to compare.
+    let video_length =
+        stream_length(output, video.index).ok_or(ValidationError::MissingDuration)?;
+    let (expected, found) = match stream_length(source, plan.video) {
+        Some(expected) => (Some(expected), video_length),
+        None => match positive(source.duration_seconds) {
+            Some(expected) => (
+                Some(expected),
+                positive(output.duration_seconds).ok_or(ValidationError::MissingDuration)?,
+            ),
+            None => (None, video_length),
+        },
+    };
+    if let Some(expected) = expected {
+        // Written so that a NaN difference fails the check instead of passing it.
+        let within = (found - expected).abs() <= duration_tolerance(expected);
+        if !within {
+            return Err(ValidationError::DurationMismatch { expected, found });
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -733,5 +990,264 @@ mod tests {
         assert!(
             serde_json::from_str::<VideoPreset>(r#"{"video":"balanced","maxSize":"4k"}"#).is_err()
         );
+    }
+
+    /// A source with an H.264 picture, AAC copied and Opus encoded, and what converting it
+    /// to 1280 × 720 should make.
+    fn checked() -> (VideoPlan, MediaInfo, MediaInfo) {
+        let source = media(vec![
+            video(0, "h264", 1920, 1080),
+            audio(1, "aac", 2),
+            audio(2, "opus", 2),
+            stream(3, StreamKind::Subtitle, "subrip"),
+        ]);
+        let preset = VideoPreset {
+            video: Quality::Balanced,
+            max_size: Some(SizeCap::P720),
+        };
+        let plan = plan(&source, preset, None).unwrap();
+        let mut output = media(vec![
+            video(0, "h264", 1280, 720),
+            audio(1, "aac", 2),
+            audio(2, "aac", 2),
+        ]);
+        output.duration_seconds = Some(10.2);
+        (plan, source, output)
+    }
+
+    #[test]
+    fn accepts_the_planned_output() {
+        let (plan, source, output) = checked();
+        assert_eq!(validate_output(&plan, &source, &output), Ok(()));
+    }
+
+    #[test]
+    fn copied_tracks_keep_their_own_codecs() {
+        let mut mp3 = audio(2, "mp3", 2);
+        mp3.details.sample_rate = Some(44_100);
+        let source = media(vec![video(0, "h264", 640, 360), audio(1, "eac3", 6), mp3]);
+        let plan = plan(&source, BALANCED, None).unwrap();
+        let output = media(vec![
+            video(0, "h264", 640, 360),
+            audio(1, "eac3", 6),
+            audio(2, "mp3", 2),
+        ]);
+        assert_eq!(validate_output(&plan, &source, &output), Ok(()));
+        let mut swapped = output.clone();
+        swapped.streams.swap(1, 2);
+        assert_eq!(
+            validate_output(&plan, &source, &swapped),
+            Err(ValidationError::WrongAudio {
+                track: 0,
+                expected: "eac3".into(),
+                found: Some("mp3".into())
+            })
+        );
+    }
+
+    #[test]
+    fn refuses_outputs_that_differ_from_the_plan() {
+        let (plan, source, good) = checked();
+        let check = |change: &dyn Fn(&mut MediaInfo)| {
+            let mut output = good.clone();
+            change(&mut output);
+            validate_output(&plan, &source, &output)
+        };
+        assert_eq!(
+            check(&|o| o.streams[0].codec = Some("mpeg4".into())),
+            Err(ValidationError::WrongVideo {
+                found: Some("mpeg4".into())
+            })
+        );
+        assert_eq!(
+            check(&|o| o.streams[0].details.width = Some(1920)),
+            Err(ValidationError::WrongSize {
+                expected: (1280, 720),
+                found: (Some(1920), Some(720))
+            })
+        );
+        assert_eq!(
+            check(&|o| o.streams[1].codec = Some("mp3".into())),
+            Err(ValidationError::WrongAudio {
+                track: 0,
+                expected: "aac".into(),
+                found: Some("mp3".into())
+            })
+        );
+        assert_eq!(
+            check(&|o| {
+                o.streams.pop();
+            }),
+            Err(ValidationError::UnexpectedStreams {
+                video: 1,
+                audio: 1,
+                other: 0
+            })
+        );
+        assert_eq!(
+            check(&|o| o.streams.push(stream(3, StreamKind::Data, "bin_data"))),
+            Err(ValidationError::UnexpectedStreams {
+                video: 1,
+                audio: 2,
+                other: 1
+            })
+        );
+        let mut cover = video(3, "mjpeg", 600, 600);
+        cover.details.attached_picture = true;
+        assert_eq!(
+            check(&|o| o.streams.push(cover.clone())),
+            Err(ValidationError::UnexpectedStreams {
+                video: 2,
+                audio: 2,
+                other: 0
+            })
+        );
+        assert_eq!(
+            ValidationError::WrongSize {
+                expected: (1280, 720),
+                found: (None, Some(720))
+            }
+            .to_string(),
+            "The converted file did not pass its check: its picture is ? × 720 instead of \
+             1280 × 720."
+        );
+    }
+
+    #[test]
+    fn tracks_out_of_place_show_by_their_channels() {
+        // A copied stereo AAC track and a six-channel Opus track encoded to AAC.
+        let source = media(vec![
+            video(0, "h264", 640, 360),
+            audio(1, "aac", 2),
+            audio(2, "opus", 6),
+        ]);
+        let plan = plan(&source, BALANCED, None).unwrap();
+        let swapped = media(vec![
+            video(0, "h264", 640, 360),
+            audio(1, "aac", 6),
+            audio(2, "aac", 2),
+        ]);
+        assert_eq!(
+            validate_output(&plan, &source, &swapped),
+            Err(ValidationError::WrongChannels {
+                track: 0,
+                expected: 2,
+                found: Some(6)
+            })
+        );
+    }
+
+    #[test]
+    fn checks_the_length_of_the_video() {
+        let (plan, source, good) = checked();
+        let check = |change: &dyn Fn(&mut MediaInfo)| {
+            let mut output = good.clone();
+            change(&mut output);
+            validate_output(&plan, &source, &output)
+        };
+        // 10 s allows a quarter of a second either way.
+        assert_eq!(
+            check(&|o| o.streams[0].duration_seconds = Some(9.76)),
+            Ok(())
+        );
+        assert_eq!(
+            check(&|o| o.streams[0].duration_seconds = Some(10.3)),
+            Err(ValidationError::DurationMismatch {
+                expected: 10.0,
+                found: 10.3
+            })
+        );
+        // Audio running to the full length does not hide a short video.
+        assert_eq!(
+            check(&|o| {
+                o.duration_seconds = Some(10.0);
+                o.streams[0].duration_seconds = Some(8.0);
+            }),
+            Err(ValidationError::DurationMismatch {
+                expected: 10.0,
+                found: 8.0
+            })
+        );
+        // The output's video must have a length of its own, whatever the file says.
+        for unknown in [None, Some(0.0), Some(f64::NAN)] {
+            assert_eq!(
+                check(&|o| o.streams[0].duration_seconds = unknown),
+                Err(ValidationError::MissingDuration)
+            );
+        }
+        assert_eq!(duration_tolerance(3600.0), 18.0);
+    }
+
+    #[test]
+    fn a_source_video_without_a_length_is_measured_by_the_file() {
+        let (plan, mut source, good) = checked();
+        // As in Matroska: the video has no length of its own, and the file runs to the end
+        // of its audio, half a second after the last picture.
+        source.streams[0].duration_seconds = None;
+        source.duration_seconds = Some(20.5);
+        let mut output = good.clone();
+        output.streams[0].duration_seconds = Some(20.0);
+        output.duration_seconds = Some(20.5);
+        assert_eq!(validate_output(&plan, &source, &output), Ok(()));
+        output.duration_seconds = Some(18.0);
+        assert_eq!(
+            validate_output(&plan, &source, &output),
+            Err(ValidationError::DurationMismatch {
+                expected: 20.5,
+                found: 18.0
+            })
+        );
+        output.duration_seconds = None;
+        assert_eq!(
+            validate_output(&plan, &source, &output),
+            Err(ValidationError::MissingDuration)
+        );
+        // A source of unknown length, zero included, leaves nothing to compare, but the
+        // output's video still needs a length.
+        source.duration_seconds = Some(0.0);
+        assert_eq!(validate_output(&plan, &source, &good), Ok(()));
+        let mut silent = good.clone();
+        silent.streams[0].duration_seconds = Some(0.0);
+        assert_eq!(
+            validate_output(&plan, &source, &silent),
+            Err(ValidationError::MissingDuration)
+        );
+    }
+
+    #[test]
+    fn estimates_the_room_an_output_needs() {
+        let (plan, mut source, _) = checked();
+        // 0.08 bits per pixel at 1280 × 720 and 30 frames a second.
+        assert_eq!(plan.bitrate, 2_211_840);
+        const MIB: u64 = 1024 * 1024;
+        // 10 s of 1.5 × the video target and the Opus track encoded at 160 kbit/s, the
+        // copied AAC track of unknown rate at 12.288 Mbit/s, and the header room.
+        assert_eq!(
+            size_estimate(&plan, &source, None),
+            Some((10 * (3_317_760 + 160_000) + 10 * 12_288_000) / 8 + MIB)
+        );
+        // Copied tracks of unknown rate never count for more than the whole source file.
+        assert_eq!(
+            size_estimate(&plan, &source, Some(5_000_000)),
+            Some((10 * (3_317_760 + 160_000)) / 8 + 5_000_000 + MIB)
+        );
+        source.streams[1].details.bit_rate = Some(128_000);
+        let known = Some((10 * (3_317_760 + 160_000 + 128_000)) / 8 + MIB);
+        assert_eq!(size_estimate(&plan, &source, None), known);
+        // A file length of zero is unknown: the video's own length counts.
+        source.duration_seconds = Some(0.0);
+        assert_eq!(size_estimate(&plan, &source, None), known);
+        // The longer of the two counts.
+        source.duration_seconds = Some(12.0);
+        assert_eq!(
+            size_estimate(&plan, &source, None),
+            Some((12 * (3_317_760 + 160_000 + 128_000)) / 8 + MIB)
+        );
+        source.duration_seconds = None;
+        source.streams[0].duration_seconds = None;
+        assert_eq!(size_estimate(&plan, &source, None), None);
+        // Past u64's range the estimate saturates instead of wrapping.
+        source.duration_seconds = Some(1e300);
+        assert_eq!(size_estimate(&plan, &source, None), Some(u64::MAX));
     }
 }
