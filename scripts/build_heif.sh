@@ -3,7 +3,7 @@
 # dav1d for AV1 and FFmpeg's HEVC decoder, linked statically into engines/heif/convertit_heif.c.
 # See docs/architecture/heif-avif-decoding.md. Runs on Ubuntu 24.04 with mingw-w64 (the posix
 # thread variant, which libheif's C++ threads need), cmake, ninja, meson, nasm, pkg-config,
-# curl, gpg, zip and xz.
+# curl, gpg, python3, zip and xz.
 #
 # Usage: scripts/build_heif.sh OUT_DIR BUILD_NUMBER
 # With CONVERTIT_SOURCE_CACHE set, tarballs already in that folder are used instead of
@@ -12,9 +12,11 @@
 # OUT_DIR receives:
 #   convertit-heif-<version>-<n>-win64.zip   <name>/bin/convertit-heif.exe
 #   sources/                                 the exact source tarballs, the helper's source, this
-#                                            script, the signing key and the build record: the
-#                                            source offer
-#   licences/                                the licence texts the installer must ship
+#                                            script, ffmpeg_notices.py, the signing key and the
+#                                            build record: the source offer
+#   licences/                                the licence texts and notices the installer must ship,
+#                                            including FFmpeg-NOTICES.txt for the FFmpeg code it
+#                                            compiles under other terms
 #   BUILD-INFO.txt                           versions, options, toolchain and file checksums
 set -euo pipefail
 
@@ -122,6 +124,8 @@ tar -xJf "$out/sources/ffmpeg-$FFMPEG_VERSION.tar.xz" -C "$work"
     exit 1
   fi
   make -j"$jobs"
+  # The notices of compiled code under other terms, such as the IJG's; any GPL code stops here.
+  python3 "$scripts/ffmpeg_notices.py" . "$out/licences/FFmpeg-NOTICES.txt" convertit-heif.exe
   make install
 )
 
@@ -186,7 +190,7 @@ done
 (cd "$work" && zip -q -X -r "$out/$name.zip" "$name")
 cp "$0" "$out/sources/build_heif.sh"
 cp "$helper" "$out/sources/"
-cp "$scripts/ffmpeg-release-key.asc" "$out/sources/"
+cp "$scripts/ffmpeg-release-key.asc" "$scripts/ffmpeg_notices.py" "$out/sources/"
 {
   echo "Convertit HEIC and AVIF helper $name"
   echo

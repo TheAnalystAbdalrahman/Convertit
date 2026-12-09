@@ -1,7 +1,10 @@
 #!/usr/bin/env python3
 """Write the notices of the FFmpeg code a build compiled under terms other than the LGPL.
 
-usage: ffmpeg_notices.py FFMPEG_BUILD_DIR OUTPUT_FILE
+usage: ffmpeg_notices.py FFMPEG_BUILD_DIR OUTPUT_FILE [PROGRAM ...]
+
+PROGRAM names the executables the build's FFmpeg code goes into, for the notice's first
+paragraph: ffmpeg.exe and ffprobe.exe unless given.
 
 FFmpeg as a whole is LGPL-2.1-or-later, but some of its files carry their own terms
 (FFmpeg's LICENSE.md). The dependency files (*.d) the compiler and assembler write next to
@@ -14,8 +17,10 @@ from its code. See docs/architecture/ffmpeg-packaging.md section 7.
 
 import re
 import sys
+import textwrap
 from pathlib import Path
 
+PROGRAMS = ("ffmpeg.exe", "ffprobe.exe")
 IJG_STATEMENT = "This software is based in part on the work of the Independent JPEG Group."
 # A source file's first comment: a C block comment, or a run of ; or // lines (assembly).
 FIRST_COMMENT = re.compile(r"\s*(/\*.*?\*/|(?:[ \t]*(?:;|//)[^\n]*\n)+)", re.S)
@@ -96,7 +101,7 @@ def plain(header):
     return re.sub(r"\n{3,}", "\n\n", "\n".join(lines)).strip()
 
 
-def notices(build):
+def notices(build, programs=PROGRAMS):
     groups = {}
     for name in compiled_sources(build):
         header = licence_header(build / name)
@@ -105,13 +110,18 @@ def notices(build):
             raise NoticeError(f"{name} is under the GPL, which this engine must not include")
         if kind == "other":
             groups.setdefault(plain(header), []).append(name)
+    *others, last = programs
+    into = f"{', '.join(others)} and {last}" if others else last
     out = [
         "Notices for the parts of FFmpeg in Convertit's engine under terms other than the LGPL",
         "",
-        "FFmpeg as a whole is licensed under the GNU Lesser General Public License version 2.1 or",
-        "later (FFmpeg-COPYING.LGPLv2.1.txt). The files below were compiled into ffmpeg.exe and",
-        "ffprobe.exe and carry their own terms, reproduced from their headers. This list was",
-        "written by scripts/ffmpeg_notices.py from the build's dependency files.",
+        *textwrap.wrap(
+            "FFmpeg as a whole is licensed under the GNU Lesser General Public License version 2.1 "
+            f"or later (FFmpeg-COPYING.LGPLv2.1.txt). The files below were compiled into {into} "
+            "and carry their own terms, reproduced from their headers. This list was written by "
+            "scripts/ffmpeg_notices.py from the build's dependency files.",
+            width=90,
+        ),
     ]
     if any("Independent JPEG Group" in text for text in groups):
         out += [
@@ -128,11 +138,11 @@ def notices(build):
 
 
 def main(argv):
-    if len(argv) != 3:
+    if len(argv) < 3:
         print(__doc__.strip().splitlines()[2], file=sys.stderr)
         return 2
     try:
-        text = notices(Path(argv[1]))
+        text = notices(Path(argv[1]), tuple(argv[3:]) or PROGRAMS)
     except NoticeError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1

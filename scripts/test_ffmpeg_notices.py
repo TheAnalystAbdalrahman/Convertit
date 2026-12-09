@@ -59,6 +59,21 @@ class NoticesTest(unittest.TestCase):
         self.assertIn("Files: lib/x86/inc.asm\n", text)
         self.assertNotIn(ffmpeg_notices.IJG_STATEMENT, text)
 
+    def test_names_the_programs_the_code_went_into(self):
+        root = self.build({"lib/a.c": LGPL}, {"lib/a.o": "lib/a.o: lib/a.c\n"})
+        # The FFmpeg engine's header, unchanged from the notices it shipped with.
+        self.assertTrue(ffmpeg_notices.notices(root).startswith(
+            "Notices for the parts of FFmpeg in Convertit's engine under terms other than the LGPL\n"
+            "\n"
+            "FFmpeg as a whole is licensed under the GNU Lesser General Public License version 2.1 or\n"
+            "later (FFmpeg-COPYING.LGPLv2.1.txt). The files below were compiled into ffmpeg.exe and\n"
+            "ffprobe.exe and carry their own terms, reproduced from their headers. This list was\n"
+            "written by scripts/ffmpeg_notices.py from the build's dependency files.\n"
+        ))
+        text = ffmpeg_notices.notices(root, ("convertit-heif.exe",))
+        self.assertIn("compiled into convertit-heif.exe and carry", " ".join(text.split()))
+        self.assertNotIn("ffprobe", text)
+
     def test_refuses_gpl_code(self):
         root = self.build({"lib/a.c": LGPL, "lib/eq.c": GPL}, {"lib/a.o": "lib/a.o: lib/a.c lib/eq.c\n"})
         with self.assertRaisesRegex(ffmpeg_notices.NoticeError, "lib/eq.c is under the GPL"):
