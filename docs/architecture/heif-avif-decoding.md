@@ -1,6 +1,6 @@
 # Reading HEIC and AVIF photos
 
-- Status: decided 2026-12-08 by the project owner (section 4). Nothing is built yet.
+- Status: decided 2026-12-08 by the project owner (section 4). The helper and its build are in the repository (step 3 of section 6); the app does not use it yet.
 - Tracking: #130
 - Scope: how Convertit decodes `.heic`, `.heif` and `.avif` photos on Windows x64, offline, so they can be converted to JPEG, PNG or WebP. This document makes no legal determination.
 
