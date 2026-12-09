@@ -10,6 +10,8 @@ on:
       - engines/heif/**
       - scripts/build_heif.sh
       - scripts/check_heif_helper.py
+      - scripts/ffmpeg_notices.py
+      - scripts/test_ffmpeg_notices.py
       - scripts/ffmpeg-release-key.asc
       - fixtures/heif/**
       - .github/workflows/heif-engine.yml
@@ -40,6 +42,9 @@ jobs:
         run: |
           sudo apt-get update -q
           sudo apt-get install -y -q --no-install-recommends mingw-w64 nasm meson ninja-build cmake pkg-config zip xz-utils
+
+      - name: Test the notices script
+        run: python3 -m unittest discover -s scripts -p 'test_ffmpeg_notices.py'
 
       - name: Build the helper
         env:
@@ -117,7 +122,7 @@ jobs:
             echo "Convertit's HEIC and AVIF helper: libheif $version with dav1d and FFmpeg's HEVC decoder, built from source."
             echo "For Convertit's installer; see docs/architecture/heif-avif-decoding.md. Not a Convertit release."
             echo
-            echo "The source tarballs, the helper's source, the build script and the signing key here are the complete corresponding source."
+            echo "The source tarballs, the helper's source, the build and notices scripts and the signing key here are the complete corresponding source."
             echo
             echo '```'
             cat BUILD-INFO.txt
@@ -125,5 +130,5 @@ jobs:
           } > notes.md
           gh release create "$tag" --repo "$GITHUB_REPOSITORY" --verify-tag --prerelease \
             --title "HEIC and AVIF helper $version (build $BUILD)" --notes-file notes.md \
-            "$zip" "$zip.sha256" BUILD-INFO.txt sources/*.tar.* sources/ffmpeg-release-key.asc sources/build_heif.sh \
+            "$zip" "$zip.sha256" BUILD-INFO.txt sources/*.tar.* sources/ffmpeg-release-key.asc sources/build_heif.sh sources/ffmpeg_notices.py \
             sources/convertit_heif.c licences/*
