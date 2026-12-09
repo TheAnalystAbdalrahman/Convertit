@@ -11,11 +11,12 @@
  * INPUT is read whole, up to MAX_INPUT_BYTES. OUTPUT must not exist: it is created, and
  * receives the decoded pixels, rotated, mirrored and cropped as the file says, then the
  * image's ICC profile, if it has one. Pixels are interleaved RGB or RGBA, row after row with
- * no padding, one byte per sample, or two little-endian bytes when "bits" is above 8.
+ * no padding, one byte per sample, or two little-endian bytes when "bits" is above 8. Samples
+ * are always full range: libheif expands limited-range video levels while converting to RGB.
  *
  * One line of JSON goes to standard output. On success (exit 0):
  *   {"width":W,"height":H,"bits":B,"alpha":A,"premultiplied":P,"icc_bytes":N,
- *    "nclx":null|{"primaries":C,"transfer":T,"matrix":M,"full_range":F},
+ *    "nclx":null|{"primaries":C,"transfer":T,"matrix":M},
  *    "images":I,"gain_map":G,"depth":D,"sequence":S,"from_sequence":Q}
  * When the file is refused (exit 1):
  *   {"error":"too_large"|"too_big_file"|"unreadable"|"unsupported"|"io","detail":"..."}
@@ -59,8 +60,9 @@ static const wchar_t *g_output; /* deleted on failure once created */
 static HANDLE g_out = INVALID_HANDLE_VALUE;
 
 /* Writes `text` as a JSON string body: printable ASCII kept, other bytes escaped, at most
-   MAX_DETAIL bytes, so the JSON line stays well under Convertit's 4 KiB limit. */
-#define MAX_DETAIL 1000
+   MAX_DETAIL bytes. Even if every byte needs a six-character escape, the JSON line
+   stays under Convertit's 4 KiB limit. */
+#define MAX_DETAIL 500
 static void put_json_text(const char *text)
 {
     const unsigned char *p = (const unsigned char *)text;
@@ -422,9 +424,11 @@ int wmain(int argc, wchar_t **argv)
            width, height, range, alpha ? "true" : "false",
            heif_image_is_premultiplied_alpha(img) ? "true" : "false", icc_bytes);
     if (nclx) {
-        printf("{\"primaries\":%d,\"transfer\":%d,\"matrix\":%d,\"full_range\":%s}",
+        /* The file's own range flag is left out: it describes the coded samples, and the RGB
+           written is full range whatever it says. */
+        printf("{\"primaries\":%d,\"transfer\":%d,\"matrix\":%d}",
                (int)nclx->color_primaries, (int)nclx->transfer_characteristics,
-               (int)nclx->matrix_coefficients, nclx->full_range_flag ? "true" : "false");
+               (int)nclx->matrix_coefficients);
     } else {
         printf("null");
     }
