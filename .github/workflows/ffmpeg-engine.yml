@@ -157,7 +157,7 @@ jobs:
           }
           sha256sum "$zip" > "$zip.sha256"
           {
-            echo "Convertit's FFmpeg engine: FFmpeg $version with LAME, LGPL-2.1-or-later, built from source with no network code."
+            echo "Convertit's FFmpeg engine: FFmpeg $version with LAME, and libass with FreeType, HarfBuzz and FriBiDi, LGPL-2.1-or-later, built from source with no network code."
             echo "For Convertit's installer; see docs/architecture/ffmpeg-packaging.md. Not a Convertit release."
             echo
             echo "The source tarballs, build script and signing key here are the complete corresponding source."

@@ -91,8 +91,9 @@ tar -xzf "$out/sources/lame-$LAME_VERSION.tar.gz" -C "$work"
 tar -xJf "$out/sources/freetype-$FREETYPE_VERSION.tar.xz" -C "$work"
 (
   cd "$work/freetype-$FREETYPE_VERSION"
-  ./configure --host=$HOST --prefix="$prefix" --enable-static --disable-shared \
-    --without-zlib --without-bzip2 --without-png --without-harfbuzz --without-brotli
+  PKG_CONFIG_LIBDIR="$prefix/lib/pkgconfig" ./configure --host=$HOST --prefix="$prefix" \
+    --enable-static --disable-shared --without-zlib --without-bzip2 --without-png \
+    --without-harfbuzz --without-brotli --without-librsvg
   make -j"$jobs"
   make install
 )
@@ -259,7 +260,7 @@ cp "$scripts/ffmpeg-release-key.asc" "$out/sources/"
   echo "Toolchain:"
   $HOST-gcc --version | head -1
   dpkg-query -W -f '${Package} ${Version}\n' mingw-w64 mingw-w64-common gcc-mingw-w64-x86-64-posix \
-    gcc-mingw-w64-x86-64-win32 g++-mingw-w64-x86-64-win32 nasm meson ninja-build 2>/dev/null || true
+    gcc-mingw-w64-x86-64-win32 g++-mingw-w64-x86-64-posix g++-mingw-w64-x86-64-win32 nasm meson ninja-build 2>/dev/null || true
   echo
   echo "FFmpeg configure:"
   printf '  %s\n' "${configure[@]}"

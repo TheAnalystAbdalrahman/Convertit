@@ -56,7 +56,7 @@ Decided on 2026-12-07 by the project owner: **Convertit ships its own minimal LG
 | Linking | Static `ffmpeg.exe` and `ffprobe.exe`, with no DLLs. FFmpeg and LAME are LGPL, and their complete corresponding source and build recipe are offered (section 6), so anyone can rebuild and relink them. The MinGW runtime is linked in too, under its own permissive terms, and so is libgcc, which is GPL-3.0 with the GCC Runtime Library Exception (section 7). |
 | Toolchain | Cross-compiled on GitHub's `ubuntu-24.04` runner with the distribution's mingw-w64 GCC (`x86_64-w64-mingw32-`). The package versions are recorded with each build. |
 
-Why: the prebuilt archive is about 162 MB installed and includes network, device and GPU code that Convertit never uses. It ships only FFmpeg's own `LICENSE.txt`, and its sources and notices would have to be collected by hand for about 30 libraries. A build from source is much smaller, holds no network code, and needs the sources and notices of only FFmpeg, LAME and the MinGW runtime. The cost is a build pipeline, which runs only when the engine changes.
+Why: the prebuilt archive is about 162 MB installed and includes network, device and GPU code that Convertit never uses. It ships only FFmpeg's own `LICENSE.txt`, and its sources and notices would have to be collected by hand for about 30 libraries. A build from source is much smaller, holds no network code, and needs the sources and notices of only FFmpeg, LAME and the MinGW runtime (since build 3 also FreeType, HarfBuzz, FriBiDi and libass, for subtitles). The cost is a build pipeline, which runs only when the engine changes.
 
 ## 5. What the build includes
 
