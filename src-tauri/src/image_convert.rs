@@ -114,6 +114,14 @@ pub enum ImageError {
         width: u32,
         height: u32,
     },
+    /// Over [`MAX_PIXELS`], or over the HEIC and AVIF helper's memory limits, refused before
+    /// its size was read out.
+    TooManyPixels,
+    /// A HEIC or AVIF image that uses something Convertit cannot read, such as an unknown
+    /// colour description.
+    UnsupportedFeature,
+    /// An HDR image, which needs tone mapping to convert.
+    Hdr,
     /// The image is wider or taller than the target format allows.
     TooLargeFor {
         format: Format,
@@ -142,6 +150,15 @@ impl std::fmt::Display for ImageError {
             Self::TooLarge { width, height } => write!(
                 f,
                 "This image is {width} by {height} pixels; images up to 100 megapixels are supported."
+            ),
+            Self::TooManyPixels => {
+                f.write_str("This image is too large: it has more than 100 megapixels, or needs more memory than Convertit allows.")
+            }
+            Self::UnsupportedFeature => f.write_str(
+                "This HEIC or AVIF image uses a feature Convertit cannot read, so it cannot be converted.",
+            ),
+            Self::Hdr => f.write_str(
+                "HDR images are not supported yet: converting them needs tone mapping, which Convertit does not do.",
             ),
             Self::TooLargeFor { format } => write!(
                 f,
@@ -325,13 +342,13 @@ fn webp_size(tag: &[u8], data: &[u8]) -> Option<(u32, u32)> {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ProfileSpace {
+pub(crate) enum ProfileSpace {
     Rgb,
     Grey,
 }
 
 /// The colour space an ICC profile's header names; `None` for CMYK, others and damage.
-fn profile_space(profile: &[u8]) -> Option<ProfileSpace> {
+pub(crate) fn profile_space(profile: &[u8]) -> Option<ProfileSpace> {
     match profile.get(16..20)? {
         b"RGB " => Some(ProfileSpace::Rgb),
         b"GRAY" => Some(ProfileSpace::Grey),
