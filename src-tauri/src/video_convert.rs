@@ -374,7 +374,16 @@ pub fn ffmpeg_args(
             ]),
         }
     }
-    push(&["-movflags", "+faststart", "-f", "mp4", "-y"]);
+    // A timecode tag copied from the source would make the MP4 muxer add a timecode track.
+    push(&[
+        "-write_tmcd",
+        "0",
+        "-movflags",
+        "+faststart",
+        "-f",
+        "mp4",
+        "-y",
+    ]);
     args.push(prefixed(output));
     Ok(args)
 }
@@ -598,7 +607,7 @@ mod tests {
     }
 
     #[test]
-    fn bitrate_follows_the_picture_and_stays_under_the_source() {
+    fn bitrate_follows_the_picture_within_the_source_cap_and_the_limits() {
         assert_eq!(
             bitrate(Quality::Balanced, 1920, 1080, 30.0, None),
             4_976_640
@@ -684,7 +693,7 @@ mod tests {
             "-b:v", "1244160", "-force_key_frames", "expr:gte(t,n_forced*2)",
             "-pix_fmt", "nv12",
             "-c:a:0", "copy", "-c:a:1", "aac", "-b:a:1", "160k",
-            "-movflags", "+faststart", "-f", "mp4", "-y", r"file:C:\in\convertit-1.part",
+            "-write_tmcd", "0", "-movflags", "+faststart", "-f", "mp4", "-y", r"file:C:\in\convertit-1.part",
         ];
         assert_eq!(args, expected);
         assert_eq!(
