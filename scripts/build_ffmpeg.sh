@@ -77,18 +77,21 @@ configure=(
   --disable-everything --disable-autodetect --disable-network --enable-w32threads
   --disable-ffplay --enable-indev=lavfi
   --enable-ffmpeg --enable-ffprobe --enable-libmp3lame
+  # H.264 through Windows' own encoder (docs/architecture/video-encoding.md); mfplat.dll is
+  # loaded when the encoder starts, so the programs still run without Media Foundation.
+  --enable-mediafoundation
   --extra-cflags="-I$prefix/include" --extra-ldflags="-L$prefix/lib -static"
   --enable-protocol=file,pipe
   --enable-demuxer=mov,wav,mp3,aac,ac3,eac3,concat,flac,matroska
   --enable-muxer=mp4,ipod,mov,mp3,wav,null,pcm_s16le,flac,webm
   --enable-decoder=aac,mp3,mp3float,alac,flac,opus,vorbis,ac3,eac3
-  --enable-decoder=h264,hevc,mpeg4,vp9,wrapped_avframe
+  --enable-decoder=h264,hevc,mpeg4,vp8,vp9,wrapped_avframe
   --enable-decoder=pcm_u8,pcm_s16le,pcm_s16be,pcm_s24le,pcm_s24be,pcm_s32le,pcm_s32be
   --enable-decoder=pcm_f32le,pcm_f32be,pcm_f64le,pcm_f64be,pcm_alaw,pcm_mulaw
   --enable-decoder=adpcm_ms,adpcm_ima_wav
   --enable-parser=aac,ac3,mpegaudio,h264,hevc,mpeg4video,vp9,av1,opus,flac,vorbis
   --enable-bsf=aac_adtstoasc,h264_mp4toannexb,hevc_mp4toannexb,extract_extradata,vp9_superframe
-  --enable-encoder=libmp3lame,aac,pcm_s16le,flac,mpeg4
+  --enable-encoder=libmp3lame,aac,pcm_s16le,flac,mpeg4,h264_mf
   --enable-filter=aresample,aformat,anull,null,format,scale
   --enable-filter=atrim,trim,asetpts,setpts
   --enable-filter=sine,aevalsrc,anoisesrc,testsrc,testsrc2,color
