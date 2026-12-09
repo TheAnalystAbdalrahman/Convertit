@@ -1,18 +1,18 @@
 {
   "purpose": "Convertit's FFmpeg engine, built from source by .github/workflows/ffmpeg-engine.yml (docs/architecture/ffmpeg-packaging.md, issue #10)",
   "source": {
-    "release": "https://github.com/TheAnalystAbdalrahman/Convertit/releases/tag/engine-ffmpeg-9.1-1",
-    "tag": "engine-ffmpeg-9.1-1",
-    "asset": "convertit-ffmpeg-9.1-1-win64.zip"
+    "release": "https://github.com/TheAnalystAbdalrahman/Convertit/releases/tag/engine-ffmpeg-9.1-2",
+    "tag": "engine-ffmpeg-9.1-2",
+    "asset": "convertit-ffmpeg-9.1-2-win64.zip"
   },
   "archive": {
-    "bytes": 9204946,
-    "sha256": "b7ff65bbd45d730a10401e868f373b57c9ce5771b214e068745d802255dd0cc1"
+    "bytes": 9397270,
+    "sha256": "4a1b1651852d2a44c4e2811480ad32fc743cb03d32eacfcd875ee85ec5774e1c"
   },
-  "version": "9.1 (Convertit build 1)",
-  "total_file_bytes": 24740352,
+  "version": "9.1 (Convertit build 2)",
+  "total_file_bytes": 25190912,
   "files": [
-    {"name": "ffmpeg.exe", "bytes": 12478464, "sha256": "cd7eb9334b9adb48de0e8a60ea8c0ab7decba2cdf7dde061e3ccf54f212b02f5"},
-    {"name": "ffprobe.exe", "bytes": 12261888, "sha256": "a7195468322d64770641bbf30f225c33ace6a7c11091fc0881a8daa039c9710e"}
+    {"name": "ffmpeg.exe", "bytes": 12703232, "sha256": "a8b6b7fcf9ce8b2aaeb02cf6e15b4b74d71f0e0ac321cb39c870bfd17c574687"},
+    {"name": "ffprobe.exe", "bytes": 12487680, "sha256": "d88dddf28d22d2d4d453b775df6abf2ca621e568be8241fceaec5e8d99806795"}
   ]
 }

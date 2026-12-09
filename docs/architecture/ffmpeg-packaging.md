@@ -91,7 +91,7 @@ This list is the starting point. The PR that switches Convertit to the build run
   - `convertit-ffmpeg-<version>-<n>-win64.zip` (`ffmpeg.exe`, `ffprobe.exe`) and its SHA-256;
   - the exact source tarballs used, the build script, and the configure line and toolchain versions, as the LGPL source offer;
   - the licence texts (section 7).
-- `scripts/dev-media-engine-lock.json` pins that release asset (`engine-ffmpeg-9.1-1` since #140, in place of the FFmpeg-Builds archive), and `scripts/fetch_engines.py media` fetches and verifies it.
+- `scripts/dev-media-engine-lock.json` pins that release asset (`engine-ffmpeg-9.1-1` since #140, in place of the FFmpeg-Builds archive; `engine-ffmpeg-9.1-2`, which adds H.264 through Windows Media Foundation and the VP8 decoder, since #23), and `scripts/fetch_engines.py media` fetches and verifies it.
 
 ## 7. Notices the installer ships
 

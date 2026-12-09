@@ -49,8 +49,8 @@
       "name": "FFmpeg",
       "lock": "scripts/dev-media-engine-lock.json",
       "folder": "engine",
-      "version": "9.1 (Convertit build 1)",
-      "archive_sha256": "b7ff65bbd45d730a10401e868f373b57c9ce5771b214e068745d802255dd0cc1",
+      "version": "9.1 (Convertit build 2)",
+      "archive_sha256": "4a1b1651852d2a44c4e2811480ad32fc743cb03d32eacfcd875ee85ec5774e1c",
       "components": [
         {
           "name": "FFmpeg 9.1",
@@ -58,28 +58,28 @@
           "binaries": ["ffmpeg.exe", "ffprobe.exe"],
           "files": ["ffmpeg-COPYING.LGPLv2.1.txt", "ffmpeg-NOTICES.txt"],
           "statement": "This software is based in part on the work of the Independent JPEG Group.",
-          "source": "COPYING.LGPLv2.1 from ffmpeg-9.1.tar.xz, and FFmpeg-NOTICES.txt, which scripts/ffmpeg_notices.py wrote for this build from the headers of the compiled files under other terms (IJG, ISC, BSD-style). Both are assets of the engine-ffmpeg-9.1-1 release, which also holds the complete corresponding source. FFmpeg's IDCT is derived from the IJG's code, hence the statement."
+          "source": "COPYING.LGPLv2.1 from ffmpeg-9.1.tar.xz, and FFmpeg-NOTICES.txt, which scripts/ffmpeg_notices.py wrote for this build from the headers of the compiled files under other terms (IJG, ISC, BSD-style). Both are assets of the engine-ffmpeg-9.1-2 release, which also holds the complete corresponding source. FFmpeg's IDCT is derived from the IJG's code, hence the statement."
         },
         {
           "name": "LAME 3.100",
           "licence": "LGPL-2.0-or-later",
           "binaries": ["ffmpeg.exe", "ffprobe.exe"],
           "files": ["lame-COPYING.txt", "lame-README.txt"],
-          "source": "COPYING and README from lame-3.100.tar.gz, assets of the engine-ffmpeg-9.1-1 release, which also holds the complete corresponding source. LAME is linked statically for MP3 encoding."
+          "source": "COPYING and README from lame-3.100.tar.gz, assets of the engine-ffmpeg-9.1-2 release, which also holds the complete corresponding source. LAME is linked statically for MP3 encoding."
         },
         {
           "name": "mingw-w64 runtime (Ubuntu 24.04 mingw-w64-common)",
           "licence": "ZPL-2.1 and other permissive licences (see the text)",
           "binaries": ["ffmpeg.exe", "ffprobe.exe"],
           "files": ["mingw-w64-copyright.txt"],
-          "source": "The copyright file of Ubuntu 24.04's mingw-w64-common package, which covers the C runtime linked statically into the engine; an asset of the engine-ffmpeg-9.1-1 release, which also holds the complete corresponding source."
+          "source": "The copyright file of Ubuntu 24.04's mingw-w64-common package, which covers the C runtime linked statically into the engine; an asset of the engine-ffmpeg-9.1-2 release, which also holds the complete corresponding source."
         },
         {
           "name": "libgcc (Ubuntu 24.04 gcc-mingw-w64)",
           "licence": "GPL-3.0-or-later WITH GCC-exception-3.1",
           "binaries": ["ffmpeg.exe", "ffprobe.exe"],
           "files": ["gcc-mingw-w64-copyright.txt"],
-          "source": "The copyright file of Ubuntu 24.04's gcc-mingw-w64-base package, with the GCC Runtime Library Exception that lets libgcc be linked into programs under other licences; an asset of the engine-ffmpeg-9.1-1 release, which also holds the complete corresponding source."
+          "source": "The copyright file of Ubuntu 24.04's gcc-mingw-w64-base package, with the GCC Runtime Library Exception that lets libgcc be linked into programs under other licences; an asset of the engine-ffmpeg-9.1-2 release, which also holds the complete corresponding source."
         }
       ]
     }
