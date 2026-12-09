@@ -16,7 +16,7 @@ Convert · Compress · Merge · Split · Rename
 
 ## Why
 
-Converting, shrinking and renaming files shouldn't need a subscription, an account or an upload to someone else's server. Convertit is a free desktop app being built to do this everyday file work on your own computer. Today you can save the audio of MP4, M4A and WAV files as MP3, M4A, WAV or FLAC, or keep it as it is where the format allows, convert and shrink JPEG, PNG and WebP images, many files at a time, join MP4 and M4A files, or WAV files, into one in the order you choose, cut parts out of them by time, merge, split and slim down PDFs, rotate, delete or extract their pages, add a password to a PDF or remove one you know, remove the location or all personal data from photos, rename many files at once with undo, check files against SHA-256 checksums, find duplicate files and move the extra copies to the Recycle Bin, and pack files into a zip or unpack Zip and 7z archives. Video is still being built. It is the first in a series of free, open-source apps built to replace software people are used to paying for every month.
+Converting, shrinking and renaming files shouldn't need a subscription, an account or an upload to someone else's server. Convertit is a free desktop app being built to do this everyday file work on your own computer. Today you can save the audio of MP4, MOV, MKV, WebM, M4A and WAV files as MP3, M4A, WAV or FLAC, or keep it as it is where the format allows, convert and shrink JPEG, PNG and WebP images, many files at a time, join MP4 and M4A files, or WAV files, into one in the order you choose, cut parts out of them by time, merge, split and slim down PDFs, rotate, delete or extract their pages, add a password to a PDF or remove one you know, remove the location or all personal data from photos, rename many files at once with undo, check files against SHA-256 checksums, find duplicate files and move the extra copies to the Recycle Bin, and pack files into a zip or unpack Zip and 7z archives. Converting video to MP4 is built and tested, but not yet tried by hand in the app. It is the first in a series of free, open-source apps built to replace software people are used to paying for every month.
 
 ## Principles
 
@@ -29,10 +29,12 @@ Converting, shrinking and renaming files shouldn't need a subscription, an accou
 
 **Version 0.1.0 · in development.** The desktop app opens with its Convert, Compress, Merge, Split, Pages, Passwords, Metadata, Rename, Checksums, Tags, Duplicates and Archives sections.
 
-- **Convert.** Choose or drop MP4, M4A or WAV files and see each one's length and tracks. Convert them all at once into MP3, a smaller MP3, M4A at 128 kbit/s, 16-bit WAV or FLAC, or choose Keep original. Keep original copies the audio as it is, without re-encoding: AAC and ALAC into M4A, MP3 into MP3, FLAC into FLAC, and 8-bit or little-endian PCM, A-law, μ-law and WAV's ADPCM into WAV. Audio no such file can hold, such as AC-3, Opus or big-endian PCM, is converted instead (other PCM to FLAC, the rest to MP3), and the result says so.
+- **Convert.** Choose or drop MP4, MOV, MKV, WebM, M4A or WAV files and see each one's length and tracks. Convert them all at once into MP3, a smaller MP3, M4A at 128 kbit/s, 16-bit WAV or FLAC, or choose Keep original. Keep original copies the audio as it is, without re-encoding: AAC and ALAC into M4A, MP3 into MP3, FLAC into FLAC, and 8-bit or little-endian PCM, A-law, μ-law and WAV's ADPCM into WAV. Audio no such file can hold, such as AC-3, Opus or big-endian PCM, is converted instead (other PCM to FLAC, the rest to MP3), and the result says so.
 - **Images.** Choose or drop JPEG, PNG or WebP images and see each one's type and size. Convert them to JPEG, PNG or WebP at high quality, balanced or small size. The picture is turned the way it is meant to be shown. Location and other photo details are removed, and transparent areas become white in JPEG. A few run at a time, and each file shows its own progress, result, Cancel and Show in folder. Files that cannot be converted are skipped, with the reason shown.
 
-Audio and images both run in the same list. A mixed selection converts the files that match the chosen format and skips the others, with the reason shown.
+- **Video.** Choose or drop MP4, MOV, MKV or WebM videos with H.264, HEVC, MPEG-4, VP8 or VP9 video, and convert them to MP4 with H.264 video, balanced or as a smaller file, at their own size or capped at 1080p, 720p or 480p. The picture is never enlarged, turned videos are stood upright, and a variable frame rate stays variable. Every audio track is kept: AAC, AC-3, E-AC-3 and MP3 at 16 kHz or more are copied, and other audio becomes AAC. Subtitles, cover pictures, other video tracks, data and attachments are left out, and the result lists them. Each result is checked before it is saved, and one larger than its original says so. Convertit uses Windows' own H.264 encoder; Windows N editions need Microsoft's Media Feature Pack, and Convertit says so if it is missing. This has been tested in CI, but not yet tried by hand in the app.
+
+Audio, video and images all run in the same list. A mixed selection converts the files that match the chosen format and skips the others, with the reason shown.
 - **Merge.** Choose or drop MP4, M4A or WAV files, set their order, and join them into one file without re-encoding. MP4 and M4A files can be joined with each other; WAV files only with other WAV files. The new file is saved next to the first, named after it with " joined" added, such as `talk joined.m4a`, or `talk joined (1).m4a` if that name is taken. Before anything is written, Convertit checks that the files can be joined: their audio and video tracks must be in the same order, with the same supported formats and settings. If they can't, it says which file differs and how. Only audio and video are kept; subtitles and cover pictures are left out. A merge shows its progress, can be cancelled and offers Show in folder.
 - **PDFs.** Choose or drop PDFs and see each one's page count. In Merge, set their order and join them into one PDF next to the first, named like `report joined.pdf`. For each PDF, leave Pages blank for every page, or type pages and ranges such as 1-3, 5, or 9-7 for backwards. The page shows how many pages the merged PDF will have. A file with minor damage is repaired as it is read, and the page says so. Password-protected files, files too damaged to read and files that are not PDFs are refused by name before anything is written. PDFs cannot be merged with audio or video. The result is checked to have exactly the expected pages before it is saved, and a merge can be cancelled. Convert does not take PDFs.
 - **Split a PDF.** Choose or drop a PDF in Split and type pages and ranges, such as 1-3, 5 or 8- for page 8 to the end, or choose Every page. Each range is saved as a new PDF next to the original, named after its pages, such as `report pages 1-3.pdf` or `report page 5.pdf`. Ranges may overlap, and a repeated range gets its own file, such as `report page 5 (1).pdf`. A split makes at most 1,000 PDFs, so Every page works for PDFs of up to 1,000 pages. The ranges run a few at a time, each with progress, Cancel and Show in folder. Each new PDF is checked to have exactly its pages before it is saved.
@@ -45,7 +47,7 @@ Audio and images both run in the same list. A mixed selection converts the files
 - **Compress.** Choose or drop PDFs in Compress to make them smaller without changing what their pages show: images and fonts are kept as they are, and the file around them is packed tighter. A smaller copy is saved next to each PDF, such as `report optimized.pdf`, and each file shows its size before and after. Signed, encrypted and damaged PDFs, and any that would not get smaller, are left as they are, with the reason. Each copy is checked to have the same pages before it is saved. The PDFs run a few at a time, each with Cancel and Show in folder.
 - **Split.** Choose or drop an MP4, M4A or WAV file and type up to 20 parts by their start and end, such as 1:05 to 2:10.5. Each part is saved as a new file next to the original, named after its times, such as `talk 1m05s-2m10.5s.mp4`. Two kinds of cut:
   - **Fast** copies the audio and video without re-encoding, so it is quick and keeps the quality. A part can start earlier than asked, because a copy can only start at certain frames (keyframes), and video can end a few frames later. Each part says where it really starts and ends.
-  - **Accurate** starts and ends where asked and keeps only the audio, as MP3, a smaller MP3 or M4A at 128 kbit/s.
+  - **Accurate** starts and ends where asked and keeps only the audio, as MP3, a smaller MP3 or M4A at 128 kbit/s. It also takes MOV, MKV and WebM files.
 
   Each part shows its progress, can be cancelled and offers Show in folder. Its result is checked before it is saved.
 - **Recent conversions.** Convert keeps a list of past conversions, merges, cuts, PDF splits, PDF page changes, PDF passwords added or removed, compressed PDFs and photos with metadata removed, even after a crash, with Retry for one that failed, was cancelled or was interrupted, if its originals are unchanged.
@@ -62,11 +64,11 @@ Compress takes only PDFs so far. To save space with audio or images, use the sma
 | Feature | Status |
 |---|---|
 | Desktop app with navigation between Convert, Compress, Merge, Split, Pages, Passwords, Metadata, Rename, Checksums, Tags, Duplicates and Archives sections | ✅ Available |
-| Choose MP4, M4A and WAV files and JPEG, PNG and WebP images in Convert (up to 1,000 at once) | ✅ Available |
+| Choose MP4, MOV, MKV, WebM, M4A and WAV files and JPEG, PNG and WebP images in Convert (up to 1,000 at once) | ✅ Available |
 | Drag and drop files into Convert, Compress, Merge, Split, Pages, Passwords and Metadata | ✅ Available |
 | Open files with Convertit from File Explorer's right-click menu | 🚧 In progress |
-| See details of each chosen MP4, M4A or WAV file (length, audio and video tracks) | ✅ Available |
-| Save the audio of MP4, M4A and WAV files as MP3, M4A, WAV or FLAC | ✅ Available |
+| See details of each chosen MP4, MOV, MKV, WebM, M4A or WAV file (length, audio and video tracks) | ✅ Available |
+| Save the audio of MP4, MOV, MKV, WebM, M4A and WAV files as MP3, M4A, WAV or FLAC | ✅ Available |
 | Keep original: copy the audio as it is, or convert it with a note when it can't be kept | ✅ Available |
 | Convert many files at once, a few at a time, with a result for each | ✅ Available |
 | Progress, Cancel and Show in folder for each file, and Cancel all | ✅ Available |
@@ -91,7 +93,8 @@ Compress takes only PDFs so far. To save space with audio or images, use the sma
 | Rotate, delete or extract pages of a PDF | ✅ Available |
 | Add a password to a PDF, or remove one you know | ✅ Available |
 | Make PDFs smaller without changing what their pages show | ✅ Available |
-| Convert and compress common video formats | 📋 Planned |
+| Convert MP4, MOV, MKV and WebM videos to MP4, balanced or smaller, with an optional size cap | 🚧 In progress |
+| Save subtitles from videos, or burn them into the picture | 📋 Planned |
 | Merge compatible MP4 and M4A files, or WAV files, in the order you choose, without re-encoding | ✅ Available |
 | Split audio and video by time, with fast and accurate cuts | ✅ Available |
 | English and Arabic, with the window laid out right to left in Arabic | ✅ Available |
@@ -102,7 +105,7 @@ Compress takes only PDFs so far. To save space with audio or images, use the sma
 
 ## What's next
 
-1. **Video.** You will be able to convert and shrink common video files.
+1. **Subtitles.** You will be able to save a video's subtitles as a file, or burn them into the picture, right-to-left text included.
 2. **Presets.** You will be able to save the settings you use and run them again.
 3. **First release.** A signed Windows installer, checked on a clean PC with no network, as the first release you can download.
 
@@ -134,12 +137,14 @@ Compress takes only PDFs so far. To save space with audio or images, use the sma
 - A per-user Windows installer is built and test-installed for every pull request and every push to `main`. It includes the PDF engine, Convertit's licence and the notices of everything it ships.
 - Convertit builds its own small FFmpeg from source, with only what it uses and no network code, and publishes it with its source. The installer puts it in the `engine` folder, where Convertit looks for it, and its check makes an MP3 with the installed copy. The audio and video tests run against it in CI.
 - Convert adds WAV and FLAC. Keep original replaces the M4A copy of AAC audio: it copies AAC, ALAC, MP3, FLAC and WAV-style PCM audio as it is into a file of its own type, and converts anything else, saying so.
-- Files opened with Convertit go to the window already open, which comes to the front, and are checked like a drop. The installer registers **Convert with Convertit** in File Explorer's right-click menu for MP4, M4A, WAV, JPEG, PNG, WebP and PDF files, and uninstalling removes it. On Windows 11 it should appear under **Show more options**. CI checks the registry entries, but the menu has not yet been tried in File Explorer by hand.
+- Files opened with Convertit go to the window already open, which comes to the front, and are checked like a drop. The installer registers **Convert with Convertit** in File Explorer's right-click menu for MP4, MOV, MKV, WebM, M4A, WAV, JPEG, PNG, WebP and PDF files, and uninstalling removes it. On Windows 11 it should appear under **Show more options**. CI checks the registry entries, but the menu has not yet been tried in File Explorer by hand.
 - A portable copy runs from a folder on a local drive, such as a USB stick, without being installed. From a network share it cannot run its engines, because Convertit runs engines only from local drives. With `portable.txt` beside `convertit.exe`, Convertit keeps its data, including WebView2's, in a `data` folder beside it. If that folder cannot be written, it says why. If Microsoft's WebView2 Runtime is missing, Convertit says where to get it.
 - Tags edits the title, artist, album, album artist, track, year, genre and cover of MP3, M4A, FLAC, OGG and OPUS files, one or many at once, and saves a tagged copy next to each file. The originals are not changed, and a copy never replaces an existing file. If Convertit closes while a copy is being saved, its unfinished file is removed at the next start that can remove it. The current cover and a newly chosen one are shown as small previews.
 - The window can be shown in Arabic as well as English. Choose from the Language box at the top: the change applies at once and is remembered, and the window is laid out right to left in Arabic. Until you choose, Convertit follows Windows' language. The Arabic text is a first draft, and some messages, such as why a file could not be read, are still in English.
 - Metadata removes the location, or all personal data, from JPEG, PNG and WebP photos without changing the picture or its format. It shows what each photo holds first, saves a new file next to each one and never replaces an existing file. Removals are listed in Recent conversions with Retry.
 - Archives packs chosen files and folders into a zip next to the first, and unpacks a Zip or 7z archive into a new folder next to it. Every entry is checked before anything is written, unsafe archives are refused, links are never created, and nothing is kept when an unpacking is cancelled or fails, unless its temporary folder cannot be removed, which the page then says.
+- Convert, its file dialog and the File Explorer menu take MOV, MKV and WebM files as well. Merge and a fast cut in Split, which keep a file's type, say before anything runs that they cannot write these.
+- Convert turns MP4, MOV, MKV and WebM videos into MP4 with H.264 video, balanced or smaller, with an optional 1080p, 720p or 480p cap. It never enlarges the picture, keeps every audio track (copying AAC, AC-3, E-AC-3 and MP3 at 16 kHz or more, and encoding the rest to AAC), lists the tracks it leaves out, checks each result before saving it, and flags a result larger than its original. It uses Windows' own H.264 encoder, so Convertit's FFmpeg stays LGPL. It has not yet been tried by hand in the app.
 
 ## Download
 
