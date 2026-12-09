@@ -22,6 +22,8 @@ use image::{DynamicImage, ImageBuffer, ImageDecoder, ImageEncoder, ImageReader, 
 use serde::{Deserialize, Serialize};
 
 use crate::convert_job::JobEnd;
+use crate::heif_decode;
+use crate::heif_engine::HeifEngine;
 use crate::output_file::{PublishError, ReservedOutput, drive_full};
 use crate::output_path::OutputPlanner;
 
@@ -176,7 +178,6 @@ impl std::fmt::Display for ImageError {
 
 /// What the first bytes of a file say it is.
 pub fn sniff(bytes: &[u8]) -> Result<Format, ImageError> {
-    let brand = bytes.get(8..12);
     match bytes {
         [0xFF, 0xD8, 0xFF, ..] => Ok(Format::Jpeg),
         [0x89, b'P', b'N', b'G', b'\r', b'\n', 0x1A, b'\n', ..] => Ok(Format::Png),
@@ -200,14 +201,21 @@ pub fn sniff(bytes: &[u8]) -> Result<Format, ImageError> {
         [b'I', b'I', 42, 0, ..] | [b'M', b'M', 0, 42, ..] => {
             Err(ImageError::Unsupported(Some("TIFF")))
         }
-        [_, _, _, _, b'f', b't', b'y', b'p', ..] => Err(ImageError::Unsupported(match brand {
-            Some(b"avif" | b"avis") => Some("AVIF"),
-            Some(b"heic" | b"heix" | b"hevc" | b"heim" | b"heis" | b"mif1" | b"msf1") => {
-                Some("HEIC")
-            }
-            _ => None,
-        })),
+        [_, _, _, _, b'f', b't', b'y', b'p', ..] => Err(ImageError::Unsupported(heif_kind(bytes))),
         _ => Err(ImageError::Unsupported(None)),
+    }
+}
+
+/// "AVIF" or "HEIC" when the first bytes of a file say it is one, by its major brand. These
+/// are read by the HEIC and AVIF helper (`heif_decode`), not by [`decode`].
+pub(crate) fn heif_kind(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.get(4..8) != Some(b"ftyp") {
+        return None;
+    }
+    match bytes.get(8..12) {
+        Some(b"avif" | b"avis") => Some("AVIF"),
+        Some(b"heic" | b"heix" | b"hevc" | b"heim" | b"heis" | b"mif1" | b"msf1") => Some("HEIC"),
+        _ => None,
     }
 }
 
@@ -1397,13 +1405,16 @@ pub(crate) fn read_source(source: &Path) -> Result<Vec<u8>, String> {
 /// Converts `source` with `preset` into a new file next to it, like
 /// [`crate::convert_job::run_job`] does for audio: `reserved` hears about the temporary
 /// output before anything is written to it, and setting `cancel` stops the job at the next
-/// step. Ends as finished (with whether the result is larger than the source), cancelled
-/// or failed; a failure leaves no temporary file behind.
+/// step. HEIC and AVIF sources are read by the helper `heif` finds, which is looked up only
+/// for them. Ends as finished (with whether the result is larger than the source, and a
+/// note of what the source held that the result leaves out), cancelled or failed; a failure
+/// leaves no temporary file behind.
 pub fn run_image_job(
     source: &Path,
     preset: ImagePreset,
     cancel: &AtomicBool,
     reserved: &mut dyn FnMut(&ReservedOutput) -> Result<(), String>,
+    heif: &dyn Fn() -> Result<HeifEngine, String>,
 ) -> JobEnd {
     let cancelled = || cancel.load(Ordering::SeqCst);
     let stop = |message: String| {
@@ -1420,9 +1431,19 @@ pub fn run_image_job(
         Ok(bytes) => bytes,
         Err(message) => return stop(message),
     };
-    let decoded = match decode(&bytes) {
-        Ok(decoded) => decoded,
-        Err(error) => return stop(error.to_string()),
+    let source_len = bytes.len();
+    let read = if heif_kind(&bytes).is_some() {
+        // The helper reads the file itself.
+        drop(bytes);
+        heif().and_then(|engine| heif_decode::decode_file(&engine.helper(), source, cancel))
+    } else {
+        decode(&bytes)
+            .map(|decoded| (decoded, None))
+            .map_err(|error| error.to_string())
+    };
+    let (decoded, note) = match read {
+        Ok(read) => read,
+        Err(message) => return stop(message),
     };
     if cancelled() {
         return JobEnd::Cancelled { cleaned: true };
@@ -1468,7 +1489,7 @@ pub fn run_image_job(
     if cancelled() {
         return discard(reservation, cancel, String::new());
     }
-    let larger = encoded.len() > bytes.len();
+    let larger = encoded.len() > source_len;
     let temp = reservation.temp_path().to_path_buf();
     let mut planner = OutputPlanner::new(dir, existing_names(dir));
     let candidates = std::iter::from_fn(|| planner.plan(source, preset.format.extension()).ok());
@@ -1476,7 +1497,7 @@ pub fn run_image_job(
         Ok(output) => JobEnd::Finished {
             output,
             larger,
-            note: None,
+            note,
         },
         Err(error) => JobEnd::Failed {
             message: error.to_string(),
@@ -1630,8 +1651,18 @@ mod tests {
     const FORMATS: [Format; 3] = [Format::Jpeg, Format::Png, Format::Webp];
     const QUALITIES: [Quality; 3] = [Quality::High, Quality::Balanced, Quality::Small];
 
+    fn no_heif() -> Result<HeifEngine, String> {
+        panic!("only HEIC and AVIF need the helper")
+    }
+
     fn run(source: &Path, preset: ImagePreset) -> JobEnd {
-        run_image_job(source, preset, &AtomicBool::new(false), &mut |_| Ok(()))
+        run_image_job(
+            source,
+            preset,
+            &AtomicBool::new(false),
+            &mut |_| Ok(()),
+            &no_heif,
+        )
     }
 
     fn near(actual: [u8; 3], expected: [u8; 3]) -> bool {
@@ -2715,19 +2746,74 @@ mod tests {
             quality: Quality::High,
         };
         let cancel = AtomicBool::new(true);
-        let end = run_image_job(&source, preset, &cancel, &mut |_| Ok(()));
+        let end = run_image_job(&source, preset, &cancel, &mut |_| Ok(()), &no_heif);
         assert!(matches!(end, JobEnd::Cancelled { cleaned: true }));
         // Cancelled once the temporary file exists.
         let cancel = AtomicBool::new(false);
-        let end = run_image_job(&source, preset, &cancel, &mut |reserved| {
-            assert!(reserved.temp_path().exists());
-            cancel.store(true, Ordering::SeqCst);
-            Ok(())
-        });
+        let end = run_image_job(
+            &source,
+            preset,
+            &cancel,
+            &mut |reserved| {
+                assert!(reserved.temp_path().exists());
+                cancel.store(true, Ordering::SeqCst);
+                Ok(())
+            },
+            &no_heif,
+        );
         assert!(
             matches!(end, JobEnd::Cancelled { cleaned: true }),
             "{end:?}"
         );
         assert_eq!(tmp.names(), vec!["photo.png".to_string()]);
+    }
+
+    #[test]
+    fn heic_and_avif_are_read_by_the_helper_with_a_note() {
+        let tmp = TempDir::new("heif");
+        let source = tmp.0.join("photo ü.HEIC");
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../fixtures/heif/gain-map.heic");
+        fs::copy(fixture, &source).unwrap();
+        assert_eq!(heif_kind(&fs::read(&source).unwrap()), Some("HEIC"));
+        let preset = ImagePreset {
+            format: Format::Png,
+            quality: Quality::High,
+        };
+        let missing = || Err("The HEIC and AVIF reader is missing.".to_string());
+        let end = run_image_job(
+            &source,
+            preset,
+            &AtomicBool::new(false),
+            &mut |_| Ok(()),
+            &missing,
+        );
+        assert!(
+            matches!(&end, JobEnd::Failed { message, cleaned: true } if message == "The HEIC and AVIF reader is missing."),
+            "{end:?}"
+        );
+        assert_eq!(tmp.names(), vec!["photo ü.HEIC".to_string()]);
+        let Some(engine) = crate::heif_engine::development_engine() else {
+            eprintln!("skipped the conversion: CONVERTIT_HEIF_ENGINE_DIR is not set");
+            return;
+        };
+        let end = run_image_job(
+            &source,
+            preset,
+            &AtomicBool::new(false),
+            &mut |_| Ok(()),
+            &|| Ok(engine.clone()),
+        );
+        let JobEnd::Finished { output, note, .. } = end else {
+            panic!("the HEIC did not convert: {end:?}");
+        };
+        assert_eq!(output, tmp.0.join("photo ü.png"));
+        assert_eq!(
+            note.as_deref(),
+            Some("Its HDR gain map was left out, so the result is the standard-range image.")
+        );
+        let png = image::open(&output).unwrap().to_rgb8();
+        assert_eq!(png.dimensions(), (64, 48));
+        assert!(near(png.get_pixel(10, 10).0, [255, 0, 0]));
+        assert!(near(png.get_pixel(54, 38).0, [255, 255, 255]));
     }
 }

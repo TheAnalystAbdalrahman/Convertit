@@ -1,6 +1,6 @@
 # Reading HEIC and AVIF photos
 
-- Status: decided 2026-12-08 by the project owner (section 4). The helper and its build are in the repository (step 3 of section 6); the app does not use it yet.
+- Status: decided 2026-12-08 by the project owner (section 4). The helper is pinned and installed (step 4 of section 6), and the image job reads HEIC and AVIF files with it (step 5); the app does not offer these files yet (step 6).
 - Tracking: #130
 - Scope: how Convertit decodes `.heic`, `.heif` and `.avif` photos on Windows x64, offline, so they can be converted to JPEG, PNG or WebP. This document makes no legal determination.
 
@@ -49,7 +49,7 @@ The versions are the latest releases on 2026-12-08. The build pins each source b
 ### How Convertit runs it
 
 - It is an engine like FFmpeg and qpdf: pinned by size and SHA-256 in a lock file, checked before first use, started without a shell, and run in a Windows job object that kills it when Convertit closes the job. Cancelling a conversion kills it.
-- Convertit passes the source path and a new output path in a folder it controls. The helper reads only the source, whole, after checking it is at most 256 MiB, and creates only the output. It has no network code.
+- Convertit passes the source path and a new output path in a folder it controls: a new folder under the system's temporary folder, made for the run and removed after it, though a crash of Convertit can leave it behind. A run may take at most 5 minutes. The helper reads only the source, whole, after checking it is at most 256 MiB, and creates only the output. It has no network code.
 - Before decoding, the helper sets libheif's security limits: at most 100 megapixels (`MAX_PIXELS`), at most 2 GiB of memory for libheif's own buffers (`max_total_memory`), an ICC profile of at most 4 MiB, and libheif's defaults for the rest. The helper itself holds the source and the decoded image on top of that. Windows sets no further memory cap.
 
 **Which image.** The helper decodes one image, with rotation, mirroring and crop applied:

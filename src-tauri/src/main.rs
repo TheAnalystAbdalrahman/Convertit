@@ -21,6 +21,7 @@ mod engine_locator;
 mod engine_process;
 mod free_space;
 mod heif_decode;
+mod heif_engine;
 mod image_convert;
 mod image_metadata;
 mod job_history;
@@ -769,6 +770,7 @@ fn convert_one(
             report,
             &|| app.state::<media_inspect::EngineCache>().get(),
             &|| app.state::<pdf_engine::PdfEngineCache>().get(),
+            &|| app.state::<heif_engine::HeifEngineCache>().get(),
         );
         // If this cannot be saved, the next launch marks the job interrupted and removes
         // any output it left.
@@ -790,7 +792,8 @@ fn convert_one(
 }
 
 /// Converts `source` with `preset`: audio with the media engine, which `engine` finds,
-/// and images without it. `track` applies to audio only; images report no progress. A
+/// and images without it, but for HEIC and AVIF, which the helper `heif_engine` finds
+/// reads. `track` applies to audio only; images report no progress. A
 /// merge joins `also` after `source`: PDFs, by the first file's type, with the PDF engine,
 /// which `pdf_engine` finds, taking `pages` from each (none: every page), and media with
 /// the media engine.
@@ -808,6 +811,7 @@ fn run_preset(
     report: &mut dyn FnMut(convert_job::JobUpdate),
     engine: &dyn Fn() -> Result<engine_locator::Engine, String>,
     pdf_engine: &dyn Fn() -> Result<pdf_engine::PdfEngine, String>,
+    heif_engine: &dyn Fn() -> Result<heif_engine::HeifEngine, String>,
 ) -> convert_job::JobEnd {
     match preset {
         job_store::JobPreset::Media(preset) => match engine() {
@@ -820,7 +824,7 @@ fn run_preset(
             },
         },
         job_store::JobPreset::Image(preset) => {
-            image_convert::run_image_job(source, preset, cancel, reserved)
+            image_convert::run_image_job(source, preset, cancel, reserved, heif_engine)
         }
         job_store::JobPreset::Video(preset) => match engine() {
             Ok(engine) => video_job::run_video(&engine, source, preset, cancel, reserved, report),
@@ -1836,6 +1840,7 @@ fn main() -> Result<(), tauri::Error> {
         .manage(unzip_session::UnzipState::default())
         .manage(media_inspect::EngineCache::default())
         .manage(pdf_engine::PdfEngineCache::default())
+        .manage(heif_engine::HeifEngineCache::default())
         .manage(convert_job::ActiveJob::default())
         .manage(LastOutput::default())
         .manage(BatchOutputs::default())
@@ -2035,6 +2040,7 @@ mod tests {
             &mut |_| panic!("images report no progress"),
             &|| panic!("images do not need the media engine"),
             &|| panic!("images do not need the PDF engine"),
+            &|| panic!("these jobs do not need the HEIC and AVIF reader"),
         );
         let convert_job::JobEnd::Finished { output, .. } = end else {
             panic!("the image did not convert: {end:?}");
@@ -2052,6 +2058,7 @@ mod tests {
             &mut |_| {},
             &|| Err("The media engine is missing.".into()),
             &|| panic!("media jobs do not need the PDF engine"),
+            &|| panic!("these jobs do not need the HEIC and AVIF reader"),
         );
         assert!(matches!(
             end,
@@ -2071,6 +2078,7 @@ mod tests {
             &mut |_| {},
             &|| Err("The media engine is missing.".into()),
             &|| panic!("media jobs do not need the PDF engine"),
+            &|| panic!("these jobs do not need the HEIC and AVIF reader"),
         );
         assert!(matches!(
             end,
@@ -2091,6 +2099,7 @@ mod tests {
             &mut |_| {},
             &|| panic!("PDF merges do not need the media engine"),
             &|| Err("The PDF engine is missing.".into()),
+            &|| panic!("these jobs do not need the HEIC and AVIF reader"),
         );
         assert!(matches!(
             end,
@@ -2612,6 +2621,7 @@ mod tests {
                 &mut |_| {},
                 &|| Ok(engine.clone()),
                 &|| panic!("media jobs do not need the PDF engine"),
+                &|| panic!("these jobs do not need the HEIC and AVIF reader"),
             );
             let (state, details) = job_history::ending(&end);
             history

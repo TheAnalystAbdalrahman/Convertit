@@ -322,17 +322,20 @@ mod tests {
 
     #[test]
     fn a_portable_folder_finds_its_engines_beside_the_exe() {
-        use crate::{engine_locator, pdf_engine};
+        use crate::{engine_locator, heif_engine, pdf_engine};
         // On a USB stick, with a space and non-Latin characters in the path.
         let exe_dir = PathBuf::from(r"E:\Tools\Ü 音 Convertit");
         let media = engine_locator::candidate_dirs(|| Some(exe_dir.clone()), None).unwrap();
         assert_eq!(media[0].dir, exe_dir.join("engine"));
         let pdf = pdf_engine::candidate_dirs(|| Some(exe_dir.clone()), None).unwrap();
         assert_eq!(pdf[0].dir, exe_dir.join("pdf-engine"));
+        let heif = heif_engine::candidate_dirs(|| Some(exe_dir.clone()), None).unwrap();
+        assert_eq!(heif[0].dir, exe_dir.join("heif-engine"));
         // A network share is not a local drive.
         let share = PathBuf::from(r"\\server\share\Convertit");
         assert!(engine_locator::candidate_dirs(|| Some(share.clone()), None).is_err());
-        assert!(pdf_engine::candidate_dirs(|| Some(share), None).is_err());
+        assert!(pdf_engine::candidate_dirs(|| Some(share.clone()), None).is_err());
+        assert!(heif_engine::candidate_dirs(|| Some(share), None).is_err());
     }
 
     #[test]

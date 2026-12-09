@@ -114,7 +114,7 @@ Before a release can include qpdf:
 
 ### HEIC and AVIF helper (#130)
 
-Decided on 2026-12-08: Convertit reads HEIC and AVIF photos with `convertit-heif.exe`, a small helper written for Convertit under the MIT licence and built from source in CI. [heif-avif-decoding.md](architecture/heif-avif-decoding.md) has the spike, the options and how the app runs it. `scripts/build_heif.sh` builds it, and this section names what it contains. It is pinned by `scripts/dev-heif-engine-lock.json` to the `engine-heif-1.23.7-2` release and installed in `heif-engine` next to `convertit.exe`; the app does not call it yet (#130).
+Decided on 2026-12-08: Convertit reads HEIC and AVIF photos with `convertit-heif.exe`, a small helper written for Convertit under the MIT licence and built from source in CI. [heif-avif-decoding.md](architecture/heif-avif-decoding.md) has the spike, the options and how the app runs it. `scripts/build_heif.sh` builds it, and this section names what it contains. It is pinned by `scripts/dev-heif-engine-lock.json` to the `engine-heif-1.23.7-2` release and installed in `heif-engine` next to `convertit.exe`, and the image job runs it for HEIC and AVIF sources (#130).
 
 | Part | Licence | Notices a release must ship |
 |---|---|---|

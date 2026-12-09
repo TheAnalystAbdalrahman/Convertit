@@ -12,14 +12,22 @@
 //! - HDR is refused: a PQ or HLG transfer, in nclx or in the profile's `cicp` tag.
 //! - What was left out (other images, a gain map, animation) becomes a note. Depth maps are
 //!   left out without one, as the decision record says.
+//!
+//! [`decode_file`] runs the helper through `engine_process`, with a time limit and the job's
+//! cancel flag, into a new folder under the system's temporary folder that is removed again
+//! afterwards.
 
-// The image job calls this once the helper is pinned and found (the next step of #130); until
-// then only the tests do.
-#![cfg_attr(not(test), allow(dead_code))]
+use std::ffi::OsString;
+use std::fs;
+use std::io::{self, Read};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::time::Duration;
 
 use image::{DynamicImage, ImageBuffer};
 use serde::Deserialize;
 
+use crate::engine_process::{Limits, RunError, Watch, run_engine_watched};
 use crate::image_convert::{Decoded, ImageError, MAX_PIXELS, ProfileSpace, profile_space};
 
 /// The longest JSON line accepted from the helper.
@@ -164,6 +172,99 @@ pub fn note(report: &Report) -> Option<String> {
         );
     }
     (!parts.is_empty()).then(|| parts.join(" "))
+}
+
+/// How long the helper may take. Decoding 100 megapixels takes seconds; this only stops a
+/// helper that hangs.
+const LIMITS: Limits = Limits {
+    timeout: Duration::from_secs(5 * 60),
+    max_stdout: MAX_REPORT,
+    max_stderr: 64 * 1024,
+};
+
+/// Decodes `source` with the helper at `helper`: the image and the note for what it left
+/// out, or the message to fail the job with. Setting `cancel` stops the helper.
+pub fn decode_file(
+    helper: &Path,
+    source: &Path,
+    cancel: &AtomicBool,
+) -> Result<(Decoded, Option<String>), String> {
+    let scratch = Scratch::new()
+        .map_err(|_| "A temporary folder for reading the image could not be created.")?;
+    let output = scratch.0.join("image.raw");
+    let args: Vec<OsString> = vec![
+        "--max-pixels".into(),
+        MAX_PIXELS.to_string().into(),
+        source.into(),
+        output.clone().into(),
+    ];
+    let run =
+        run_engine_watched(helper, &args, &LIMITS, &mut Cancel(cancel)).map_err(
+            |error| match error {
+                RunError::TimedOut => {
+                    "Reading the image took too long and was stopped.".to_string()
+                }
+                RunError::Cancelled => "The conversion was cancelled.".to_string(),
+                RunError::Spawn(io::ErrorKind::NotFound) => {
+                    "The HEIC and AVIF reader is missing. Reinstall Convertit.".to_string()
+                }
+                _ => "The HEIC and AVIF reader could not run.".to_string(),
+            },
+        )?;
+    // A refusal arrives with a nonzero exit; a report with one is not trusted.
+    let report = parse_report(&run.stdout).map_err(|error| error.to_string())?;
+    if !run.status.success() {
+        return Err(ImageError::Unreadable.to_string());
+    }
+    let raw = read_exact_length(&output, expected_length(&report))
+        .ok_or_else(|| ImageError::Unreadable.to_string())?;
+    let decoded = build(&report, &raw).map_err(|error| error.to_string())?;
+    Ok((decoded, note(&report)))
+}
+
+/// The file at `path` when it is exactly `length` bytes long, checked before it is read.
+fn read_exact_length(path: &Path, length: u64) -> Option<Vec<u8>> {
+    let file = fs::File::open(path).ok()?;
+    if file.metadata().ok()?.len() != length {
+        return None;
+    }
+    let mut raw = Vec::with_capacity(usize::try_from(length).ok()?);
+    file.take(length + 1).read_to_end(&mut raw).ok()?;
+    (raw.len() as u64 == length).then_some(raw)
+}
+
+/// Stops the helper when the job is cancelled.
+struct Cancel<'a>(&'a AtomicBool);
+
+impl Watch for Cancel<'_> {
+    fn cancelled(&self) -> bool {
+        self.0.load(Ordering::SeqCst)
+    }
+}
+
+/// A new folder for the helper's output, created for one run and removed when dropped.
+struct Scratch(PathBuf);
+
+impl Scratch {
+    fn new() -> io::Result<Self> {
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        loop {
+            let n = NEXT.fetch_add(1, Ordering::Relaxed);
+            let dir =
+                std::env::temp_dir().join(format!("convertit-heif-{}-{n}", std::process::id()));
+            match fs::create_dir(&dir) {
+                Ok(()) => return Ok(Self(dir)),
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(error) => return Err(error),
+            }
+        }
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
 }
 
 fn is_hdr(transfer: u8) -> bool {
@@ -723,5 +824,123 @@ mod tests {
                 "This file is animated: only one frame of it was converted."
             );
         }
+    }
+
+    fn fixture(name: &str) -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../fixtures/heif")
+            .join(name)
+    }
+
+    #[test]
+    fn a_cancelled_or_missing_helper_fails_with_its_reason() {
+        let helper = Path::new(r"C:\nowhere\convertit-heif.exe");
+        let source = fixture("mirrored.heic");
+        let failed = |cancel: bool| {
+            decode_file(helper, &source, &AtomicBool::new(cancel))
+                .map(|_| ())
+                .unwrap_err()
+        };
+        assert_eq!(failed(true), "The conversion was cancelled.");
+        assert_eq!(
+            failed(false),
+            "The HEIC and AVIF reader is missing. Reinstall Convertit."
+        );
+    }
+
+    fn rgb(image: &DynamicImage, x: u32, y: u32) -> [u8; 3] {
+        image.to_rgb8().get_pixel(x, y).0
+    }
+
+    fn near(actual: [u8; 3], expected: [u8; 3]) -> bool {
+        actual
+            .iter()
+            .zip(expected)
+            .all(|(a, e)| a.abs_diff(e) <= 12)
+    }
+
+    // The fixtures' colours (fixtures/HEIF.md, scripts/check_heif_helper.py).
+    const RED: [u8; 3] = [255, 0, 0];
+    const GREEN: [u8; 3] = [30, 200, 60];
+    const BLUE: [u8; 3] = [40, 60, 220];
+    const WHITE: [u8; 3] = [255, 255, 255];
+
+    /// Runs the real helper on every fixture (fixtures/HEIF.md) when
+    /// `CONVERTIT_HEIF_ENGINE_DIR` names it.
+    #[test]
+    fn the_real_helper_reads_every_fixture_when_configured() {
+        let Some(engine) = crate::heif_engine::development_engine() else {
+            eprintln!("skipped: CONVERTIT_HEIF_ENGINE_DIR is not set");
+            return;
+        };
+        let helper = engine.helper();
+        let go = AtomicBool::new(false);
+        let read = |name: &str| decode_file(&helper, &fixture(name), &go);
+        let size = |image: &DynamicImage| (image.width(), image.height());
+
+        let (grid, note) = read("grid-rotated.heic").unwrap();
+        assert_eq!(size(&grid.image), (112, 176));
+        assert_eq!(grid.icc, Some(fs::read(fixture("display-p3.icc")).unwrap()));
+        assert_eq!(note, None);
+        for ((x, y), colour) in [
+            ((20, 30), BLUE),
+            ((90, 30), RED),
+            ((20, 150), WHITE),
+            ((90, 150), GREEN),
+        ] {
+            assert!(near(rgb(&grid.image, x, y), colour), "grid at {x}, {y}");
+        }
+
+        let (mirrored, _) = read("mirrored.heic").unwrap();
+        assert_eq!(size(&mirrored.image), (48, 64));
+        assert_eq!(mirrored.icc, None);
+        for ((x, y), colour) in [
+            ((10, 10), WHITE),
+            ((38, 10), GREEN),
+            ((10, 54), BLUE),
+            ((38, 54), RED),
+        ] {
+            assert!(
+                near(rgb(&mirrored.image, x, y), colour),
+                "mirrored at {x}, {y}"
+            );
+        }
+
+        let (alpha, _) = read("alpha-10bit.avif").unwrap();
+        let DynamicImage::ImageRgba16(alpha) = alpha.image else {
+            panic!("10-bit alpha is read as 16-bit RGBA");
+        };
+        // Alpha is coded lossily too: within 12 of 255, on the 16-bit scale.
+        for ((x, y), expected) in [((10, 10), 255), ((54, 10), 128), ((54, 38), 0)] {
+            let got = alpha.get_pixel(x, y).0[3];
+            assert!(
+                got.abs_diff(expected * 257) <= 12 * 257,
+                "alpha {got} at {x}, {y}"
+            );
+        }
+
+        let (p3, _) = read("p3-nclx.avif").unwrap();
+        let profile = p3.icc.expect("nclx Display P3 becomes a profile");
+        assert_eq!(profile_space(&profile), Some(ProfileSpace::Rgb));
+
+        let (several, note) = read("several.avif").unwrap();
+        assert!(near(rgb(&several.image, 10, 10), RED));
+        assert_eq!(
+            note.as_deref(),
+            Some("This file holds 2 images: only its main image was converted.")
+        );
+        let (_, note) = read("gain-map.heic").unwrap();
+        assert!(note.unwrap().contains("gain map"));
+        let (animated, note) = read("animated.avif").unwrap();
+        assert!(near(rgb(&animated.image, 32, 24), RED));
+        assert!(note.unwrap().starts_with("This file is animated"));
+
+        let refused = |name: &str| read(name).map(|_| ()).unwrap_err();
+        assert_eq!(refused("hdr-pq.avif"), ImageError::Hdr.to_string());
+        assert_eq!(refused("damaged.avif"), ImageError::Unreadable.to_string());
+        assert_eq!(
+            refused("oversized.heic"),
+            ImageError::TooManyPixels.to_string()
+        );
     }
 }
