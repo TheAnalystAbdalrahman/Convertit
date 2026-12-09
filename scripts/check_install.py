@@ -5,12 +5,15 @@ Given the folder the installer wrote, or with --portable an unpacked portable co
 - convertit.exe and uninstall.exe are there, or for a portable copy convertit.exe and portable.txt,
   and nothing else besides the files below;
 - LICENSE.txt is the repository's LICENSE, and THIRD-PARTY-NOTICES.txt is the generated notices file;
-- pdf-engine holds exactly the files the qpdf lock pins, and engine exactly the files the FFmpeg
-  lock pins, each with the pinned size and SHA-256;
+- pdf-engine holds exactly the files the qpdf lock pins, engine exactly the files the FFmpeg
+  lock pins, and heif-engine exactly the files the HEIC and AVIF helper's lock pins, each with
+  the pinned size and SHA-256;
 - the installed qpdf runs from there: it reports the pinned version and counts the pages of a
   small PDF this script writes;
 - the installed FFmpeg runs from there: it makes two seconds of tone into an MP3, as Convertit's
-  MP3 preset does, and the installed FFprobe reads it back as MP3 audio of that length.
+  MP3 preset does, and the installed FFprobe reads it back as MP3 audio of that length;
+- the installed HEIC and AVIF helper runs from there: it reports the pinned libheif version and
+  decodes fixtures/heif/mirrored.heic, turned and mirrored, into a file with a non-ASCII name.
 
 Usage, from the repository root, after the installer has run or the portable zip is unpacked:
     python scripts/check_install.py INSTALL_DIR [--notices FILE] [--portable]
@@ -29,6 +32,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 PDF_LOCK = ROOT / 'scripts' / 'dev-pdf-engine-lock.json'
 MEDIA_LOCK = ROOT / 'scripts' / 'dev-media-engine-lock.json'
+HEIF_LOCK = ROOT / 'scripts' / 'dev-heif-engine-lock.json'
+HEIF_SAMPLE = ROOT / 'fixtures' / 'heif' / 'mirrored.heic'
 DEFAULT_NOTICES = ROOT / 'src-tauri' / 'generated' / 'THIRD-PARTY-NOTICES.txt'
 TIMEOUT = 60
 
@@ -119,10 +124,41 @@ def run_ffmpeg(engine: Path, lock: dict) -> list[str]:
     return problems
 
 
-PORTABLE_FILES = {'convertit.exe', 'portable.txt', 'LICENSE.txt', 'THIRD-PARTY-NOTICES.txt', 'engine', 'pdf-engine'}
+def run_heif(engine: Path, lock: dict) -> list[str]:
+    problems = []
+    helper = str(engine / 'convertit-heif.exe')
+    version = subprocess.run([helper, '--version'], capture_output=True, text=True, timeout=TIMEOUT)
+    lines = version.stdout.splitlines()
+    libheif = lock['version'].split(' (')[0]
+    if version.returncode != 0 or lines[:2] != ['convertit-heif 1', libheif]:
+        problems.append(f'convertit-heif --version printed {lines[:2]!r} (exit {version.returncode})')
+    with tempfile.TemporaryDirectory() as folder:
+        output = Path(folder) / 'photo ü.raw'
+        run = subprocess.run(
+            [helper, '--max-pixels', '100000000', str(HEIF_SAMPLE), str(output)],
+            capture_output=True, text=True, timeout=TIMEOUT,
+        )
+        try:
+            if run.returncode != 0:
+                raise ValueError(run.returncode)
+            info = json.loads(run.stdout)
+            size = (info['width'], info['height'], output.stat().st_size)
+        except (ValueError, KeyError, OSError):
+            return problems + [f'convertit-heif could not decode {HEIF_SAMPLE.name} (exit {run.returncode}): {run.stdout.strip()}']
+        # Shown 48 by 64 after its mirror and quarter turn; 8-bit RGB with no profile.
+        if size != (48, 64, 48 * 64 * 3):
+            problems.append(f'convertit-heif decoded {HEIF_SAMPLE.name} to {size}; expected (48, 64, 9216)')
+    return problems
 
 
-def check(install: Path, notices: Path, pdf_lock: dict, media_lock: dict, portable: bool = False) -> list[str]:
+PORTABLE_FILES = {
+    'convertit.exe', 'portable.txt', 'LICENSE.txt', 'THIRD-PARTY-NOTICES.txt', 'engine', 'pdf-engine', 'heif-engine',
+}
+
+
+def check(
+    install: Path, notices: Path, pdf_lock: dict, media_lock: dict, heif_lock: dict, portable: bool = False,
+) -> list[str]:
     """The problems found; empty if the installation, or the portable copy, is as expected."""
     problems = []
     for name in ('convertit.exe', 'portable.txt' if portable else 'uninstall.exe'):
@@ -140,9 +176,14 @@ def check(install: Path, notices: Path, pdf_lock: dict, media_lock: dict, portab
             problems.append(f'{installed} differs from {expected.relative_to(ROOT) if expected.is_relative_to(ROOT) else expected}')
     problems += check_files(install, 'pdf-engine', pdf_lock)
     problems += check_files(install, 'engine', media_lock)
+    problems += check_files(install, 'heif-engine', heif_lock)
     if problems:
         return problems
-    return run_qpdf(install / 'pdf-engine', pdf_lock) + run_ffmpeg(install / 'engine', media_lock)
+    return (
+        run_qpdf(install / 'pdf-engine', pdf_lock)
+        + run_ffmpeg(install / 'engine', media_lock)
+        + run_heif(install / 'heif-engine', heif_lock)
+    )
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -156,14 +197,16 @@ def main(argv: list[str] | None = None) -> int:
         stream.reconfigure(errors='backslashreplace')
     pdf_lock = json.loads(PDF_LOCK.read_text(encoding='utf-8'))
     media_lock = json.loads(MEDIA_LOCK.read_text(encoding='utf-8'))
-    problems = check(args.install, args.notices, pdf_lock, media_lock, args.portable)
+    heif_lock = json.loads(HEIF_LOCK.read_text(encoding='utf-8'))
+    problems = check(args.install, args.notices, pdf_lock, media_lock, heif_lock, args.portable)
     for problem in problems:
         print(f'error: {problem}', file=sys.stderr)
     if problems:
         return 1
     print(
         f'{args.install}: {"portable copy" if args.portable else "installation"} matches; qpdf {pdf_lock["version"]} runs from pdf-engine, and '
-        f'FFmpeg {media_lock["version"]} from engine made an MP3'
+        f'FFmpeg {media_lock["version"]} from engine made an MP3, and the HEIC and AVIF helper '
+        f'({heif_lock["version"]}) from heif-engine decoded a HEIC'
     )
     return 0
 

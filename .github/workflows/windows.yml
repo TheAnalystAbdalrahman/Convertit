@@ -114,20 +114,23 @@ jobs:
         run: cargo clippy --manifest-path src-tauri/Cargo.toml --locked --all-targets -- -D warnings
 
       - name: Prepare the pinned engines
-        # See fixtures/QPDF.md and fixtures/FFMPEG.md. fetch_engines.py downloads the asset each
-        # lock names and checks the archive's size and SHA-256 before reading it, then copies
-        # only the pinned files into src-tauri/engines, where the installer build takes them
-        # from. With the MP4 corpus from fixtures/VIDEO.md, the Rust tests below then run the
-        # real qpdf, FFmpeg and FFprobe instead of skipping those checks.
+        # See fixtures/QPDF.md, fixtures/FFMPEG.md and fixtures/HEIF.md. fetch_engines.py
+        # downloads the asset each lock names and checks the archive's size and SHA-256 before
+        # reading it, then copies only the pinned files into src-tauri/engines, where the
+        # installer build takes them from. With the MP4 corpus from fixtures/VIDEO.md, the Rust tests below then run the
+        # real qpdf, FFmpeg and FFprobe instead of skipping those checks. The pinned HEIC and AVIF
+        # helper decodes every HEIC and AVIF fixture before it is bundled.
         run: |
           python -m unittest discover -s scripts -p 'test_fetch_engines.py'
-          python -I scripts/fetch_engines.py pdf media
+          python -I scripts/fetch_engines.py pdf media heif
           engines="$(cygpath -w "$PWD")\src-tauri\engines"
           corpus="$(cygpath -w "$RUNNER_TEMP")\mp4-corpus"
           python -I scripts/make_video_fixtures.py --engine-dir "$engines\engine" --out "$corpus"
+          python -I scripts/check_heif_helper.py "$engines\heif-engine\convertit-heif.exe" fixtures/heif
           {
             echo "CONVERTIT_PDF_ENGINE_DIR=$engines\pdf-engine"
             echo "CONVERTIT_ENGINE_DIR=$engines\engine"
+            echo "CONVERTIT_HEIF_ENGINE_DIR=$engines\heif-engine"
             echo "CONVERTIT_FFPROBE=$engines\engine\ffprobe.exe"
             echo "CONVERTIT_MP4_CORPUS=$corpus"
           } >> "$GITHUB_ENV"
@@ -137,7 +140,7 @@ jobs:
         run: cargo test --manifest-path src-tauri/Cargo.toml --locked
 
       - name: Build the installer
-        # See docs/architecture/windows-installer.md. It bundles the qpdf and FFmpeg fetched above
+        # See docs/architecture/windows-installer.md. It bundles the engines fetched above
         # and the notices written earlier, and stops if any is missing.
         run: |
           npm run installer -- -- --locked
@@ -146,14 +149,14 @@ jobs:
       - name: Install, check and uninstall
         # PowerShell, because Git Bash would rewrite the installer's /S and /D= switches as paths.
         # check_install.py compares the installed files with the locks and the notices, and runs
-        # the installed qpdf and FFmpeg; check_explorer_menu.py checks File Explorer's menu entry
+        # the installed qpdf, FFmpeg and HEIC and AVIF helper; check_explorer_menu.py checks File Explorer's menu entry
         # after the install and after the uninstall, and that the uninstall keeps the values it
         # planted, which are not Convertit's, in the keys the menu entry shares.
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          # CONVERTIT_PDF_ENGINE_DIR and CONVERTIT_ENGINE_DIR are set, so the test that runs the
-          # pinned engines runs too.
+          # CONVERTIT_PDF_ENGINE_DIR, CONVERTIT_ENGINE_DIR and CONVERTIT_HEIF_ENGINE_DIR are set,
+          # so the test that runs the pinned engines runs too.
           python -m unittest discover -s scripts -p 'test_check_install.py'
           if ($LASTEXITCODE -ne 0) { throw 'the check_install tests failed' }
           python -m unittest discover -s scripts -p 'test_check_explorer_menu.py'

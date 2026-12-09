@@ -43,6 +43,7 @@ PrepError = prepare_engine.PrepError
 ENGINES = {
     "pdf": (SCRIPTS / "dev-pdf-engine-lock.json", "pdf-engine"),
     "media": (SCRIPTS / "dev-media-engine-lock.json", "engine"),
+    "heif": (SCRIPTS / "dev-heif-engine-lock.json", "heif-engine"),
 }
 DEFAULT_OUT = SCRIPTS.parent / "src-tauri" / "engines"
 CHUNK = 1024 * 1024

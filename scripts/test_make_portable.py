@@ -29,6 +29,7 @@ class MakeTests(unittest.TestCase):
             'engines/engine/ffprobe.exe': b'MZ ffprobe',
             'engines/pdf-engine/qpdf.exe': b'MZ qpdf',
             'engines/pdf-engine/qpdf30.dll': b'MZ dll',
+            'engines/heif-engine/convertit-heif.exe': b'MZ heif',
             'generated/THIRD-PARTY-NOTICES.txt': b'notices',
             '../LICENSE': b'licence',
         }
@@ -48,6 +49,7 @@ class MakeTests(unittest.TestCase):
             'Convertit/engine/ffprobe.exe': b'MZ ffprobe',
             'Convertit/pdf-engine/qpdf.exe': b'MZ qpdf',
             'Convertit/pdf-engine/qpdf30.dll': b'MZ dll',
+            'Convertit/heif-engine/convertit-heif.exe': b'MZ heif',
             'Convertit/LICENSE.txt': b'licence',
             'Convertit/THIRD-PARTY-NOTICES.txt': b'notices',
             'Convertit/portable.txt': MARKER_TEXT.encode('ascii'),

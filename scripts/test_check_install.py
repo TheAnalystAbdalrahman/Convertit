@@ -1,8 +1,8 @@
 """Tests for check_install. Run from the repository root:
     python -m unittest discover -s scripts -p "test_check_install.py"
 
-The test that runs the engines needs the pinned ones: set CONVERTIT_PDF_ENGINE_DIR and
-CONVERTIT_ENGINE_DIR to their folders.
+The test that runs the engines needs the pinned ones: set CONVERTIT_PDF_ENGINE_DIR,
+CONVERTIT_ENGINE_DIR and CONVERTIT_HEIF_ENGINE_DIR to their folders.
 """
 
 import hashlib
@@ -14,10 +14,11 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from check_install import MEDIA_LOCK, PDF_LOCK, ROOT, check, sample_pdf
+from check_install import HEIF_LOCK, MEDIA_LOCK, PDF_LOCK, ROOT, check, sample_pdf
 
 PDF_ENGINE = os.environ.get('CONVERTIT_PDF_ENGINE_DIR')
 MEDIA_ENGINE = os.environ.get('CONVERTIT_ENGINE_DIR')
+HEIF_ENGINE = os.environ.get('CONVERTIT_HEIF_ENGINE_DIR')
 
 
 def fake_lock(folder: Path, files: dict) -> dict:
@@ -56,6 +57,7 @@ class CheckTests(unittest.TestCase):
         (self.install / 'THIRD-PARTY-NOTICES.txt').write_bytes(b'notices\r\n')
         self.pdf_lock = fake_lock(self.install / 'pdf-engine', {'qpdf.exe': b'exe', 'qpdf30.dll': b'dll'})
         self.media_lock = fake_lock(self.install / 'engine', {'ffmpeg.exe': b'ff', 'ffprobe.exe': b'fp'})
+        self.heif_lock = fake_lock(self.install / 'heif-engine', {'convertit-heif.exe': b'hf'})
 
     def test_reports_missing_changed_and_extra_files_without_running_an_engine(self):
         (self.install / 'uninstall.exe').unlink()
@@ -65,7 +67,8 @@ class CheckTests(unittest.TestCase):
         self.pdf_lock['files'].append({'name': 'gone.dll', 'bytes': 1, 'sha256': '0' * 64})
         (self.install / 'engine' / 'ffprobe.exe').unlink()
         (self.install / 'engine' / 'ffmpeg.exe').write_bytes(b'FF')
-        self.assertEqual(check(self.install, self.notices, self.pdf_lock, self.media_lock), [
+        (self.install / 'heif-engine' / 'convertit-heif.exe').write_bytes(b'HF')
+        self.assertEqual(check(self.install, self.notices, self.pdf_lock, self.media_lock, self.heif_lock), [
             'uninstall.exe is missing',
             'LICENSE.txt differs from LICENSE',
             'pdf-engine/gone.dll is missing',
@@ -73,25 +76,26 @@ class CheckTests(unittest.TestCase):
             'pdf-engine/qpdf30.dll does not match the lock',
             'engine/ffprobe.exe is missing',
             'engine/ffmpeg.exe does not match the lock',
+            'heif-engine/convertit-heif.exe does not match the lock',
         ])
 
     def test_a_missing_engine_folder_is_reported_file_by_file(self):
         shutil.rmtree(self.install / 'engine')
-        self.assertEqual(check(self.install, self.notices, self.pdf_lock, self.media_lock), [
+        self.assertEqual(check(self.install, self.notices, self.pdf_lock, self.media_lock, self.heif_lock), [
             'engine/ffmpeg.exe is missing',
             'engine/ffprobe.exe is missing',
         ])
 
     def test_notices_are_compared_ignoring_line_endings_only(self):
         (self.install / 'THIRD-PARTY-NOTICES.txt').write_bytes(b'notices changed\r\n')
-        problems = check(self.install, self.notices, self.pdf_lock, self.media_lock)
+        problems = check(self.install, self.notices, self.pdf_lock, self.media_lock, self.heif_lock)
         self.assertEqual(problems, [f'THIRD-PARTY-NOTICES.txt differs from {self.notices}'])
 
     def test_a_portable_copy_has_its_marker_and_nothing_extra(self):
         (self.install / 'uninstall.exe').unlink()
         # A problem of its own, so that the check stops before running the fake engines.
         (self.install / 'LICENSE.txt').write_text('other', encoding='utf-8')
-        found = lambda: check(self.install, self.notices, self.pdf_lock, self.media_lock, portable=True)
+        found = lambda: check(self.install, self.notices, self.pdf_lock, self.media_lock, self.heif_lock, portable=True)
         self.assertEqual(found(), ['portable.txt is missing', 'LICENSE.txt differs from LICENSE'])
         (self.install / 'portable.txt').write_bytes(b'portable')
         self.assertEqual(found(), ['LICENSE.txt differs from LICENSE'])
@@ -103,14 +107,18 @@ class CheckTests(unittest.TestCase):
             'LICENSE.txt differs from LICENSE',
         ])
 
-    @unittest.skipUnless(PDF_ENGINE and MEDIA_ENGINE, 'set CONVERTIT_PDF_ENGINE_DIR and CONVERTIT_ENGINE_DIR to run the pinned engines')
+    @unittest.skipUnless(
+        PDF_ENGINE and MEDIA_ENGINE and HEIF_ENGINE,
+        'set CONVERTIT_PDF_ENGINE_DIR, CONVERTIT_ENGINE_DIR and CONVERTIT_HEIF_ENGINE_DIR to run the pinned engines',
+    )
     def test_the_pinned_engines_run_from_the_installation(self):
-        for folder, engine in (('pdf-engine', PDF_ENGINE), ('engine', MEDIA_ENGINE)):
+        for folder, engine in (('pdf-engine', PDF_ENGINE), ('engine', MEDIA_ENGINE), ('heif-engine', HEIF_ENGINE)):
             shutil.rmtree(self.install / folder)
             shutil.copytree(engine, self.install / folder)
         pdf_lock = json.loads(PDF_LOCK.read_text(encoding='utf-8'))
         media_lock = json.loads(MEDIA_LOCK.read_text(encoding='utf-8'))
-        self.assertEqual(check(self.install, self.notices, pdf_lock, media_lock), [])
+        heif_lock = json.loads(HEIF_LOCK.read_text(encoding='utf-8'))
+        self.assertEqual(check(self.install, self.notices, pdf_lock, media_lock, heif_lock), [])
 
 
 if __name__ == '__main__':
