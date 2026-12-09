@@ -167,7 +167,8 @@ pub struct Details {
 /// pages changed (#128), stored as an object with `pdfEdit`, an image's metadata removed
 /// (#129), stored as an object with `metadata`, or a PDF protected with a password (#127),
 /// stored as an object with `pdfProtect`, or a PDF's password removed (#127), stored as
-/// `"pdfUnlock"`; a password is never stored.
+/// `"pdfUnlock"`; a password is never stored. A video converted to MP4 (#23) is stored as
+/// an object with `video`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum JobPreset {
@@ -181,6 +182,7 @@ pub enum JobPreset {
     Metadata(MetadataPreset),
     PdfProtect(PdfProtectPreset),
     PdfUnlock(UnlockPreset),
+    Video(crate::video_convert::VideoPreset),
 }
 
 /// Metadata removed from an image into a new file, stored as `{"metadata":"location"}` or
@@ -913,6 +915,29 @@ mod tests {
             r#"{"pdfUnlock":"x"}"#,
             r#"{"pdfUnlock":{"password":"x"}}"#,
         ] {
+            assert!(
+                serde_json::from_str::<JobPreset>(refused).is_err(),
+                "{refused}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_video_conversion_is_stored_as_an_object_with_video() {
+        use crate::video_convert::{Quality, SizeCap, VideoPreset};
+        for (stored, video, max_size) in [
+            (r#"{"video":"balanced"}"#, Quality::Balanced, None),
+            (
+                r#"{"video":"smaller","maxSize":"480p"}"#,
+                Quality::Smaller,
+                Some(SizeCap::P480),
+            ),
+        ] {
+            let preset = JobPreset::Video(VideoPreset { video, max_size });
+            assert_eq!(serde_json::to_string(&preset).unwrap(), stored);
+            assert_eq!(serde_json::from_str::<JobPreset>(stored).unwrap(), preset);
+        }
+        for refused in [r#"{"video":"best"}"#, r#"{"video":"balanced","track":1}"#] {
             assert!(
                 serde_json::from_str::<JobPreset>(refused).is_err(),
                 "{refused}"

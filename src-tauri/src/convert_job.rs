@@ -988,7 +988,7 @@ pub(crate) fn discard(reserved: ReservedOutput, cancel: &AtomicBool, message: St
 
 /// The names already in `dir`, so planned names skip them. An unreadable folder gives an
 /// empty list; publication still refuses to overwrite anything.
-fn existing_names(dir: &Path) -> Vec<OsString> {
+pub(crate) fn existing_names(dir: &Path) -> Vec<OsString> {
     fs::read_dir(dir)
         .map(|entries| {
             entries
@@ -1007,7 +1007,7 @@ fn looks_like_path(text: &str) -> bool {
 /// FFmpeg's last error line, which names the cause, or a general message. FFmpeg puts the
 /// file it was working on before the cause (`file:C:\x\a.part: Permission denied`), so only
 /// the part after the last `": "` is kept when the line mentions a file.
-fn engine_failure(stderr: &[u8]) -> String {
+pub(crate) fn engine_failure(stderr: &[u8]) -> String {
     let text = String::from_utf8_lossy(stderr);
     // FFmpeg names a full drive by its C library message as the cause of an error, on any
     // line before it gives up. A Windows path cannot hold ": ", so a file name with these
