@@ -3,6 +3,15 @@ import type { FileDetail, PdfSummary } from '../convert/inspection';
 import type { ConvertEvent } from '../convert/job';
 import { type Message, say, type Translate } from '../i18n/i18n';
 
+/** The media types Convertit writes for a merge or a fast cut, as Rust's `media_join::muxer`. */
+const KEPT_TYPES = ['mp4', 'm4a', 'wav'];
+
+/** Whether a merge or a fast cut can keep the type of the file named `name`. */
+export function keepsType(name: string): boolean {
+  const dot = name.lastIndexOf('.');
+  return dot > 0 && KEPT_TYPES.includes(name.slice(dot + 1).toLowerCase());
+}
+
 export type MergeState =
   | { stage: 'idle' }
   | { stage: 'running'; step: 'reading' | 'merging' | 'checking'; fraction: number | null }

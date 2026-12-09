@@ -2,7 +2,7 @@ import { Channel, invoke } from '@tauri-apps/api/core';
 import { useId, useLayoutEffect, useRef, useState } from 'react';
 import { describeDetail, type FileDetail } from '../convert/inspection';
 import type { ConvertEvent } from '../convert/job';
-import { initialOrder, leaveOut, mergeAdvance, mergeKind, mergeText, move, type MergeState } from './model';
+import { initialOrder, keepsType, leaveOut, mergeAdvance, mergeKind, mergeText, move, type MergeState } from './model';
 import { StatusLine } from '../StatusLine';
 import { readPages } from './pages';
 import { type Message, say, useI18n } from '../i18n/i18n';
@@ -160,6 +160,9 @@ export function MergePanel({
   const ready = order.every((index) => detailOf(index) !== undefined);
   const kind = mergeKind(order.map(detailOf));
   const mixed = kind?.kind === 'mixed';
+  // Rust writes a joined file only as MP4, M4A or WAV, keeping the files' type.
+  const unjoinable =
+    kind?.kind === 'media' ? order.map((index) => names[index] ?? '').find((name) => !keepsType(name)) : undefined;
   // What each PDF's typed pages pick, by its place in the selection.
   const picked = new Map<number, ReturnType<typeof readPages>>();
   for (const index of order) {
@@ -292,7 +295,15 @@ export function MergePanel({
           <button
             type="button"
             className="btn"
-            disabled={!desktop || generation === null || order.length < 2 || !ready || mixed || !pagesReady}
+            disabled={
+              !desktop ||
+              generation === null ||
+              order.length < 2 ||
+              !ready ||
+              mixed ||
+              unjoinable !== undefined ||
+              !pagesReady
+            }
             onClick={() => void start()}
           >
             {t('merge.start')}
@@ -301,6 +312,9 @@ export function MergePanel({
         {!running && order.length < 2 && <p className="hint">{t('merge.chooseTwo')}</p>}
         {!running && order.length >= 2 && mixed && (
           <p className="hint">{t('merge.mixed')}</p>
+        )}
+        {!running && order.length >= 2 && unjoinable !== undefined && (
+          <p className="hint">{t('merge.notJoinable', { name: unjoinable })}</p>
         )}
         {!running && order.length >= 2 && !pagesReady && (
           <p className="hint">{t('merge.fixPages')}</p>

@@ -312,10 +312,13 @@ async fn choose_input_files(
             .set_parent(&parent)
             .set_title("Choose media files, images or PDFs")
             .add_filter(
-                "Supported files (MP4, M4A, WAV, JPEG, PNG, WebP, PDF)",
+                "Supported files (MP4, MOV, MKV, WebM, M4A, WAV, JPEG, PNG, WebP, PDF)",
                 &inputs::CONVERT_EXTENSIONS,
             )
-            .add_filter("Media (MP4, M4A, WAV)", &inputs::MEDIA_EXTENSIONS)
+            .add_filter(
+                "Media (MP4, MOV, MKV, WebM, M4A, WAV)",
+                &inputs::MEDIA_EXTENSIONS,
+            )
             .add_filter("Images (JPEG, PNG, WebP)", &inputs::IMAGE_EXTENSIONS)
             .add_filter("PDF documents (PDF)", &inputs::PDF_EXTENSIONS)
             .blocking_pick_files()

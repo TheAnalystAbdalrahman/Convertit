@@ -128,7 +128,7 @@ export function SplitPanel({
       : readRanges(typedRanges, pdf.pages)
     : null;
   const problem = ranges === null ? checked : ranges;
-  const reason = splitBlocker(detail, accurate) ?? (Array.isArray(problem) ? null : problem);
+  const reason = splitBlocker(detail, accurate, names[index] ?? '') ?? (Array.isArray(problem) ? null : problem);
   const stem = (names[index] ?? '').replace(/\.[^.]*$/, '');
   // The files a PDF's ranges make, named as Rust names them.
   const preview =
