@@ -8,9 +8,13 @@ import {
   imageFormats,
   type ImageQuality,
   isImagePreset,
+  isVideoPreset,
   type Preset,
   presets,
   qualities,
+  type SizeCap,
+  sizeCaps,
+  videoPresets,
 } from './job';
 import type { ImageFormat } from './inspection';
 import { applyEvent, type BatchEvent, batchStatus, isActive, planBatch, type Row, rowStatus } from './queue';
@@ -72,10 +76,13 @@ export function ConvertPanel({
   const { t } = useI18n();
   const audioPresets = presets(t);
   const formats = imageFormats(t);
+  // Video choices share the radio group, so their values are told apart from audio ones.
+  const videoChoices = videoPresets(t).map((item) => ({ ...item, value: `video-${item.value}`, quality: item.value }));
   const id = useId();
   const [fileIndex, setFileIndex] = useState(0);
   // The chosen format: an audio preset, or an image format used with `quality`.
-  const [choice, setChoice] = useState<AudioPreset | ImageFormat>('mp3');
+  const [choice, setChoice] = useState<string>('mp3');
+  const [maxSize, setMaxSize] = useState<SizeCap | 'original'>('original');
   const [quality, setQuality] = useState<ImageQuality>('balanced');
   // The audio track picked for each file; others use their first track.
   const [tracks, setTracks] = useState<ReadonlyMap<number, number>>(new Map());
@@ -126,12 +133,18 @@ export function ConvertPanel({
   };
 
   const imageFormat = formats.find((item) => item.value === choice)?.value;
-  const preset: Preset = imageFormat ? { format: imageFormat, quality } : (choice as AudioPreset);
-  const forAudio = !isImagePreset(preset);
+  const videoQuality = videoChoices.find((item) => item.value === choice)?.quality;
+  const preset: Preset = imageFormat
+    ? { format: imageFormat, quality }
+    : videoQuality
+      ? { video: videoQuality, ...(maxSize === 'original' ? {} : { maxSize }) }
+      : (choice as AudioPreset);
+  const forAudio = !isImagePreset(preset) && !isVideoPreset(preset);
   const index = fileIndex < names.length ? fileIndex : 0;
   const fileTracks = tracksOf(index);
   const chosenTrack = trackOf(index);
-  const plan = planBatch(names, detailOf, preset, trackOf);
+  // A video conversion keeps every audio track, so it names none.
+  const plan = planBatch(names, detailOf, preset, isVideoPreset(preset) ? () => null : trackOf);
   const ready = plan.items.length;
   const running = batch !== null && !batch.done;
   const limit = limits ? Math.min(atOnce ?? limits.default, limits.max) : 1;
@@ -294,6 +307,7 @@ export function ConvertPanel({
           <legend>{t('convert.format')}</legend>
           {[
             { group: t('convert.audio'), items: audioPresets },
+            { group: t('convert.video'), items: videoChoices },
             { group: t('convert.image'), items: formats },
           ].map(({ group, items }) => (
             <fieldset key={group} className="presets">
@@ -336,6 +350,26 @@ export function ConvertPanel({
                     label: item.label,
                     hint: imageFormat === 'png' ? pngHint(item.value, t) : item.hint,
                   })}
+                </option>
+              ))}
+            </select>
+          </label>
+        )}
+        {videoQuality && (
+          <label className="field">
+            <span>{t('convert.maxSize')}</span>
+            <select
+              value={maxSize}
+              disabled={running}
+              onChange={(event) => {
+                setMaxSize(event.target.value as SizeCap | 'original');
+                if (batch?.done) setBatch(null);
+              }}
+            >
+              <option value="original">{t('convert.maxSizeOriginal')}</option>
+              {sizeCaps().map((size) => (
+                <option key={size} value={size}>
+                  {size}
                 </option>
               ))}
             </select>

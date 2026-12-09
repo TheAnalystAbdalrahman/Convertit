@@ -82,10 +82,11 @@ impl From<&MediaInfo> for MediaSummary {
                 .unwrap_or_default()
                 .to_string(),
             duration_seconds: info.duration_seconds,
+            // A cover picture is not video.
             has_video: info
                 .streams
                 .iter()
-                .any(|stream| stream.kind == StreamKind::Video),
+                .any(|stream| stream.kind == StreamKind::Video && !stream.details.attached_picture),
             audio: info
                 .audio_streams()
                 .map(|stream| AudioTrack {
@@ -166,6 +167,19 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn a_cover_picture_is_not_video() {
+        let info = parse_probe_output(
+            br#"{"streams":[
+                {"index":0,"codec_type":"audio","codec_name":"mp3","channels":2},
+                {"index":1,"codec_type":"video","codec_name":"mjpeg",
+                 "disposition":{"attached_pic":1}}],
+                "format":{"format_name":"mp3","duration":"3.0"}}"#,
+        )
+        .unwrap();
+        assert!(!MediaSummary::from(&info).has_video);
     }
 
     #[test]
