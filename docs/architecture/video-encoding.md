@@ -56,14 +56,14 @@ The video bitrate is worked out in this order:
 
 - Optional resolution cap: 1080p, 720p or 480p, applied to the shorter side so portrait video is treated like landscape.
 - Video is never upscaled: the output picture is the source's, scaled down only to meet the cap, with the aspect ratio kept and both sides rounded down to even numbers (H.264 4:2:0 needs them).
-- Rotation metadata is applied by FFmpeg's automatic rotation, so the output stands upright without a rotation flag.
+- Rotation metadata is applied by FFmpeg's automatic rotation, so the output stands upright without a rotation flag. A 90° or 270° rotation swaps the stored sides, so the planned size is that of the upright picture: a 1920×1080 source turned 90° is planned, and checked, as 1080×1920. The cap and the rounding above apply to the upright picture.
 - Variable frame rate stays variable: timestamps are passed through, frames are not duplicated or dropped to force a constant rate.
 - A keyframe at least every 2 seconds.
 
 Streams:
 - Every audio track is kept, in order. AAC, AC-3 and E-AC-3 tracks are copied. MP3 is copied only at a sample rate of 16 kHz or more, since FFmpeg's MP4 muxer refuses lower rates. Other audio is encoded to AAC at 160 kbit/s (one or two channels, or an unknown count) or 384 kbit/s (more channels).
 - A source with no audio gives an output with no audio.
-- The video converted is the first video stream that is not a cover picture. A cover picture is a stream FFprobe marks with the attached-picture disposition (`attached_pic`), whatever its codec. A file with only cover pictures has no video to convert and is refused.
+- The video converted is the first video stream that is not a cover picture. A cover picture is a stream FFprobe marks with the attached-picture disposition (`attached_pic`), whatever its codec. A file with no video stream, or with only cover pictures, has no video to convert and is refused with a message; nothing is handed to the encoder.
 - Everything else is not carried: subtitle, data and attachment streams, cover pictures, and any other video stream. The job result lists them by kind and codec, so the drop is visible. Extracting or burning in subtitles is #132.
 
 Checks after each conversion (with FFprobe, before the output is kept):
