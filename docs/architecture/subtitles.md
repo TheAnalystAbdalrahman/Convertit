@@ -36,13 +36,16 @@ Components added to the configure list (docs/architecture/ffmpeg-packaging.md se
 | Configure | `--enable-libass` | The `subtitles` filter. |
 | Configure | `--disable-iconv` | Text encodings are converted by Convertit (section 5), so the engine does not depend on the toolchain's iconv. |
 | Filters | `subtitles`, `overlay` | Burning in text tracks, and picture tracks. |
-| Decoders | `ass`, `ssa`, `subrip`, `mov_text`, `webvtt` | Text tracks: read to burn in, and `mov_text` converted for extraction. |
+| Decoders | `ass`, `ssa`, `subrip`, `movtext`, `webvtt` | Text tracks: read to burn in, and `mov_text` converted for extraction. |
 | Decoders | `pgssub`, `dvdsub`, `dvbsub` | Picture tracks (Blu-ray, DVD, DVB), to burn in. |
-| Encoders | `subrip`, `ass`, `webvtt`, `mov_text`, `dvdsub` | `subrip` turns `mov_text` into `.srt`. The others make test fixtures, like `mpeg4`. |
+| Encoders | `subrip`, `ass`, `webvtt`, `movtext` | `subrip` turns `mov_text` into `.srt`. The others make test fixtures, like `mpeg4`. FFmpeg's `dvdsub` encoder takes only pictures, so it cannot make a picture-track fixture from text; such fixtures are committed instead. |
 | Demuxers | `srt`, `ass`, `webvtt` | External subtitle files, and reading back extracted ones. |
 | Muxers | `srt`, `ass`, `webvtt` | Extracted files. |
+| Muxers | `matroska` | Test fixtures with subtitle tracks; `webm` takes only WebVTT. |
 
-configure may turn on more for these. The build checks that its components are exactly the list, as now, and the build PR records any it adds. The build PR's smoke test on `windows-2025` burns an Arabic line into a test clip and extracts a SubRip track. `ffmpeg.exe` must still import only Windows' own DLLs; libass loads `dwrite.dll` when it starts looking up fonts.
+configure also turns on the `pgs_frame_merge` bitstream filter, which the Matroska muxer needs. The build checks that its components are exactly the list, as now. The build's smoke test on `windows-2025` burns an Arabic and a Latin line into a test clip, and copies a SubRip track into Matroska and back out unchanged. `ffmpeg.exe` must still import only Windows' own DLLs: libass's DirectWrite font lookup links `gdi32.dll`, and loads `dwrite.dll` itself when it starts.
+
+Build 3 as first built (versions pinned in `scripts/build_ffmpeg.sh`): FreeType 2.15.0, HarfBuzz 15.2.0, FriBiDi 1.0.18 and libass 0.17.5. `ffmpeg.exe` grows from 12.7 MB to about 15.7 MB, and `ffprobe.exe` from 12.5 MB to about 15.5 MB, since it links libavfilter through the `lavfi` input device.
 
 ## 4. Fonts
 
@@ -74,7 +77,7 @@ FFmpeg is started without a shell, so there is no third level. Unit tests cover 
 
 - Text tracks are saved next to the video, named so that players find them: `film.ar.srt` from the track's language, or `film.srt` without one, with ` (1)` and so on added before the extension if the name is taken. The source is only read.
 - SubRip is saved as `.srt`, ASS and SSA as `.ass`, and WebVTT (in Matroska and WebM) as `.vtt`, by copying the track without converting it. MP4's `mov_text` is converted to `.srt`, which keeps its text and timing but not its styling. Matroska's text tracks are UTF-8 by its specification, and FFmpeg's decoders give text as UTF-8. The output is checked to be UTF-8 all the same.
-- FFmpeg 9.1 does not read WebVTT tracks inside MP4 (`wvtt`): among text tracks, its MP4 reader knows only `mov_text`, closed captions (`c608`) and TTML (`stpp`, `dfxp`). WebVTT in MP4, closed captions and TTML are outside #132's formats, and the engine has no decoder for them. Such a track is listed by its codec as one Convertit cannot read, for extracting or burning in.
+- FFmpeg 9.1 does not read WebVTT tracks inside MP4 (`wvtt`): among text tracks, its MP4 reader knows only `mov_text`, closed captions (`c608`) and TTML (`stpp`, `dfxp`). WebVTT in MP4, closed captions and TTML are outside #132's formats, and the engine has no decoder for them. FFmpeg reports closed captions and TTML as subtitle streams with a codec; a WebVTT track in MP4 has no codec and appears as a data stream tagged `wvtt`. Such tracks are listed, by codec or by that tag, as ones Convertit cannot read, for extracting or burning in.
 - Picture tracks (PGS, DVD and DVB) cannot become text without character recognition, which Convertit does not do. They are listed, and choosing one to extract says so; they can be burned in.
 - The output is checked before it is saved: one subtitle stream of the expected format, as many cues as the source track (not counting the empty samples MP4 uses to clear the screen), and valid UTF-8. A failure, or a cancel, removes the temporary file.
 

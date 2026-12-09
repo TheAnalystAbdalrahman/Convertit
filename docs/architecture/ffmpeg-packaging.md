@@ -67,16 +67,17 @@ FFmpeg is configured with `--disable-everything`, then only these are enabled:
 | Programs | `ffmpeg`, `ffprobe` (not `ffplay`) | Converting, cutting and joining; reading files' details. |
 | Protocols | `file`, `pipe` | Local files only. |
 | Input devices | `lavfi` only, so `avdevice` stays | The tests make their fixtures with `-f lavfi`. No capture device is built. |
-| Demuxers | `mov` (MP4, M4A), `wav`, `mp3`, `aac`, `ac3`, `eac3`, `concat`, `flac`, `matroska` (WebM) | Inputs, checking outputs, Merge's file list, test fixtures. |
-| Muxers | `mp4`, `ipod`, `mov`, `mp3`, `wav`, `null`, `pcm_s16le` (`-f s16le`), `flac`, `webm` | Outputs and checks; `flac` and `webm` for test fixtures. |
+| Demuxers | `mov` (MP4, M4A), `wav`, `mp3`, `aac`, `ac3`, `eac3`, `concat`, `flac`, `matroska` (WebM), and since build 3 `srt`, `ass`, `webvtt` | Inputs, checking outputs, Merge's file list, test fixtures; external subtitle files (#132). |
+| Muxers | `mp4`, `ipod`, `mov`, `mp3`, `wav`, `null`, `pcm_s16le` (`-f s16le`), `flac`, `webm`, and since build 3 `srt`, `ass`, `webvtt`, `matroska` | Outputs and checks; extracted subtitles (#132); `flac`, `webm` and `matroska` for test fixtures. |
 | Audio decoders | `aac`, `mp3`, `mp3float`, `alac`, `flac`, `opus`, `vorbis`, `ac3`, `eac3`, and `pcm_u8`, `pcm_s16le`, `pcm_s16be`, `pcm_s24le`, `pcm_s24be`, `pcm_s32le`, `pcm_s32be`, `pcm_f32le`, `pcm_f32be`, `pcm_f64le`, `pcm_f64be`, `pcm_alaw`, `pcm_mulaw`, `adpcm_ms`, `adpcm_ima_wav` | Every audio codec Merge accepts (`JOINABLE_AUDIO` in `media_join.rs`), plus what WAV files commonly hold. Convert and accurate cuts decode them. |
 | Video decoders | `h264`, `hevc`, `mpeg4`, `vp8`, `vp9`, `wrapped_avframe` | Reading video tracks' details, converting video (#23; `vp8` since build 2, for WebM inputs), and lavfi's frames in tests. FFmpeg's own `av1` decoder needs a hardware accelerator, so AV1 tracks are read through the `av1` parser and container only. |
+| Subtitle decoders (build 3) | `ass`, `ssa`, `subrip`, `movtext`, `webvtt`, `pgssub`, `dvdsub`, `dvbsub` | Burning in text and picture tracks, and converting `mov_text` to SubRip (#132, docs/architecture/subtitles.md). |
 | Parsers | `aac`, `ac3` (also E-AC-3), `mpegaudio`, `h264`, `hevc`, `mpeg4video`, `vp9`, `av1`, `opus`, `flac`, `vorbis` | Stream details and copying. |
 | Bitstream filters | `aac_adtstoasc`, `h264_mp4toannexb`, `hevc_mp4toannexb`, `extract_extradata`, `vp9_superframe` | Stream copy between containers. |
-| Encoders | `libmp3lame`, `aac`, `pcm_s16le`, `flac`, `mpeg4`, `h264_mf` | MP3 and M4A outputs; `h264_mf` (since build 2, with `--enable-mediafoundation`) hands H.264 encoding to Windows' own encoder for video outputs; `flac` and `mpeg4` only make test fixtures. |
-| Filters | `aresample`, `aformat`, `anull`, `null`, `format`, `scale`, `atrim`, `trim`, `asetpts`, `setpts`, and the sources `sine`, `aevalsrc`, `anoisesrc`, `testsrc`, `testsrc2`, `color` | Conversions and cuts FFmpeg sets up itself; the sources make test fixtures. The buffer sources and sinks every filter graph uses are always built, so they are not named. |
+| Encoders | `libmp3lame`, `aac`, `pcm_s16le`, `flac`, `mpeg4`, `h264_mf`, and since build 3 `subrip`, `ass`, `webvtt`, `movtext` | MP3 and M4A outputs; `h264_mf` (since build 2, with `--enable-mediafoundation`) hands H.264 encoding to Windows' own encoder for video outputs; `flac` and `mpeg4` only make test fixtures; `subrip` turns `mov_text` into SubRip, and the other subtitle encoders make test fixtures. |
+| Filters | `aresample`, `aformat`, `anull`, `null`, `format`, `scale`, `atrim`, `trim`, `asetpts`, `setpts`, since build 3 `subtitles` (libass, with `--enable-libass` and `--disable-iconv`) and `overlay`, and the sources `sine`, `aevalsrc`, `anoisesrc`, `testsrc`, `testsrc2`, `color` | Conversions and cuts FFmpeg sets up itself; the sources make test fixtures. The buffer sources and sinks every filter graph uses are always built, so they are not named. |
 
-configure also turns on what these components need: the H.263 decoder and encoder, on which MPEG-4's are built; the `vp9_superframe_split` bitstream filter, which the VP9 decoder uses; and the `alphamerge`, `crop`, `hflip`, `rotate`, `transpose` and `vflip` filters, which the `ffmpeg` program needs. The build checks that the enabled components are exactly this table and those, and nothing else.
+configure also turns on what these components need: the H.263 decoder and encoder, on which MPEG-4's are built; the `vp9_superframe_split` bitstream filter, which the VP9 decoder uses; the `alphamerge`, `crop`, `hflip`, `rotate`, `transpose` and `vflip` filters, which the `ffmpeg` program needs; and since build 3 the `pgs_frame_merge` bitstream filter, which the Matroska muxer needs. The build checks that the enabled components are exactly this table and those, and nothing else.
 
 Two tests encode transparent VP9 with `libvpx-vp9`, to check that WebM's `alpha_mode` tag is read. That encoder would add libvpx, with its own source and notices, only for a test. Instead, those two clips become small committed fixtures, made by a script with the development engine, and the test reads them; the shipped engine only decodes VP9.
 
@@ -86,7 +87,7 @@ This list is the starting point. The PR that switches Convertit to the build run
 
 ## 6. Build, publication and source offer
 
-- `scripts/build_ffmpeg.sh` downloads the two tarballs, checks their SHA-256 (and FFmpeg's signature), and builds LAME, then FFmpeg, with the configuration above.
+- `scripts/build_ffmpeg.sh` downloads the tarballs, checks their SHA-256 (and FFmpeg's signature), and builds LAME, then (since build 3) FreeType, HarfBuzz, FriBiDi and libass, then FFmpeg, with the configuration above.
 - A GitHub Actions workflow builds and tests it on pull requests that change the recipe. A manual run (`workflow_dispatch`) from `main` also publishes it; only that publishing job is given `contents: write`, the rest stay read-only. It publishes a prerelease in this repository, tagged `engine-ffmpeg-<version>-<n>`, holding:
   - `convertit-ffmpeg-<version>-<n>-win64.zip` (`ffmpeg.exe`, `ffprobe.exe`) and its SHA-256;
   - the exact source tarballs used, the build script, and the configure line and toolchain versions, as the LGPL source offer;
@@ -98,6 +99,7 @@ This list is the starting point. The PR that switches Convertit to the build run
 Through `notices/engines.json`, as for qpdf:
 - FFmpeg: its LGPL-2.1 text (`COPYING.LGPLv2.1`) and copyright notice, plus the notices of any code inside FFmpeg that is under other terms. FFmpeg's `LICENSE.md` lists such code. For example, its IDCT, used by the MPEG-4 decoder and encoder, is derived from the Independent JPEG Group's code, which asks for the statement that the software "is based in part on the work of the Independent JPEG Group". The build PR checks every entry in `LICENSE.md` against the objects the configuration compiles, and records which notices apply.
 - LAME: its `COPYING` (LGPL-2.0) and the copyright notice in its `README`.
+- Since build 3: libass's `COPYING` (ISC), HarfBuzz's `COPYING` (MIT), FriBiDi's `COPYING` (LGPL-2.1), and FreeType's `FTL.TXT` and `LICENSE.TXT`. FreeType is used under the FreeType License, which asks for a credit in the documentation (docs/architecture/subtitles.md section 3).
 - The mingw-w64 runtime and winpthreads, linked in statically: their licence texts, from the toolchain packages.
 - libgcc: GPL-3.0 with the GCC Runtime Library Exception, which allows it to be linked into programs under other licences.
 - Where the corresponding source is: the release in section 6.
