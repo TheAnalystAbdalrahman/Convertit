@@ -20,6 +20,7 @@ import { MergePanel } from './merge/MergePanel';
 import { MetadataPanel } from './metadata/MetadataPanel';
 import { RenameWorkspace } from './rename/RenameWorkspace';
 import { PagesPanel } from './pages/PagesPanel';
+import { PasswordsPanel } from './passwords/PasswordsPanel';
 import { SplitPanel } from './split/SplitPanel';
 import { TagsPanel } from './tags/TagsPanel';
 import { StatusLine } from './StatusLine';
@@ -48,6 +49,7 @@ const TOOLS = [
   'merge',
   'split',
   'pages',
+  'passwords',
   'metadata',
   'rename',
   'checksums',
@@ -80,7 +82,7 @@ const ACTIVATE_FAILED: Message = { key: 'shell.activateFailed' };
 const LEAVE_FAILED: Message = { key: 'shell.leaveFailed' };
 
 /** The tools that share the chosen files; other tools have their own. */
-const INPUT_TOOLS = ['convert', 'compress', 'merge', 'split', 'pages', 'metadata'] as const;
+const INPUT_TOOLS = ['convert', 'compress', 'merge', 'split', 'pages', 'passwords', 'metadata'] as const;
 type InputTool = (typeof INPUT_TOOLS)[number];
 
 /** The tool when it shares the chosen files, or `null`. */
@@ -111,7 +113,7 @@ function InputPicker({
 }: {
   desktop: boolean;
   /** The tool showing. Merge lists the chosen files in the order they will be joined, and
-   * Split and Pages show the file they change, and Metadata what each file holds, so only
+   * Split, Pages and Passwords show the file they change, and Metadata what each file holds, so only
    * Convert lists them here. */
   tool: InputTool;
   /** True only once Rust has acknowledged that Convert is the active workspace. */
@@ -352,6 +354,17 @@ function InputPicker({
           onEnded={onJobEnded}
         />
       </div>
+      <div hidden={tool !== 'passwords'}>
+        <PasswordsPanel
+          desktop={desktop}
+          selection={selection}
+          generation={generation}
+          names={names}
+          details={details}
+          unreadable={unreadable}
+          onEnded={onJobEnded}
+        />
+      </div>
       <div hidden={tool !== 'metadata'}>
         <MetadataPanel
           desktop={desktop}
@@ -434,7 +447,7 @@ function App({ locale, onLocale }: { locale: Locale; onLocale: (locale: Locale) 
     // Ignore clicks while Rust has not answered, so invokes can never arrive out of order.
     if (transitionRef.current || tool === active) return;
     const entering = usesInputs(tool);
-    // Rust accepts drops in Convert, Compress, Merge, Split, Pages and Metadata, so moving between them changes nothing there.
+    // Rust accepts drops in Convert, Compress, Merge, Split, Pages, Passwords and Metadata, so moving between them changes nothing there.
     if (!desktop || hasInputs === entering) {
       setActive(tool);
       setDropNotice('');
@@ -458,7 +471,7 @@ function App({ locale, onLocale }: { locale: Locale; onLocale: (locale: Locale) 
       }
       return;
     }
-    // Leaving Convert, Compress, Merge, Split, Pages or Metadata: only show the other tool once Rust has stopped accepting drops.
+    // Leaving Convert, Compress, Merge, Split, Pages, Passwords or Metadata: only show the other tool once Rust has stopped accepting drops.
     // On failure stay (picker disabled) so a drop can't land behind another tool.
     try {
       await invoke('set_input_workspace', { convert: false });

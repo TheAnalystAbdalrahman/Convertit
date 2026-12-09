@@ -23,7 +23,7 @@ test('the whole window, in each tool, has nothing axe-core finds wrong, landmark
   const tools = [...document.querySelectorAll<HTMLButtonElement>('.tool')];
   assert.deepEqual(
     tools.map((tool) => tool.textContent),
-    ['Convert', 'Compress', 'Merge', 'Split', 'Pages', 'Metadata', 'Rename', 'Checksums', 'Tags', 'Duplicates', 'Archives'],
+    ['Convert', 'Compress', 'Merge', 'Split', 'Pages', 'Passwords', 'Metadata', 'Rename', 'Checksums', 'Tags', 'Duplicates', 'Archives'],
   );
   for (const tool of tools) {
     await act(async () => tool.click());
@@ -44,7 +44,7 @@ test('the whole window, in each tool, has nothing axe-core finds wrong, landmark
   assert.strictEqual(localStorage.getItem('convertit.language'), 'ar');
   assert.deepEqual(
     tools.map((tool) => tool.textContent),
-    ['تحويل', 'ضغط', 'دمج', 'تقسيم', 'الصفحات', 'البيانات الوصفية', 'إعادة تسمية', 'قيم التحقق', 'الوسوم', 'النسخ المكررة', 'الأرشيفات'],
+    ['تحويل', 'ضغط', 'دمج', 'تقسيم', 'الصفحات', 'كلمات المرور', 'البيانات الوصفية', 'إعادة تسمية', 'قيم التحقق', 'الوسوم', 'النسخ المكررة', 'الأرشيفات'],
   );
   for (const tool of tools) {
     await act(async () => tool.click());
