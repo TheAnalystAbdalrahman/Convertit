@@ -55,7 +55,7 @@ configure may turn on more for these. The build checks that its components are e
 An external `.srt` or `.ass` file may not be UTF-8. FFmpeg's own conversion (`charenc`) needs iconv, and what iconv offers depends on the toolchain, so build 3 passes `--disable-iconv` and Convertit reads the file itself instead:
 
 1. A byte-order mark says UTF-8, UTF-16LE or UTF-16BE.
-2. Without one, a file with NUL bytes is UTF-16, since subtitle text has none. Its timing lines are ASCII, so in UTF-16 every other byte is NUL: at odd offsets it is UTF-16LE, at even offsets UTF-16BE. A file whose NUL bytes follow neither pattern is refused.
+2. Without one, a file with NUL bytes is UTF-16, since subtitle text has none. Its timing lines and numbers are ASCII, and each ASCII character puts a NUL byte on one side: at an odd offset in UTF-16LE, at an even one in UTF-16BE. The side with more NUL bytes decides. Other characters can put a NUL on the other side (U+3000, U+4E00, and the second half of an emoji such as U+1F600), but the timing lines outnumber them in any real file. The text must then decode as UTF-16 with no unpaired surrogate, or the file is refused; so is a file with as many NUL bytes on each side.
 3. Without NUL bytes, a file that is valid UTF-8 is UTF-8.
 4. Otherwise the file is read in the Windows code page the user chooses, by default Windows' own ANSI code page (on Arabic Windows, Windows-1256). The choices are the Windows-125x code pages. Windows does the decoding (`MultiByteToWideChar`, failing on bytes the code page does not define).
 
@@ -74,7 +74,7 @@ FFmpeg is started without a shell, so there is no third level. Unit tests cover 
 
 - Text tracks are saved next to the video, named so that players find them: `film.ar.srt` from the track's language, or `film.srt` without one, with ` (1)` and so on added before the extension if the name is taken. The source is only read.
 - SubRip is saved as `.srt`, ASS and SSA as `.ass`, and WebVTT (in Matroska and WebM) as `.vtt`, by copying the track without converting it. MP4's `mov_text` is converted to `.srt`, which keeps its text and timing but not its styling. Matroska's text tracks are UTF-8 by its specification, and FFmpeg's decoders give text as UTF-8. The output is checked to be UTF-8 all the same.
-- FFmpeg 9.1 does not read WebVTT tracks inside MP4 (`wvtt`): its MP4 reader knows only `mov_text` and closed captions among text tracks. Such a track is listed by its codec tag as one Convertit cannot read, for extracting or burning in.
+- FFmpeg 9.1 does not read WebVTT tracks inside MP4 (`wvtt`): among text tracks, its MP4 reader knows only `mov_text`, closed captions (`c608`) and TTML (`stpp`, `dfxp`). WebVTT in MP4, closed captions and TTML are outside #132's formats, and the engine has no decoder for them. Such a track is listed by its codec as one Convertit cannot read, for extracting or burning in.
 - Picture tracks (PGS, DVD and DVB) cannot become text without character recognition, which Convertit does not do. They are listed, and choosing one to extract says so; they can be burned in.
 - The output is checked before it is saved: one subtitle stream of the expected format, as many cues as the source track (not counting the empty samples MP4 uses to clear the screen), and valid UTF-8. A failure, or a cancel, removes the temporary file.
 
