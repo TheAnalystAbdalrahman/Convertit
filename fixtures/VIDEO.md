@@ -43,3 +43,13 @@ Convertit file inspection is not implemented yet, so check with the locked ffpro
    confirm the listed streams, channels and ~1 s duration.
 4. Run the same on `invalid_not_mp4.mp4`; expect a non-zero exit.
 5. Probe the Unicode file to confirm path handling with spaces and non-ASCII.
+
+## Committed conversion clip (#23)
+
+`fixtures/video/tracks.mkv` (29,929 bytes) is committed, like the WebM clips in
+`fixtures/webm/`, because Convertit's engine cannot make it: it is VP8 video with odd
+sides (65x37), an Opus and a Vorbis audio track, and a SubRip and an ASS subtitle track,
+in Matroska. The video conversion tests convert it and expect a 64x36 H.264 MP4 with two
+AAC tracks and a notice for the two subtitle tracks. `fixtures/video/make_fixtures.py`
+made it with the FFmpeg-Builds development engine that the lock pinned before build 1.
+The tests' other clips are made at run time with the pinned engine.

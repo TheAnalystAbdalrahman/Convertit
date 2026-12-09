@@ -4,8 +4,6 @@
 //! Everything here is pure, like `media_convert`: it picks the streams, sizes the picture,
 //! sets the bitrate and builds the fixed FFmpeg argument vector. Running FFmpeg, checking
 //! the output and publishing it are separate steps.
-// The job that runs these plans comes in the next change (#23).
-#![cfg_attr(not(test), allow(dead_code))]
 
 use std::ffi::OsString;
 use std::fmt;

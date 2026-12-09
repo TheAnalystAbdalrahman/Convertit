@@ -51,6 +51,7 @@ mod unzip;
 mod unzip_job;
 mod unzip_session;
 mod video_convert;
+mod video_job;
 mod zip_create;
 mod zip_job;
 mod zip_session;
@@ -820,6 +821,13 @@ fn run_preset(
         job_store::JobPreset::Image(preset) => {
             image_convert::run_image_job(source, preset, cancel, reserved)
         }
+        job_store::JobPreset::Video(preset) => match engine() {
+            Ok(engine) => video_job::run_video(&engine, source, preset, cancel, reserved, report),
+            Err(message) => convert_job::JobEnd::Failed {
+                message,
+                cleaned: true,
+            },
+        },
         job_store::JobPreset::Metadata(preset) => {
             image_metadata::job::run(source, preset.metadata, cancel, reserved)
         }
