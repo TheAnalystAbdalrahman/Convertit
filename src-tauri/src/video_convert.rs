@@ -116,6 +116,8 @@ pub enum PlanError {
     UnsupportedVideo(Option<String>),
     /// FFprobe gave no usable picture size, or a side under two pixels.
     UnknownSize,
+    /// The stream's side data was too long to keep, so whether it is turned is unknown.
+    UnknownRotation,
 }
 
 impl fmt::Display for PlanError {
@@ -129,6 +131,9 @@ impl fmt::Display for PlanError {
                 codec.as_deref().map_or("this".into(), str::to_uppercase)
             ),
             Self::UnknownSize => f.write_str("The video's picture size is unknown."),
+            Self::UnknownRotation => {
+                f.write_str("Convertit cannot tell which way up this video is.")
+            }
         }
     }
 }
@@ -158,7 +163,7 @@ pub fn plan(
     if width < 2 || height < 2 {
         return Err(PlanError::UnknownSize);
     }
-    let (width, height) = if quarter_turned(video) {
+    let (width, height) = if quarter_turned(video)? {
         (height, width)
     } else {
         (width, height)
@@ -225,22 +230,25 @@ fn aac_for(stream: &StreamInfo) -> AudioCodec {
 }
 
 /// Whether the stream's display matrix turns it a quarter turn, so it shows with its width
-/// and height swapped. FFmpeg applies the turn when it converts.
-fn quarter_turned(stream: &StreamInfo) -> bool {
-    let Some(side_data) = stream
+/// and height swapped. FFmpeg applies the turn when it converts. The probe drops side data
+/// too long to keep; the turn is then unknown, and planning the stored size could stretch
+/// the upright picture, so that is an error.
+fn quarter_turned(stream: &StreamInfo) -> Result<bool, PlanError> {
+    let side_data = stream
         .details
         .side_data
         .as_deref()
-        .filter(|s| !s.is_empty())
-    else {
-        return false;
-    };
+        .ok_or(PlanError::UnknownRotation)?;
+    if side_data.is_empty() {
+        return Ok(false);
+    }
     let Ok(serde_json::Value::Array(list)) = serde_json::from_str(side_data) else {
-        return false;
+        return Err(PlanError::UnknownRotation);
     };
-    list.iter()
+    Ok(list
+        .iter()
         .filter_map(|item| item.get("rotation")?.as_f64())
-        .any(|degrees| (degrees.abs().round() as i64) % 180 == 90)
+        .any(|degrees| (degrees.abs().round() as i64) % 180 == 90))
 }
 
 /// The output size for an upright `width` × `height` picture: never larger, scaled down so
@@ -281,7 +289,7 @@ fn estimated_video_bitrate(info: &MediaInfo, source_bytes: Option<u64>) -> Optio
     let audio: u64 = info
         .audio_streams()
         .map(|stream| stream.details.bit_rate.unwrap_or(ASSUMED_AUDIO_BITRATE))
-        .sum();
+        .fold(0, u64::saturating_add);
     total.checked_sub(audio).filter(|&rate| rate > 0)
 }
 
@@ -333,6 +341,8 @@ pub fn ffmpeg_args(
     for audio in &plan.audio {
         push(&["-map", &format!("0:{}", audio.index)]);
     }
+    // MP4 would hold chapters as an extra text track, which the plan does not have.
+    push(&["-map_chapters", "-1"]);
     push(&[
         "-vf",
         &format!("scale={}:{}", plan.width, plan.height),
@@ -437,6 +447,7 @@ mod tests {
         stream.details.width = Some(width);
         stream.details.height = Some(height);
         stream.details.frame_rate = Some(Ratio { num: 30, den: 1 });
+        stream.details.side_data = Some(String::new());
         stream
     }
 
@@ -488,8 +499,14 @@ mod tests {
         let plan = plan(&media(vec![turned.clone()]), preset, None).unwrap();
         assert_eq!((plan.width, plan.height), (720, 1280));
         turned.details.side_data = Some(r#"[{"rotation":180}]"#.into());
-        let plan = super::plan(&media(vec![turned]), preset, None).unwrap();
+        let plan = super::plan(&media(vec![turned.clone()]), preset, None).unwrap();
         assert_eq!((plan.width, plan.height), (1280, 720));
+        // Side data the probe could not keep leaves the turn unknown.
+        turned.details.side_data = None;
+        assert_eq!(
+            super::plan(&media(vec![turned]), preset, None),
+            Err(PlanError::UnknownRotation)
+        );
     }
 
     #[test]
@@ -596,6 +613,11 @@ mod tests {
             2_400_000
         );
         assert_eq!(bitrate(Quality::Smaller, 320, 240, 30.0, None), 250_000);
+        // The floor wins over the source cap: 85% of 200 kbit/s is under it.
+        assert_eq!(
+            bitrate(Quality::Balanced, 1920, 1080, 30.0, Some(200_000)),
+            250_000
+        );
         assert_eq!(
             bitrate(Quality::Balanced, 7680, 4320, 60.0, None),
             20_000_000
@@ -656,7 +678,7 @@ mod tests {
         let expected = [
             "-hide_banner", "-nostdin", "-v", "error", "-nostats", "-progress", "pipe:1",
             "-protocol_whitelist", "file", "-i", r"file:C:\in\-clip.mkv",
-            "-map", "0:0", "-map", "0:1", "-map", "0:2",
+            "-map", "0:0", "-map", "0:1", "-map", "0:2", "-map_chapters", "-1",
             "-vf", "scale=1280:720", "-fps_mode", "passthrough",
             "-c:v", "h264_mf", "-hw_encoding", "0", "-rate_control", "u_vbr",
             "-b:v", "1244160", "-force_key_frames", "expr:gte(t,n_forced*2)",
@@ -669,6 +691,14 @@ mod tests {
             ffmpeg_args(&plan, Path::new("clip.mkv"), &output),
             Err(PlanError::RelativePath)
         );
+    }
+
+    #[test]
+    fn huge_audio_bitrates_leave_no_estimate() {
+        let mut loud = audio(1, "aac", 2);
+        loud.details.bit_rate = Some(u64::MAX / 2 + 1);
+        let info = media(vec![video(0, "h264", 640, 360), loud.clone(), loud]);
+        assert_eq!(estimated_video_bitrate(&info, Some(10_000_000)), None);
     }
 
     #[test]
