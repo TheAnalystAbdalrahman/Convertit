@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { initialOrder, leaveOut, mergeAdvance, mergeKind, mergeText, move, type MergeState } from './model';
+import { initialOrder, keepsType, leaveOut, mergeAdvance, mergeKind, mergeText, move, type MergeState } from './model';
 import type { FileDetail } from '../convert/inspection';
 import { t } from '../testing/english';
 
@@ -58,6 +58,13 @@ describe('what is merged', () => {
 
   it('adds up the pages of PDFs, counting a file listed twice twice', () => {
     expect(mergeKind([pdf(3), pdf(1), pdf(3)])).toEqual({ kind: 'pdf', pages: 7 });
+  });
+
+  it('keeps only the media types Convertit writes', () => {
+    for (const name of ['a.mp4', 'b.M4A', 'c d.wav']) expect(keepsType(name)).toBe(true);
+    for (const name of ['a.mov', 'a.mkv', 'a.webm', 'a.pdf', 'mp4', '.mp4', 'a.mp4.part']) {
+      expect(keepsType(name)).toBe(false);
+    }
   });
 
   it('tells media from a mix, and leaves out files not read or unreadable', () => {

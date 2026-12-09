@@ -190,6 +190,15 @@ test('Merge waits until every file in the order has been read', () => {
   assert.isFalse(button('Merge')!.disabled);
 });
 
+test('a type Convertit cannot write is named, and Merge waits until it is left out', () => {
+  render({ names: ['a.m4a', 'b.mkv', 'c.m4a'] });
+  assert.include(container.textContent, 'Convertit merges only MP4, M4A and WAV files. Leave out b.mkv.');
+  assert.isTrue(button('Merge')!.disabled);
+  click('Leave b.mkv out');
+  assert.notInclude(container.textContent, 'Leave out b.mkv');
+  assert.isFalse(button('Merge')!.disabled);
+});
+
 test('PDFs show how many pages the merged file will have, and cannot be mixed with media', async () => {
   const pdf = (pages: number): FileDetail => ({ pdf: { pages, repaired: false } });
   invoke.mockResolvedValue(4);

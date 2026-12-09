@@ -54,14 +54,20 @@ test('a file is split by its length, rounded up', () => {
   assert.isNull(lengthMs({ error: 'Unreadable.' }));
   assert.isNull(lengthMs(undefined));
 
-  assert.equal(splitBlocker(undefined, false), 'Wait until this file has been read.');
-  assert.equal(splitBlocker({ error: 'Unreadable.' }, false), 'Unreadable.');
-  assert.include(splitBlocker({ image: { format: 'png', width: 1, height: 1 } }, false)!, 'This is an image.');
-  assert.isNull(splitBlocker({ pdf: { pages: 2, repaired: false } }, false));
-  assert.include(splitBlocker(song(null), false)!, 'cannot tell how long');
-  assert.isNull(splitBlocker(song(2, 0), false));
-  assert.include(splitBlocker(song(2, 0), true)!, 'no audio track to cut accurately');
-  assert.isNull(splitBlocker(song(2), true));
+  assert.equal(splitBlocker(undefined, false, 'a.mp4'), 'Wait until this file has been read.');
+  assert.equal(splitBlocker({ error: 'Unreadable.' }, false, 'a.mp4'), 'Unreadable.');
+  assert.include(splitBlocker({ image: { format: 'png', width: 1, height: 1 } }, false, 'a.mp4')!, 'This is an image.');
+  assert.isNull(splitBlocker({ pdf: { pages: 2, repaired: false } }, false, 'a.mp4'));
+  assert.include(splitBlocker(song(null), false, 'a.mp4')!, 'cannot tell how long');
+  assert.isNull(splitBlocker(song(2, 0), false, 'a.mp4'));
+  assert.include(splitBlocker(song(2, 0), true, 'a.mp4')!, 'no audio track to cut accurately');
+  assert.isNull(splitBlocker(song(2), true, 'a.mp4'));
+  // A fast cut keeps the file's type, which must be one Convertit writes.
+  assert.include(splitBlocker(song(2), false, 'a.mkv')!, 'writes only MP4, M4A and WAV');
+  assert.include(splitBlocker(song(2), false, 'a.WebM')!, 'Choose an accurate cut');
+  assert.isNull(splitBlocker(song(2), true, 'a.mkv'));
+  assert.isNull(splitBlocker(song(2), false, 'a.M4A'));
+  assert.isNull(splitBlocker({ pdf: { pages: 2, repaired: false } }, false, 'a.pdf'));
 });
 
 test('parts are checked as Rust checks them', () => {

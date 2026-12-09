@@ -5,6 +5,7 @@ import { clock, endingText, presetLabel, type AudioPreset, type CutPart } from '
 import { type Message, say, type Translate } from '../i18n/i18n';
 import type { FileDetail } from '../convert/inspection';
 import type { Row } from '../convert/queue';
+import { keepsType } from '../merge/model';
 
 /** At most this many parts are cut at once, as Rust allows. */
 export const MAX_PARTS = 20;
@@ -50,14 +51,20 @@ export function lengthMs(detail: FileDetail | undefined): number | null {
   return seconds !== null && Number.isFinite(seconds) && seconds > 0 ? Math.ceil(seconds * 1000) : null;
 }
 
-/** Why the file cannot be split as asked, or `null` when it can. */
-export function splitBlocker(detail: FileDetail | undefined, accurate: boolean): string | Message | null {
+/** Why the file named `name` cannot be split as asked, or `null` when it can. */
+export function splitBlocker(
+  detail: FileDetail | undefined,
+  accurate: boolean,
+  name: string,
+): string | Message | null {
   if (!detail) return { key: 'split.notRead' };
   if ('error' in detail) return detail.error;
   if ('image' in detail) return { key: 'split.image' };
   // A PDF is split by its pages, which are checked on their own.
   if ('pdf' in detail) return null;
   if (lengthMs(detail) === null) return { key: 'split.noLength' };
+  // A fast cut keeps the file's type, and Rust writes only MP4, M4A and WAV.
+  if (!accurate && !keepsType(name)) return { key: 'split.fastType' };
   if (accurate && detail.summary.audio.length === 0) return { key: 'split.noAudio' };
   return null;
 }
