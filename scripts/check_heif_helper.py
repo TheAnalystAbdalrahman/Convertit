@@ -37,6 +37,10 @@ CASES = {
     "animated.avif": dict(size=(64, 48), bits=8, alpha=False, icc=False, sequence=True,
                           quadrants=(RED, RED, RED, RED)),
 }
+# animated.avif with its still image hidden: the helper must fall back to the first frame of
+# the track, at the frame's own depth and with its colour description.
+SEQUENCE_ONLY = dict(size=(64, 48), bits=8, alpha=False, icc=False, nclx=(1, 13, 6), images=0,
+                     sequence=True, from_sequence=True, quadrants=(RED, RED, RED, RED))
 REFUSED = {"damaged.avif": "unreadable", "oversized.heic": "too_large"}
 
 
@@ -56,6 +60,20 @@ def run(helper, source, output):
     return result.returncode, json.loads(lines[0])
 
 
+def without_meta(data):
+    """The file with its top-level meta box renamed to free: same offsets, no still image."""
+    data, at = bytearray(data), 0
+    while at + 8 <= len(data):
+        size, kind = struct.unpack_from(">I4s", data, at)
+        if size < 8:
+            break
+        if kind == b"meta":
+            data[at + 4:at + 8] = b"free"
+            return bytes(data)
+        at += size
+    raise ValueError("no top-level meta box")
+
+
 def sample(data, info, x, y):
     channels = 4 if info["alpha"] else 3
     size = 1 if info["bits"] == 8 else 2
@@ -70,9 +88,14 @@ def main():
     version = subprocess.run([helper, "--version"], capture_output=True, check=True, timeout=30)
     print(version.stdout.decode("ascii").strip())
     with tempfile.TemporaryDirectory() as temp:
-        for name, want in CASES.items():
+        sequence_only = Path(temp) / "sequence-only.avif"
+        sequence_only.write_bytes(without_meta((fixtures / "animated.avif").read_bytes()))
+        cases = [(fixtures / name, want) for name, want in CASES.items()]
+        cases.append((sequence_only, SEQUENCE_ONLY))
+        for source, want in cases:
+            name = source.name
             output = Path(temp) / f"{name}.raw"
-            status, info = run(helper, fixtures / name, output)
+            status, info = run(helper, source, output)
             if status != 0 or "error" in info:
                 fail(name, f"refused: {info}")
             width, height = info["width"], info["height"]
@@ -84,7 +107,7 @@ def main():
                 "images": (info["images"], want.get("images", 1)),
                 "gain_map": (info["gain_map"], want.get("gain_map", False)),
                 "sequence": (info["sequence"], want.get("sequence", False)),
-                "from_sequence": (info["from_sequence"], False),
+                "from_sequence": (info["from_sequence"], want.get("from_sequence", False)),
             }
             if "nclx" in want:
                 nclx = info["nclx"] or {}

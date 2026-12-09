@@ -199,6 +199,27 @@ static void put_version(void)
            LIBAVCODEC_VERSION_MICRO);
 }
 
+/* A context over `data` with Convertit's limits, or NULL after refusing. */
+static struct heif_context *open_context(const uint8_t *data, size_t size,
+                                         unsigned long long max_pixels)
+{
+    struct heif_context *ctx = heif_context_alloc();
+    if (!ctx) {
+        refuse("too_large", "out of memory");
+        return NULL;
+    }
+    struct heif_security_limits *limits = heif_context_get_security_limits(ctx);
+    limits->max_image_size_pixels = max_pixels;
+    limits->max_total_memory = MAX_TOTAL_MEMORY;
+    limits->max_color_profile_size = MAX_ICC_BYTES;
+    struct heif_error err = heif_context_read_from_memory_without_copy(ctx, data, size, NULL);
+    if (err.code != heif_error_Ok) {
+        refuse_heif(err);
+        return NULL;
+    }
+    return ctx;
+}
+
 int wmain(int argc, wchar_t **argv)
 {
     /* The JSON line ends in a bare line feed, not a carriage return and line feed. */
@@ -213,8 +234,9 @@ int wmain(int argc, wchar_t **argv)
     }
     wchar_t *end = NULL;
     unsigned long long max_pixels = wcstoull(argv[2], &end, 10);
-    if (!end || *end != L'\0' || max_pixels == 0 || max_pixels > (1ull << 32)) {
-        fputs("--max-pixels must be a whole number from 1 to 4294967296\n", stderr);
+    /* libheif passes the limit to dav1d as an unsigned int, in which 0 means no limit. */
+    if (!end || *end != L'\0' || max_pixels == 0 || max_pixels > 0xFFFFFFFFull) {
+        fputs("--max-pixels must be a whole number from 1 to 4294967295\n", stderr);
         return 2;
     }
     const wchar_t *input = argv[3];
@@ -227,19 +249,11 @@ int wmain(int argc, wchar_t **argv)
     }
 
     heif_init(NULL);
-    struct heif_context *ctx = heif_context_alloc();
+    struct heif_context *ctx = open_context(data, size, max_pixels);
     if (!ctx) {
-        return refuse("too_large", "out of memory");
+        return 1;
     }
-    struct heif_security_limits *limits = heif_context_get_security_limits(ctx);
-    limits->max_image_size_pixels = max_pixels;
-    limits->max_total_memory = MAX_TOTAL_MEMORY;
-    limits->max_color_profile_size = MAX_ICC_BYTES;
-
-    struct heif_error err = heif_context_read_from_memory_without_copy(ctx, data, size, NULL);
-    if (err.code != heif_error_Ok) {
-        return refuse_heif(err);
-    }
+    struct heif_error err;
 
     int images = heif_context_get_number_of_top_level_images(ctx);
     int sequence = heif_context_has_sequence(ctx);
@@ -255,6 +269,7 @@ int wmain(int argc, wchar_t **argv)
 
     struct heif_image_handle *handle = NULL;
     struct heif_image *img = NULL;
+    struct heif_image *coded = NULL; /* a sequence frame as coded: its depth and colours */
     int alpha = 0, bits = 8;
     if (images > 0) {
         err = heif_context_get_primary_image_handle(ctx, &handle);
@@ -296,13 +311,37 @@ int wmain(int argc, wchar_t **argv)
         }
         alpha = heif_track_has_alpha_channel(track);
         from_sequence = 1;
-        /* The bit depth is known only once a frame is decoded: ask for 16 bits, then
-           report the range libheif gives. */
-        bits = 16;
-        err = heif_track_decode_next_image(track, &img, heif_colorspace_RGB,
-                                           alpha ? heif_chroma_interleaved_RRGGBBAA_LE
-                                                 : heif_chroma_interleaved_RRGGBB_LE,
-                                           options);
+        /* A frame's depth is known only once it is decoded, and converting it to 16-bit RGB
+           would widen an 8-bit frame and drop its nclx. So the frame is decoded as coded first,
+           then again to RGB at its own depth, from a second context because a track cannot
+           rewind. */
+        err = heif_track_decode_next_image(track, &coded, heif_colorspace_undefined,
+                                           heif_chroma_undefined, options);
+        heif_track_release(track);
+        if (err.code != heif_error_Ok) {
+            return refuse_heif(err);
+        }
+        int luma = heif_image_get_bits_per_pixel_range(coded, heif_channel_Y);
+        if (luma < 0) {
+            luma = heif_image_get_bits_per_pixel_range(coded, heif_channel_R);
+        }
+        if (luma < 8 || luma > 16) {
+            return refuse("unsupported", "the frame has an unexpected bit depth");
+        }
+        bits = luma > 8 ? 16 : 8;
+        struct heif_context *again = open_context(data, size, max_pixels);
+        if (!again) {
+            return 1;
+        }
+        track = heif_context_get_track(again, 0);
+        if (!track) {
+            return refuse("unreadable", "the file has no visual track");
+        }
+        enum heif_chroma chroma = alpha ? (bits > 8 ? heif_chroma_interleaved_RRGGBBAA_LE
+                                                    : heif_chroma_interleaved_RGBA)
+                                        : (bits > 8 ? heif_chroma_interleaved_RRGGBB_LE
+                                                    : heif_chroma_interleaved_RGB);
+        err = heif_track_decode_next_image(track, &img, heif_colorspace_RGB, chroma, options);
         heif_track_release(track);
     } else {
         return refuse("unreadable", "the file has no image");
@@ -332,23 +371,26 @@ int wmain(int argc, wchar_t **argv)
     uint8_t *icc = NULL;
     size_t icc_bytes = 0;
     struct heif_color_profile_nclx *nclx = NULL;
-    enum heif_color_profile_type profile = heif_image_get_color_profile_type(img);
+    /* A sequence frame's description comes from the frame as coded: conversion to RGB does
+       not keep its nclx. */
+    const struct heif_image *described = coded ? coded : img;
+    enum heif_color_profile_type profile = heif_image_get_color_profile_type(described);
     if (profile == heif_color_profile_type_prof || profile == heif_color_profile_type_rICC) {
-        icc_bytes = heif_image_get_raw_color_profile_size(img);
+        icc_bytes = heif_image_get_raw_color_profile_size(described);
         if (icc_bytes > MAX_ICC_BYTES) {
             return refuse("unreadable", "the colour profile is too large");
         }
         icc = malloc(icc_bytes ? icc_bytes : 1);
-        if (!icc || heif_image_get_raw_color_profile(img, icc).code != heif_error_Ok) {
+        if (!icc || heif_image_get_raw_color_profile(described, icc).code != heif_error_Ok) {
             return refuse("unreadable", "the colour profile could not be read");
         }
     }
     /* An image can carry both: the ICC profile describes the pixels, and nclx then only says
        how they were coded. Without a profile, nclx describes the colours. The decoded RGB image
        no longer carries the nclx it was converted with, so it comes from the image's
-       properties; a sequence frame has only its own. */
+       properties, or from the sequence frame as coded. */
     struct heif_error nclx_err = handle ? heif_image_handle_get_nclx_color_profile(handle, &nclx)
-                                        : heif_image_get_nclx_color_profile(img, &nclx);
+                                        : heif_image_get_nclx_color_profile(coded, &nclx);
     if (nclx_err.code != heif_error_Ok) {
         nclx = NULL;
     }
