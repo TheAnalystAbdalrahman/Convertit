@@ -20,6 +20,7 @@ mod duplicates;
 mod engine_locator;
 mod engine_process;
 mod free_space;
+mod heif_decode;
 mod image_convert;
 mod image_metadata;
 mod job_history;
