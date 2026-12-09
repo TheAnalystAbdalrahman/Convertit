@@ -10,7 +10,8 @@
 //! - An ICC profile passes through. Without one, the nclx colour description is turned into an
 //!   equivalent profile, unless it is sRGB or BT.709, which need none.
 //! - HDR is refused: a PQ or HLG transfer, in nclx or in the profile's `cicp` tag.
-//! - What was left out (other images, a gain map, a depth map, animation) becomes a note.
+//! - What was left out (other images, a gain map, animation) becomes a note. Depth maps are
+//!   left out without one, as the decision record says.
 
 // The image job calls this once the helper is pinned and found (the next step of #130); until
 // then only the tests do.
@@ -147,8 +148,9 @@ pub fn build(report: &Report, raw: &[u8]) -> Result<Decoded, ImageError> {
 /// What the converted image leaves out of the file, for the job's note.
 pub fn note(report: &Report) -> Option<String> {
     let mut parts = Vec::new();
+    // True whether the helper decoded the file's still image or, with none, the first frame.
     if report.from_sequence || report.sequence {
-        parts.push("This file is animated: only its first frame was converted.".to_string());
+        parts.push("This file is animated: only one frame of it was converted.".to_string());
     }
     if report.images > 1 {
         parts.push(format!(
@@ -160,9 +162,6 @@ pub fn note(report: &Report) -> Option<String> {
         parts.push(
             "Its HDR gain map was left out, so the result is the standard-range image.".into(),
         );
-    }
-    if report.depth {
-        parts.push("Its depth map was left out.".into());
     }
     (!parts.is_empty()).then(|| parts.join(" "))
 }
@@ -265,7 +264,15 @@ fn transfer(code: u8) -> Option<[f64; 5]> {
         // sRGB; 2 is "unspecified", read as sRGB.
         13 | 2 => [2.4, 1.0 / 1.055, 0.055 / 1.055, 1.0 / 12.92, 0.04045],
         // BT.709, BT.601 and BT.2020: the camera curve, inverted.
-        1 | 6 | 14 | 15 => [1.0 / 0.45, 1.0 / 1.099, 0.099 / 1.099, 1.0 / 4.5, 0.081],
+        1 | 6 | 14 => [1.0 / 0.45, 1.0 / 1.099, 0.099 / 1.099, 1.0 / 4.5, 0.081],
+        // BT.2020 12-bit: the same curve with H.273's more precise constants.
+        15 => [
+            1.0 / 0.45,
+            1.0 / 1.0993,
+            0.0993 / 1.0993,
+            1.0 / 4.5,
+            4.5 * 0.018_053_968_253_968_254,
+        ],
         4 => [2.2, 1.0, 0.0, 0.0, 0.0],
         5 => [2.8, 1.0, 0.0, 0.0, 0.0],
         8 => [1.0, 1.0, 0.0, 0.0, 0.0],
@@ -281,7 +288,7 @@ pub fn icc_from_nclx(nclx: Nclx) -> Result<Option<Vec<u8>>, ImageError> {
     }
     let chromaticities = primaries(nclx.primaries).ok_or(ImageError::UnsupportedFeature)?;
     let curve = transfer(nclx.transfer).ok_or(ImageError::UnsupportedFeature)?;
-    if matches!(nclx.primaries, 1 | 2) && matches!(nclx.transfer, 1 | 2 | 6 | 13 | 14 | 15) {
+    if matches!(nclx.primaries, 1 | 2) && matches!(nclx.transfer, 1 | 2 | 6 | 13 | 14) {
         return Ok(None);
     }
     Ok(Some(matrix_profile(chromaticities, curve)))
@@ -620,6 +627,16 @@ mod tests {
             .unwrap()
             .is_some()
         );
+        // BT.2020's 12-bit curve differs a little from BT.709's, so it gets a profile.
+        assert!(
+            icc_from_nclx(Nclx {
+                primaries: 1,
+                transfer: 15,
+                matrix: 1
+            })
+            .unwrap()
+            .is_some()
+        );
         assert_eq!(
             icc_from_nclx(Nclx {
                 primaries: 22,
@@ -692,11 +709,19 @@ mod tests {
             "This file holds 3 images: only its main image was converted. Its HDR gain map was \
              left out, so the result is the standard-range image."
         );
-        let mut animated = super::tests::report(1, 1, 8, false);
-        animated.sequence = true;
-        assert_eq!(
-            note(&animated).unwrap(),
-            "This file is animated: only its first frame was converted."
-        );
+        // Depth maps are left out without a note.
+        let mut depth = super::tests::report(1, 1, 8, false);
+        depth.depth = true;
+        assert_eq!(note(&depth), None);
+        // A still image beside a sequence, or the first frame of a sequence alone.
+        for from_sequence in [false, true] {
+            let mut animated = super::tests::report(1, 1, 8, false);
+            animated.sequence = true;
+            animated.from_sequence = from_sequence;
+            assert_eq!(
+                note(&animated).unwrap(),
+                "This file is animated: only one frame of it was converted."
+            );
+        }
     }
 }

@@ -114,7 +114,8 @@ pub enum ImageError {
         width: u32,
         height: u32,
     },
-    /// Larger than [`MAX_PIXELS`], refused before its size was read out.
+    /// Over [`MAX_PIXELS`], or over the HEIC and AVIF helper's memory limits, refused before
+    /// its size was read out.
     TooManyPixels,
     /// A HEIC or AVIF image that uses something Convertit cannot read, such as an unknown
     /// colour description.
@@ -151,7 +152,7 @@ impl std::fmt::Display for ImageError {
                 "This image is {width} by {height} pixels; images up to 100 megapixels are supported."
             ),
             Self::TooManyPixels => {
-                f.write_str("This image is larger than the 100 megapixels that are supported.")
+                f.write_str("This image is too large: it has more than 100 megapixels, or needs more memory than Convertit allows.")
             }
             Self::UnsupportedFeature => f.write_str(
                 "This HEIC or AVIF image uses a feature Convertit cannot read, so it cannot be converted.",
