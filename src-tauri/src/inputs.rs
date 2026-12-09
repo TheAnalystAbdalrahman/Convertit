@@ -21,11 +21,15 @@ use std::fs;
 use std::path::{Component, Path, PathBuf};
 
 pub const MEDIA_EXTENSIONS: [&str; 6] = ["mp4", "mov", "mkv", "webm", "m4a", "wav"];
-pub const IMAGE_EXTENSIONS: [&str; 4] = ["jpg", "jpeg", "png", "webp"];
+/// The images Convert reads: those it writes, then HEIC and AVIF (#130).
+pub const IMAGE_EXTENSIONS: [&str; 7] = ["jpg", "jpeg", "png", "webp", "heic", "heif", "avif"];
+/// The images whose metadata can be removed: those Convertit also writes.
+pub const METADATA_EXTENSIONS: [&str; 4] = ["jpg", "jpeg", "png", "webp"];
 pub const PDF_EXTENSIONS: [&str; 1] = ["pdf"];
 /// Everything the tools take: media, images, then PDFs. Each tool says which it can use.
-pub const CONVERT_EXTENSIONS: [&str; 11] = [
-    "mp4", "mov", "mkv", "webm", "m4a", "wav", "jpg", "jpeg", "png", "webp", "pdf",
+pub const CONVERT_EXTENSIONS: [&str; 14] = [
+    "mp4", "mov", "mkv", "webm", "m4a", "wav", "jpg", "jpeg", "png", "webp", "heic", "heif",
+    "avif", "pdf",
 ];
 pub const MAX_OFFERED_ITEMS: usize = 1000;
 pub const TOO_MANY_ITEMS: &str = "You can add up to 1,000 items at a time.";
@@ -46,6 +50,11 @@ pub fn has_media_extension(path: &Path) -> bool {
 /// Case-insensitive check against [`IMAGE_EXTENSIONS`].
 pub fn has_image_extension(path: &Path) -> bool {
     has_extension(path, &IMAGE_EXTENSIONS)
+}
+
+/// Case-insensitive check against [`METADATA_EXTENSIONS`].
+pub fn has_metadata_extension(path: &Path) -> bool {
+    has_extension(path, &METADATA_EXTENSIONS)
 }
 
 /// Case-insensitive check against [`PDF_EXTENSIONS`].
@@ -420,17 +429,22 @@ mod tests {
         assert!(has_image_extension(Path::new("a.JPEG")));
         assert!(has_image_extension(Path::new("a.WebP")));
         assert!(!has_image_extension(Path::new("a.gif")));
+        for name in ["a.HEIC", "a.heif", "a.Avif"] {
+            assert!(has_image_extension(Path::new(name)), "{name}");
+            assert!(!has_metadata_extension(Path::new(name)), "{name}");
+        }
+        assert!(has_metadata_extension(Path::new("a.WebP")));
         assert!(!has_media_extension(Path::new("a.png")));
         assert!(has_pdf_extension(Path::new("a.PDF")));
         assert!(!has_pdf_extension(Path::new("a.pdf.txt")));
         assert!(!has_image_extension(Path::new("a.pdf")));
         for name in [
             "a.mp4", "a.M4A", "a.wav", "a.jpg", "a.Jpeg", "a.PNG", "a.webp", "a.Pdf", "a.MOV",
-            "a.mkv", "a.WebM",
+            "a.mkv", "a.WebM", "a.HEIC", "a.heif", "a.avif",
         ] {
             assert!(has_convert_extension(Path::new(name)), "{name}");
         }
-        for name in ["a.gif", "a.heic", "a.avif", "a.mp3", "a.avi", "png"] {
+        for name in ["a.gif", "a.tiff", "a.mp3", "a.avi", "png"] {
             assert!(!has_convert_extension(Path::new(name)), "{name}");
         }
     }

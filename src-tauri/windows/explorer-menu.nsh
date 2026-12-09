@@ -53,6 +53,9 @@
   !insertmacro CONVERTIT_ADD_VERB jpeg
   !insertmacro CONVERTIT_ADD_VERB png
   !insertmacro CONVERTIT_ADD_VERB webp
+  !insertmacro CONVERTIT_ADD_VERB heic
+  !insertmacro CONVERTIT_ADD_VERB heif
+  !insertmacro CONVERTIT_ADD_VERB avif
   !insertmacro CONVERTIT_ADD_VERB pdf
   !insertmacro CONVERTIT_MENU_CHANGED
 !macroend
@@ -68,6 +71,9 @@
   !insertmacro CONVERTIT_REMOVE_VERB jpeg
   !insertmacro CONVERTIT_REMOVE_VERB png
   !insertmacro CONVERTIT_REMOVE_VERB webp
+  !insertmacro CONVERTIT_REMOVE_VERB heic
+  !insertmacro CONVERTIT_REMOVE_VERB heif
+  !insertmacro CONVERTIT_REMOVE_VERB avif
   !insertmacro CONVERTIT_REMOVE_VERB pdf
   !insertmacro CONVERTIT_MENU_CHANGED
 !macroend

@@ -1,6 +1,6 @@
 # Reading HEIC and AVIF photos
 
-- Status: decided 2026-12-08 by the project owner (section 4). The helper is pinned and installed (step 4 of section 6), and the image job reads HEIC and AVIF files with it (step 5); the app does not offer these files yet (step 6).
+- Status: decided 2026-12-08 by the project owner (section 4). The helper is pinned and installed (step 4 of section 6), and the image job reads HEIC and AVIF files with it (step 5), and Convert and File Explorer's menu offer `.heic`, `.heif` and `.avif` files (step 6).
 - Tracking: #130
 - Scope: how Convertit decodes `.heic`, `.heif` and `.avif` photos on Windows x64, offline, so they can be converted to JPEG, PNG or WebP. This document makes no legal determination.
 

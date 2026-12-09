@@ -891,7 +891,7 @@ export const ar: Catalogue = {
       archives: 'يُحفظ ملف zip بجوار أول عنصر مختار، ويُفك الأرشيف في مجلد جديد بجواره. الأصول لا تُغيَّر أبدًا.',
     },
     dropHint: {
-      convert: 'أفلت هنا ملفات MP4 أو MOV أو MKV أو WebM أو M4A أو WAV، أو صور JPEG أو PNG أو WebP، أو',
+      convert: 'أفلت هنا ملفات MP4 أو MOV أو MKV أو WebM أو M4A أو WAV، أو صور JPEG أو PNG أو WebP أو HEIC أو AVIF، أو',
       compress: 'أفلت هنا ملفات PDF المراد ضغطها، أو',
       merge: 'أفلت هنا ملفات MP4 أو M4A أو WAV أو PDF المراد دمجها، أو',
       split: 'أفلت هنا ملف MP4 أو MOV أو MKV أو WebM أو M4A أو WAV أو PDF المراد تقسيمه، أو',
