@@ -44,6 +44,9 @@
 
 !macro NSIS_HOOK_POSTINSTALL
   !insertmacro CONVERTIT_ADD_VERB mp4
+  !insertmacro CONVERTIT_ADD_VERB mov
+  !insertmacro CONVERTIT_ADD_VERB mkv
+  !insertmacro CONVERTIT_ADD_VERB webm
   !insertmacro CONVERTIT_ADD_VERB m4a
   !insertmacro CONVERTIT_ADD_VERB wav
   !insertmacro CONVERTIT_ADD_VERB jpg
@@ -56,6 +59,9 @@
 
 !macro NSIS_HOOK_POSTUNINSTALL
   !insertmacro CONVERTIT_REMOVE_VERB mp4
+  !insertmacro CONVERTIT_REMOVE_VERB mov
+  !insertmacro CONVERTIT_REMOVE_VERB mkv
+  !insertmacro CONVERTIT_REMOVE_VERB webm
   !insertmacro CONVERTIT_REMOVE_VERB m4a
   !insertmacro CONVERTIT_REMOVE_VERB wav
   !insertmacro CONVERTIT_REMOVE_VERB jpg

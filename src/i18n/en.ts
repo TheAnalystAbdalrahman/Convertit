@@ -871,7 +871,7 @@ export const en = {
         'A zip is saved next to the first chosen item, and an archive is unpacked into a new folder next to it. The originals are never changed.',
     },
     dropHint: {
-      convert: 'Drop MP4, M4A or WAV files, or JPEG, PNG or WebP images, here, or',
+      convert: 'Drop MP4, MOV, MKV, WebM, M4A or WAV files, or JPEG, PNG or WebP images, here, or',
       compress: 'Drop the PDF files to compress here, or',
       merge: 'Drop the MP4, M4A, WAV or PDF files to merge here, or',
       split: 'Drop the MP4, M4A, WAV or PDF file to split here, or',

@@ -20,12 +20,13 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
-pub const MEDIA_EXTENSIONS: [&str; 3] = ["mp4", "m4a", "wav"];
+pub const MEDIA_EXTENSIONS: [&str; 6] = ["mp4", "mov", "mkv", "webm", "m4a", "wav"];
 pub const IMAGE_EXTENSIONS: [&str; 4] = ["jpg", "jpeg", "png", "webp"];
 pub const PDF_EXTENSIONS: [&str; 1] = ["pdf"];
 /// Everything the tools take: media, images, then PDFs. Each tool says which it can use.
-pub const CONVERT_EXTENSIONS: [&str; 8] =
-    ["mp4", "m4a", "wav", "jpg", "jpeg", "png", "webp", "pdf"];
+pub const CONVERT_EXTENSIONS: [&str; 11] = [
+    "mp4", "mov", "mkv", "webm", "m4a", "wav", "jpg", "jpeg", "png", "webp", "pdf",
+];
 pub const MAX_OFFERED_ITEMS: usize = 1000;
 pub const TOO_MANY_ITEMS: &str = "You can add up to 1,000 items at a time.";
 
@@ -424,11 +425,12 @@ mod tests {
         assert!(!has_pdf_extension(Path::new("a.pdf.txt")));
         assert!(!has_image_extension(Path::new("a.pdf")));
         for name in [
-            "a.mp4", "a.M4A", "a.wav", "a.jpg", "a.Jpeg", "a.PNG", "a.webp", "a.Pdf",
+            "a.mp4", "a.M4A", "a.wav", "a.jpg", "a.Jpeg", "a.PNG", "a.webp", "a.Pdf", "a.MOV",
+            "a.mkv", "a.WebM",
         ] {
             assert!(has_convert_extension(Path::new(name)), "{name}");
         }
-        for name in ["a.gif", "a.heic", "a.avif", "a.mp3", "png"] {
+        for name in ["a.gif", "a.heic", "a.avif", "a.mp3", "a.avi", "png"] {
             assert!(!has_convert_extension(Path::new(name)), "{name}");
         }
     }
@@ -441,7 +443,7 @@ mod tests {
 
         let tmp = TempDir::new("unsupported");
         let accepted =
-            classify(&[tmp.file("a.txt"), tmp.file("b.mkv"), tmp.0.clone()]).expect("within limit");
+            classify(&[tmp.file("a.txt"), tmp.file("b.avi"), tmp.0.clone()]).expect("within limit");
         assert!(accepted.paths.is_empty());
         assert_eq!(
             accepted.skipped.summary().as_deref(),
