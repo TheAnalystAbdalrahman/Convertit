@@ -9,8 +9,8 @@
 |---|---|---|
 | Installer | NSIS, `installMode: currentUser` | Installs without administrator rights, into `%LOCALAPPDATA%\Convertit`, the per-user install folder the engine checks were written for. #28 asks for a non-admin user. |
 | WebView2 | Two installers, as docs/planning/01 plans: the standard one embeds Microsoft's bootstrapper (`embedBootstrapper`, 1.8 MB), and the offline one embeds Microsoft's offline installer (`offlineInstaller`) | Windows 11 ships with WebView2, and most Windows 10 PCs have it, so the standard installer installs nothing extra there. The bootstrapper downloads WebView2 only on a PC without it. #28 asks for an offline install with and without WebView2, which needs the offline installer. That installer is 281 MiB today, far more than the 127 MB Tauri's documentation gives, so it would make every download about 297 MiB instead of 13. |
-| Engines | Plain resources, mapped into the folders the app looks in | qpdf goes to `pdf-engine\` next to `convertit.exe` (src-tauri/src/pdf_engine.rs), and FFmpeg to `engine\` (src-tauri/src/engine_locator.rs). Sidecars (`externalBin`) would rename the executables and part them from their DLLs, which the app's checks refuse. |
-| Visual C++ runtime | Not bundled for the app | `convertit.exe` links the runtime statically (Tauri's default) and needs only the Universal CRT that ships with Windows 10 and 11. qpdf brings its own three runtime DLLs in `pdf-engine\`. FFmpeg is linked statically and needs no DLLs. |
+| Engines | Plain resources, mapped into the folders the app looks in | qpdf goes to `pdf-engine\` next to `convertit.exe` (src-tauri/src/pdf_engine.rs), FFmpeg to `engine\` (src-tauri/src/engine_locator.rs), and the HEIC and AVIF helper to `heif-engine\` (#130). Sidecars (`externalBin`) would rename the executables and part them from their DLLs, which the app's checks refuse. |
+| Visual C++ runtime | Not bundled for the app | `convertit.exe` links the runtime statically (Tauri's default) and needs only the Universal CRT that ships with Windows 10 and 11. qpdf brings its own three runtime DLLs in `pdf-engine\`. FFmpeg and the HEIC and AVIF helper are linked statically and need no DLLs. |
 | Licences | Convertit's `LICENSE` as `LICENSE.txt`, and `THIRD-PARTY-NOTICES.txt` | docs/licensing.md section 5. `scripts/third_party_notices.py` writes the notices file. |
 | Signing | None yet | Signing is part of the 1.0 release (#34). Windows SmartScreen warns about an unsigned installer. |
 | Updates | None | Convertit makes no network requests. |
@@ -24,13 +24,13 @@ The installer settings live in `src-tauri/tauri.installer.conf.json`, and the of
 From the repository root, in PowerShell:
 
 ```powershell
-py -3 -I scripts/fetch_engines.py pdf media
+py -3 -I scripts/fetch_engines.py pdf media heif
 py -3 -I scripts/third_party_notices.py
-npm run installer            # standard: 13.3 MiB with qpdf and FFmpeg
+npm run installer            # standard: 13.3 MiB with qpdf and FFmpeg, before the HEIC and AVIF helper (2.8 MB zipped)
 npm run installer:offline    # offline WebView2: about 297 MiB (290 MiB before FFmpeg)
 ```
 
-`fetch_engines.py` puts the verified qpdf in `src-tauri\engines\pdf-engine` and FFmpeg in `src-tauri\engines\engine` (Git ignores both), and refuses to replace an existing folder. Delete that folder first to fetch it again. The notices script writes `src-tauri\generated\THIRD-PARTY-NOTICES.txt` (also ignored by Git); run it again after a dependency changes. The build stops if an engine folder or the notices file is missing. Both are written to `src-tauri\target\release\bundle\nsis\Convertit_<version>_x64-setup.exe`, so move the first one away before building the other. The first build downloads NSIS, Tauri's NSIS plugin and the WebView2 installer it embeds; Tauri checks the hashes of the first two.
+`fetch_engines.py` puts the verified qpdf in `src-tauri\engines\pdf-engine`, FFmpeg in `src-tauri\engines\engine` and the HEIC and AVIF helper in `src-tauri\engines\heif-engine` (Git ignores all three), and refuses to replace an existing folder. Delete that folder first to fetch it again. The notices script writes `src-tauri\generated\THIRD-PARTY-NOTICES.txt` (also ignored by Git); run it again after a dependency changes. The build stops if an engine folder or the notices file is missing. Both are written to `src-tauri\target\release\bundle\nsis\Convertit_<version>_x64-setup.exe`, so move the first one away before building the other. The first build downloads NSIS, Tauri's NSIS plugin and the WebView2 installer it embeds; Tauri checks the hashes of the first two.
 
 The app checks every engine file's size and SHA-256 against its lock before first use. A wrong or damaged file in the build is reported by the installed app as a damaged engine, not used.
 
@@ -47,17 +47,19 @@ As installed on 2026-12-07 by the standard installer, run with `/S` for a silent
     qpdf.exe  qpdf30.dll  msvcp140.dll  vcruntime140.dll  vcruntime140_1.dll
   engine\
     ffmpeg.exe  ffprobe.exe
+  heif-engine\
+    convertit-heif.exe
   uninstall.exe
 ```
 
-The installed app opened its window, and each qpdf file's SHA-256 matched the lock. `engine\` was added later with FFmpeg; CI's install check below confirms it. `uninstall.exe /S` removed the folder and the uninstall entry under `HKCU`. The uninstaller's "Delete the application data" box, or `/DELETEAPPDATA` in a silent uninstall, also removes `%APPDATA%\app.convertit.desktop` and `%LOCALAPPDATA%\app.convertit.desktop`: Convertit's own data, such as Recent conversions and the rename journal. Without it, that data is kept for a later install.
+The installed app opened its window, and each qpdf file's SHA-256 matched the lock. `engine\` was added later with FFmpeg, and `heif-engine\` with the HEIC and AVIF helper; CI's install check below confirms both. `uninstall.exe /S` removed the folder and the uninstall entry under `HKCU`. The uninstaller's "Delete the application data" box, or `/DELETEAPPDATA` in a silent uninstall, also removes `%APPDATA%\app.convertit.desktop` and `%LOCALAPPDATA%\app.convertit.desktop`: Convertit's own data, such as Recent conversions and the rename journal. Without it, that data is kept for a later install.
 
 ## Checked in CI
 
-Every pull request and push to main builds the standard installer in `.github/workflows/windows.yml`, from fresh, verified qpdf and FFmpeg fetches and freshly written notices. The workflow then:
+Every pull request and push to main builds the standard installer in `.github/workflows/windows.yml`, from fresh, verified qpdf, FFmpeg and HEIC and AVIF helper fetches and freshly written notices. The workflow then:
 
 1. plants values another app could keep in the menu's registry keys, with `scripts/check_explorer_menu.py --plant`: a default value that is a number, a default string longer than NSIS reads, and a named binary value. It refuses if any is there already, and runs only on a GitHub-hosted runner (`GITHUB_ACTIONS` and `RUNNER_ENVIRONMENT=github-hosted`): a fresh machine for one job, where nothing else writes those keys, so removing the values later cannot race another app. It records each value and each key it creates under `HKCU\Software\ConvertitMenuCheck` before writing it, so the record covers what was written even if a write fails or the run stops. It then installs silently with `/S /D=<folder>`;
-2. runs `scripts/check_install.py` on that folder. It checks that `convertit.exe` and `uninstall.exe` are there, `LICENSE.txt` and `THIRD-PARTY-NOTICES.txt` match the repository's, and `pdf-engine` and `engine` hold exactly the pinned qpdf and FFmpeg files with their sizes and SHA-256s. It then runs the installed engines: qpdf must report the pinned version and count the pages of a small PDF the script writes, and FFmpeg must report its version and make two seconds of tone into a stereo MP3 that the installed FFprobe reads back;
+2. runs `scripts/check_install.py` on that folder. It checks that `convertit.exe` and `uninstall.exe` are there, `LICENSE.txt` and `THIRD-PARTY-NOTICES.txt` match the repository's, and `pdf-engine`, `engine` and `heif-engine` hold exactly the pinned qpdf, FFmpeg and helper files with their sizes and SHA-256s. It then runs the installed engines: qpdf must report the pinned version and count the pages of a small PDF the script writes, FFmpeg must report its version and make two seconds of tone into a stereo MP3 that the installed FFprobe reads back, and the helper must report the pinned libheif version and decode a mirrored, rotated HEIC fixture into a file with a non-ASCII name;
 3. runs `scripts/check_explorer_menu.py --present` on that folder: every file type has the menu entry, and its command starts the installed `convertit.exe`;
 4. uninstalls silently, from a copy of the uninstaller run with `_?=` so the step waits for the whole uninstall, checks that the folder is gone, then runs `scripts/check_explorer_menu.py --absent --planted`: no menu entry is left, and every planted value, with the key that holds it, is kept as it was. The planted values are then removed. If any step fails, a last step runs `scripts/check_explorer_menu.py --unplant`. Both remove only what was recorded, and only a value still as it was written; a value changed since is left and reported;
 5. uploads the installer and its `SHA256SUMS.txt` as the run's `convertit-installer-<commit>` artifact, kept for 14 days. These are unsigned test builds, not releases.

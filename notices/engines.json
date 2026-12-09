@@ -82,6 +82,51 @@
           "source": "The copyright file of Ubuntu 24.04's gcc-mingw-w64-base package, with the GCC Runtime Library Exception that lets libgcc be linked into programs under other licences; an asset of the engine-ffmpeg-9.1-2 release, which also holds the complete corresponding source."
         }
       ]
+    },
+    {
+      "name": "HEIC and AVIF helper",
+      "lock": "scripts/dev-heif-engine-lock.json",
+      "folder": "heif-engine",
+      "version": "libheif 1.23.7 (Convertit build 2)",
+      "archive_sha256": "e044c93a430d0f63b71ece0130e5dd07f7f4c1203fdd9f48ee7c2594798ce6a5",
+      "components": [
+        {
+          "name": "libheif 1.23.7",
+          "licence": "LGPL-3.0-or-later",
+          "binaries": ["convertit-heif.exe"],
+          "files": ["libheif-COPYING.txt"],
+          "source": "COPYING from libheif-1.23.7.tar.gz, which holds the LGPL-3.0 text followed by the GPL-3.0 text it builds on; an asset of the engine-heif-1.23.7-2 release, which also holds the complete corresponding source. libheif is linked statically into the helper, without plugin loading."
+        },
+        {
+          "name": "dav1d 1.5.5",
+          "licence": "BSD-2-Clause",
+          "binaries": ["convertit-heif.exe"],
+          "files": ["dav1d-COPYING.txt"],
+          "source": "COPYING from dav1d-1.5.5.tar.xz, an asset of the engine-heif-1.23.7-2 release. dav1d is linked statically to decode AV1 (AVIF)."
+        },
+        {
+          "name": "FFmpeg 9.1 (libavcodec and libavutil, HEVC decoder only)",
+          "licence": "LGPL-2.1-or-later",
+          "binaries": ["convertit-heif.exe"],
+          "files": ["ffmpeg-COPYING.LGPLv2.1.txt", "heif-ffmpeg-NOTICES.txt"],
+          "statement": "This software is based in part on the work of the Independent JPEG Group.",
+          "source": "COPYING.LGPLv2.1 from ffmpeg-9.1.tar.xz, and FFmpeg-NOTICES.txt, which scripts/ffmpeg_notices.py wrote for this build from the headers of the compiled files under other terms (IJG, ISC, BSD-style). Both are assets of the engine-heif-1.23.7-2 release, which also holds the complete corresponding source. The HEVC decoder's DCT code is derived from the IJG's, hence the statement."
+        },
+        {
+          "name": "mingw-w64 runtime (Ubuntu 24.04 mingw-w64-common)",
+          "licence": "ZPL-2.1 and other permissive licences (see the text)",
+          "binaries": ["convertit-heif.exe"],
+          "files": ["mingw-w64-copyright.txt"],
+          "source": "The copyright file of Ubuntu 24.04's mingw-w64-common package, which covers the C runtime and winpthreads linked statically into the helper; an asset of the engine-heif-1.23.7-2 release."
+        },
+        {
+          "name": "libgcc and libstdc++ (Ubuntu 24.04 gcc-mingw-w64)",
+          "licence": "GPL-3.0-or-later WITH GCC-exception-3.1",
+          "binaries": ["convertit-heif.exe"],
+          "files": ["gcc-mingw-w64-copyright.txt"],
+          "source": "The copyright file of Ubuntu 24.04's gcc-mingw-w64-base package, with the GCC Runtime Library Exception that lets libgcc and libstdc++ be linked into programs under other licences; an asset of the engine-heif-1.23.7-2 release."
+        }
+      ]
     }
   ]
 }

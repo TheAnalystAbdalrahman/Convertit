@@ -98,6 +98,10 @@ class AssetUrlTests(unittest.TestCase):
         self.assertTrue(asset.startswith("convertit-ffmpeg-"))
         self.assertTrue(url.startswith("https://github.com/TheAnalystAbdalrahman/Convertit/releases/download/engine-ffmpeg-"))
         self.assertTrue(url.endswith("/" + asset))
+        url, asset = fetch_engines.asset_url(fetch_engines.ENGINES["heif"][0])
+        self.assertTrue(asset.startswith("convertit-heif-"))
+        self.assertTrue(url.startswith("https://github.com/TheAnalystAbdalrahman/Convertit/releases/download/engine-heif-"))
+        self.assertTrue(url.endswith("/" + asset))
 
     def test_only_a_github_release_page_for_the_pinned_tag(self):
         with tempfile.TemporaryDirectory() as folder:

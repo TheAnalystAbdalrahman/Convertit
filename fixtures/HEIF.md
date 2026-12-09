@@ -42,3 +42,30 @@ python make_heif_fixtures.py
 The output is not byte-for-byte reproducible across encoder versions. Check the result with an
 independent reader before committing it, for example ImageMagick with libheif: the sizes and
 quadrant colours above must hold.
+
+## The pinned helper
+
+These fixtures test Convertit's HEIC and AVIF helper, `convertit-heif.exe`, which
+`.github/workflows/heif-engine.yml` builds from source and publishes.
+
+- Release: <https://github.com/TheAnalystAbdalrahman/Convertit/releases/tag/engine-heif-1.23.7-2>
+- Asset: `convertit-heif-1.23.7-2-win64.zip`
+- Archive: 2,837,450 bytes (~2.8 MB), SHA256 `e044c93a430d0f63b71ece0130e5dd07f7f4c1203fdd9f48ee7c2594798ce6a5`
+- Version: libheif 1.23.7 with dav1d 1.5.5 and FFmpeg 9.1's HEVC decoder, Convertit build 2,
+  which adds `FFmpeg-NOTICES.txt` (#231)
+- Prepared output: `convertit-heif.exe` from `<asset name without .zip>/bin/`, 7,363,584 bytes
+  (~7.0 MiB)
+
+`scripts/dev-heif-engine-lock.json` holds its size and SHA256, and the scripts trust only that
+lock. The release also holds `BUILD-INFO.txt`, with the configure options and toolchain, the
+licence texts, and the complete corresponding source.
+
+To fetch it and run it on every fixture, from the repository root:
+
+```powershell
+python -I scripts/fetch_engines.py heif --out "$env:TEMP\convertit-engines"
+python -I scripts/check_heif_helper.py "$env:TEMP\convertit-engines\heif-engine\convertit-heif.exe" fixtures/heif
+```
+
+It refuses to replace an existing `heif-engine` folder there. Set `CONVERTIT_HEIF_ENGINE_DIR` to the
+`heif-engine` folder for the tests that run the pinned helper.

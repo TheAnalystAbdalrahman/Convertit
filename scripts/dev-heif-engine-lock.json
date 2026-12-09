@@ -1,0 +1,17 @@
+{
+  "purpose": "Convertit's HEIC and AVIF helper, built from source by .github/workflows/heif-engine.yml (docs/architecture/heif-avif-decoding.md, issue #130)",
+  "source": {
+    "release": "https://github.com/TheAnalystAbdalrahman/Convertit/releases/tag/engine-heif-1.23.7-2",
+    "tag": "engine-heif-1.23.7-2",
+    "asset": "convertit-heif-1.23.7-2-win64.zip"
+  },
+  "archive": {
+    "bytes": 2837450,
+    "sha256": "e044c93a430d0f63b71ece0130e5dd07f7f4c1203fdd9f48ee7c2594798ce6a5"
+  },
+  "version": "libheif 1.23.7 (Convertit build 2)",
+  "total_file_bytes": 7363584,
+  "files": [
+    {"name": "convertit-heif.exe", "bytes": 7363584, "sha256": "898afa01325338d61a5d702b79f887d3e627a369411e239c6ab716d5d48d5e60"}
+  ]
+}
