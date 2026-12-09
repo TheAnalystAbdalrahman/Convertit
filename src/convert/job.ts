@@ -10,8 +10,19 @@ export interface ImagePreset {
   quality: ImageQuality;
 }
 
-/** What a conversion makes: an audio preset's name, or an image format and quality. */
-export type Preset = AudioPreset | ImagePreset;
+export type VideoQuality = 'balanced' | 'smaller';
+/** The largest picture a video conversion makes, by its shorter side. */
+export type SizeCap = '1080p' | '720p' | '480p';
+
+/** A video converted to MP4 (H.264 and AAC); without `maxSize` the picture keeps its size. */
+export interface VideoPreset {
+  video: VideoQuality;
+  maxSize?: SizeCap;
+}
+
+/** What a conversion makes: an audio preset's name, an image format and quality, or a
+ * video conversion. */
+export type Preset = AudioPreset | ImagePreset | VideoPreset;
 
 /** A part of a file, in milliseconds from its start. */
 export interface CutPart {
@@ -97,12 +108,18 @@ export function clock(ms: number): string {
 }
 
 export function isImagePreset(preset: Preset): preset is ImagePreset {
-  return typeof preset === 'object';
+  return typeof preset === 'object' && 'format' in preset;
+}
+
+export function isVideoPreset(preset: JobPreset): preset is VideoPreset {
+  return typeof preset === 'object' && 'video' in preset;
 }
 
 const AUDIO_PRESETS = ['mp3', 'original', 'mp3Small', 'm4aSmall', 'wav', 'flac'] as const satisfies AudioPreset[];
 const IMAGE_FORMATS = ['jpeg', 'png', 'webp'] as const satisfies ImageFormat[];
 const QUALITIES = ['high', 'balanced', 'small'] as const satisfies ImageQuality[];
+const VIDEO_QUALITIES = ['balanced', 'smaller'] as const satisfies VideoQuality[];
+const SIZE_CAPS = ['1080p', '720p', '480p'] as const satisfies SizeCap[];
 
 /** The audio presets Convert offers, in order. */
 export function presets(t: Translate): { value: AudioPreset; label: string; hint: string }[] {
@@ -123,6 +140,20 @@ export function qualities(t: Translate): { value: ImageQuality; label: string; h
     label: t(`preset.quality.${value}.label`),
     hint: t(`preset.quality.${value}.hint`),
   }));
+}
+
+/** The video presets Convert offers, in order. */
+export function videoPresets(t: Translate): { value: VideoQuality; label: string; hint: string }[] {
+  return VIDEO_QUALITIES.map((value) => ({
+    value,
+    label: t(`preset.video.${value}.label`),
+    hint: t(`preset.video.${value}.hint`),
+  }));
+}
+
+/** The largest-picture choices, after keeping the original size. */
+export function sizeCaps(): SizeCap[] {
+  return [...SIZE_CAPS];
 }
 
 const isAudioPreset = (preset: string): preset is (typeof AUDIO_PRESETS)[number] =>
@@ -158,6 +189,12 @@ export function presetLabel(preset: JobPreset, t: Translate): string {
     return cut === 'fast'
       ? t('preset.splitFast', times)
       : t('preset.splitAccurate', { ...times, preset: presetLabel(cut.accurate, t) });
+  }
+  if (isVideoPreset(preset)) {
+    const label = (VIDEO_QUALITIES as readonly string[]).includes(preset.video)
+      ? t(`preset.video.${preset.video}.label`)
+      : `MP4, ${preset.video}`;
+    return preset.maxSize ? t('preset.videoUpTo', { preset: label, size: preset.maxSize }) : label;
   }
   if (preset === 'm4aCopy') return t('preset.m4aCopy');
   if (!isImagePreset(preset)) return isAudioPreset(preset) ? t(`preset.audio.${preset}.label`) : preset;
@@ -207,6 +244,7 @@ export function blocker(detail: FileDetail | undefined, preset: Preset, track: n
   }
   if ('pdf' in detail) return { key: 'job.isPdf' };
   if (isImagePreset(preset)) return { key: 'job.notImage' };
+  if (isVideoPreset(preset)) return detail.summary.hasVideo ? null : { key: 'job.noVideo' };
   const tracks = detail.summary.audio;
   if (tracks.length === 0) return { key: 'job.noAudio' };
   const chosen = tracks.find((item) => item.index === track) ?? tracks[0];

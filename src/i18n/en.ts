@@ -51,6 +51,11 @@ export const en = {
         hint: 'Lossless up to 24-bit audio; deeper audio is kept at 24 bits. Larger than MP3 or M4A.',
       },
     },
+    video: {
+      balanced: { label: 'MP4, balanced', hint: 'H.264 video and AAC audio. Smaller, with little visible loss.' },
+      smaller: { label: 'MP4, smaller file', hint: 'For sharing. Fine detail may soften.' },
+    },
+    videoUpTo: '{preset}, up to {size}',
     /** No longer offered, but older jobs in the history used it. */
     m4aCopy: 'M4A, original quality',
     imageHint: {
@@ -82,8 +87,9 @@ export const en = {
     notRead: 'Wait until this file has been read.',
     isImage: 'This is an image. Choose JPEG, PNG or WebP.',
     isPdf: 'This is a PDF. Convert works with audio, video and image files.',
-    notImage: 'This is not an image. Choose an audio format.',
+    notImage: 'This is not an image. Choose an audio or video format.',
     noAudio: 'This file has no audio track to convert.',
+    noVideo: 'This file has no video. Choose an audio format.',
     notAac: 'This track is {codec}, not AAC, so it cannot be copied. Choose MP3 instead.',
     unknownCodec: 'an unknown format',
     saved: 'Saved {name} next to the original.',
@@ -136,7 +142,10 @@ export const en = {
     trackFor: 'Audio track for',
     format: 'Format',
     audio: 'Audio',
+    video: 'Video',
     image: 'Image',
+    maxSize: 'Largest picture',
+    maxSizeOriginal: 'Same as the original',
     quality: 'Quality',
     qualityOption: '{label}: {hint}',
     pngLossless: 'Lossless.',

@@ -37,6 +37,21 @@ test('blockers explain why a file cannot be converted yet', () => {
   assert.strictEqual(block(file([{ index: 1, codec: 'aac' }]), 'm4aCopy', 9), null);
 });
 
+test('videos take the video presets, which name no track', () => {
+  const balanced = { video: 'balanced' } as const;
+  const capped = { video: 'smaller', maxSize: '720p' } as const;
+  assert.strictEqual(block(file([{ index: 1, codec: 'aac' }]), balanced, null), null);
+  assert.strictEqual(block(file([]), capped, null), null, 'a silent video converts');
+  const song: FileDetail = {
+    summary: { container: 'mp3', durationSeconds: 60, hasVideo: false, audio: [] },
+  };
+  assert.strictEqual(block(song, balanced, null), 'This file has no video. Choose an audio format.');
+  const picture: FileDetail = { image: { format: 'png', width: 4, height: 3 } };
+  assert.strictEqual(block(picture, balanced, null), 'This is an image. Choose JPEG, PNG or WebP.');
+  assert.strictEqual(presetLabel(balanced, t), 'MP4, balanced');
+  assert.strictEqual(presetLabel(capped, t), 'MP4, smaller file, up to 720p');
+});
+
 test('events move a job from start to one ending', () => {
   let state: JobState = { stage: 'starting', name: 'a.mp4', fraction: null };
   assert.strictEqual(runningText(state, t), 'Reading a.mp4…');
@@ -129,7 +144,7 @@ test('images take image formats, and media files take audio formats', () => {
   assert.strictEqual(block(picture, 'mp3', null), 'This is an image. Choose JPEG, PNG or WebP.');
   assert.strictEqual(
     block(file([{ index: 1, codec: 'aac' }]), webp, 1),
-    'This is not an image. Choose an audio format.',
+    'This is not an image. Choose an audio or video format.',
   );
   assert.strictEqual(block(undefined, webp, null), 'Wait until this file has been read.');
   assert.strictEqual(block({ error: 'Damaged.' }, webp, null), 'Damaged.');

@@ -412,7 +412,7 @@ test('images convert with an image format and quality, and other files are skipp
   choose(quality, 'small');
   const rows = () => [...container.querySelectorAll('.virtual-list li')].map((row) => row.textContent);
   assert.deepEqual(rows(), [
-    'clip.mp4Skipped: This is not an image. Choose an audio format.',
+    'clip.mp4Skipped: This is not an image. Choose an audio or video format.',
     'photo.pngWill be converted',
     'logo.pngWill be converted',
   ]);
@@ -425,6 +425,31 @@ test('images convert with an image format and quality, and other files are skipp
   ]);
   item({ kind: 'finished', name: 'photo.webp', larger: true }, 0);
   assert.include(rows()[1], 'Saved photo.webp next to the original. It is larger than the original.');
+});
+
+test('videos convert to MP4 with an optional largest picture, keeping every audio track', async () => {
+  answer({ start_batch: () => 5 });
+  const song: FileDetail = { summary: { ...oneTrack.summary, hasVideo: false } };
+  act(() =>
+    root.render(<ConvertPanel desktop generation={3} names={['clip.mp4', 'song.mp3']} details={[twoTracks, song]} />),
+  );
+  const labels = () => [...container.querySelectorAll('label > span')].map((item) => item.textContent);
+  assert.notInclude(labels(), 'Largest picture');
+  act(() => container.querySelector<HTMLInputElement>('input[value="video-smaller"]')!.click());
+  // Tracks are for audio only; the largest picture is for video only.
+  assert.notInclude(labels(), 'Audio track for');
+  assert.include(labels(), 'Largest picture');
+  const size = [...container.querySelectorAll('select')].find((select) => select.textContent?.includes('720p'))!;
+  assert.strictEqual(size.value, 'original');
+  choose(size, '720p');
+  assert.include(container.textContent, '1 of 2 files will be converted');
+  await act(async () => button('Convert')!.click());
+  const [, args] = callOf('start_batch')!;
+  assert.deepEqual(args.preset, { video: 'smaller', maxSize: '720p' });
+  assert.deepEqual(args.items, [{ index: 0, track: null }]);
+  item({ kind: 'finished', name: 'clip (1).mp4', note: 'Not carried over: 1 subtitle track (SUBRIP).' });
+  const rows = () => [...container.querySelectorAll('.virtual-list li')].map((row) => row.textContent);
+  assert.include(rows()[0], 'Saved clip (1).mp4 next to the original. Not carried over: 1 subtitle track (SUBRIP).');
 });
 
 test('PNG qualities say they stay lossless', () => {
