@@ -106,9 +106,9 @@
           "name": "FreeType 2.15.0",
           "licence": "FTL AND MIT",
           "binaries": ["ffmpeg.exe", "ffprobe.exe"],
-          "files": ["freetype-FTL.txt", "freetype-LICENSE.txt", "freetype-bdf-README.txt", "freetype-pcf-README.txt"],
+          "files": ["freetype-FTL.txt", "freetype-LICENSE.txt", "freetype-bdf-README.txt", "freetype-pcf-README.txt", "freetype-fthash-NOTICE.txt"],
           "statement": "Portions of this software are copyright © 2026 The FreeType Project (https://freetype.org). All rights reserved.",
-          "source": "docs/FTL.TXT and LICENSE.TXT from freetype-2.15.0.tar.xz, assets of the engine-ffmpeg-9.1-3 release, which also holds the complete corresponding source. FreeType is used under the FreeType License, one of its two licence choices, which asks for the statement; it draws glyphs for libass and is linked statically. The build keeps FreeType's default modules, so it includes the BDF and PCF font drivers and src/base/fthash.c, which LICENSE.TXT puts under the X Window System-style terms in src/bdf/README and src/pcf/README; those two files are copied whole from the same tarball, and the second notice in src/bdf/README is also fthash.c's header."
+          "source": "docs/FTL.TXT and LICENSE.TXT from freetype-2.15.0.tar.xz, assets of the engine-ffmpeg-9.1-3 release, which also holds the complete corresponding source. FreeType is used under the FreeType License, one of its two licence choices, which asks for the statement; it draws glyphs for libass and is linked statically. The build keeps FreeType's default modules, so it includes the BDF and PCF font drivers and src/base/fthash.c, which LICENSE.TXT puts under the X Window System-style terms in src/bdf/README and src/pcf/README; those two files are copied whole from the same tarball, and freetype-fthash-NOTICE.txt holds the notice at the top of fthash.c and fthash.h, whose copyright lines differ from the READMEs'."
         }
       ]
     },
