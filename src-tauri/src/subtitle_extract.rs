@@ -446,49 +446,73 @@ pub fn check_cues(plan: &ExtractPlan, source: &[Cue], saved: &[Cue]) -> Result<(
         (None, None) => true,
         _ => false,
     };
-    // A cue without a start sorts first; a saved cue can only match a source cue whose
-    // start is within the tolerance, so only that window of the sorted list is searched.
-    // Both sides are taken in time order, and each source cue takes the closest unused
-    // match, so cues that could stand in for each other still pair one to one.
+    // A saved cue can stand for a source cue when its start and duration are close and,
+    // for a copy, its bytes are the same. Several can stand for one another, such as a
+    // line repeated in ASS, whose rounding moves each by a different amount, so the cues
+    // are paired by a maximum matching (augmenting paths), which finds a pairing whenever
+    // one exists. Saved cues are sorted by start, and only those within the tolerance of a
+    // source cue's start are candidates; a cue without a start sorts first.
     let start = |cue: &Cue| cue.start_ms.unwrap_or(i64::MIN);
-    let distance = |a: Option<i64>, b: Option<i64>| match (a, b) {
-        (Some(a), Some(b)) => a.abs_diff(b),
-        _ => 0,
-    };
-    expected.sort_by_key(|cue| (start(cue), cue.duration_ms));
-    let mut found: Vec<(&Cue, bool)> = saved.iter().map(|cue| (cue, false)).collect();
-    found.sort_by_key(|(cue, _)| (start(cue), cue.duration_ms));
-    for want in expected {
-        let from = found.partition_point(|(cue, _)| {
-            start(cue) < start(want).saturating_sub(TIME_TOLERANCE_MS as i64)
-        });
-        let pair = found[from..]
-            .iter_mut()
-            .take_while(|(cue, _)| {
-                start(cue) <= start(want).saturating_add(TIME_TOLERANCE_MS as i64)
-            })
-            .filter(|(got, used)| {
-                !*used
-                    && close(want.start_ms, got.start_ms)
-                    && close(want.duration_ms, got.duration_ms)
-                    && (plan.converted || want.hash == got.hash)
-            })
-            .min_by_key(|(got, _)| {
-                (
-                    distance(want.start_ms, got.start_ms),
-                    distance(want.duration_ms, got.duration_ms),
-                )
+    let mut found: Vec<&Cue> = saved.iter().collect();
+    found.sort_by_key(|cue| start(cue));
+    expected.sort_by_key(|cue| start(cue));
+    let candidates: Vec<Vec<usize>> = expected
+        .iter()
+        .map(|want| {
+            let from = found.partition_point(|cue| {
+                start(cue) < start(want).saturating_sub(TIME_TOLERANCE_MS as i64)
             });
-        match pair {
-            Some((_, used)) => *used = true,
-            None => {
-                return Err(CheckError::CueChanged {
-                    start_ms: want.start_ms,
-                });
-            }
+            (from..found.len())
+                .take_while(|&j| {
+                    start(found[j]) <= start(want).saturating_add(TIME_TOLERANCE_MS as i64)
+                })
+                .filter(|&j| {
+                    let got = found[j];
+                    close(want.start_ms, got.start_ms)
+                        && close(want.duration_ms, got.duration_ms)
+                        && (plan.converted || want.hash == got.hash)
+                })
+                .collect()
+        })
+        .collect();
+    // `owner[j]` is the source cue saved cue `j` is paired with; `visited[j]` is the round
+    // that last tried it.
+    let mut owner: Vec<Option<usize>> = vec![None; found.len()];
+    let mut visited: Vec<usize> = vec![usize::MAX; found.len()];
+    for (round, want) in expected.iter().enumerate() {
+        if !augment(round, round, &candidates, &mut owner, &mut visited) {
+            return Err(CheckError::CueChanged {
+                start_ms: want.start_ms,
+            });
         }
     }
     Ok(())
+}
+
+/// Pairs source cue `i` with a saved cue, moving earlier pairs to other candidates when
+/// that frees one (Kuhn's algorithm). `round` marks the saved cues tried in this search.
+fn augment(
+    i: usize,
+    round: usize,
+    candidates: &[Vec<usize>],
+    owner: &mut [Option<usize>],
+    visited: &mut [usize],
+) -> bool {
+    for &j in &candidates[i] {
+        if visited[j] == round {
+            continue;
+        }
+        visited[j] = round;
+        let free = match owner[j] {
+            None => true,
+            Some(other) => augment(other, round, candidates, owner, visited),
+        };
+        if free {
+            owner[j] = Some(i);
+            return true;
+        }
+    }
+    false
 }
 
 /// `ms` as `h:mm:ss.mmm`.
@@ -930,6 +954,25 @@ mod tests {
         assert_eq!(check_cues(&ass, &close_together, &close_together), Ok(()));
         let movtext = plan(TextFormat::Srt, true);
         assert_eq!(check_cues(&movtext, &close_together, &in_order), Ok(()));
+        // A line repeated in ASS: rounding moves each copy by a different amount, and only
+        // one pairing keeps every cue within the tolerance.
+        let repeated = [
+            cue(6, 98, 10, "r"),
+            cue(6, 100, 10, "r"),
+            cue(6, 108, 10, "r"),
+        ];
+        let rounded = [
+            cue(10, 90, 10, "r"),
+            cue(10, 100, 10, "r"),
+            cue(10, 100, 10, "r"),
+        ];
+        assert_eq!(check_cues(&ass, &repeated, &rounded), Ok(()));
+        let too_far = [
+            cue(10, 80, 10, "r"),
+            cue(10, 100, 10, "r"),
+            cue(10, 100, 10, "r"),
+        ];
+        assert!(check_cues(&ass, &repeated, &too_far).is_err());
         // Cues without a time are compared too.
         let untimed = [Cue {
             start_ms: None,
