@@ -232,6 +232,17 @@ fn aac_for(stream: &StreamInfo) -> AudioCodec {
 /// too long to keep; the turn is then unknown, and planning the stored size could stretch
 /// the upright picture, so that is an error.
 fn quarter_turned(stream: &StreamInfo) -> Result<bool, PlanError> {
+    Ok(rotations(stream)?
+        .iter()
+        .any(|degrees| (degrees.abs().round() as i64) % 180 == 90))
+}
+
+/// Whether FFmpeg shows the stream differently from how it is stored: any display matrix
+/// other than the identity, so a half turn and a flip count too. A flip alone is reported
+/// with a rotation of 0, so the matrix itself is read when FFprobe prints it, and the
+/// rotation otherwise. Unknown side data is an error, as for `quarter_turned`.
+pub fn turned(stream: &StreamInfo) -> Result<bool, PlanError> {
+    const IDENTITY: [i64; 9] = [65536, 0, 0, 0, 65536, 0, 0, 0, 1 << 30];
     let side_data = stream
         .details
         .side_data
@@ -243,10 +254,55 @@ fn quarter_turned(stream: &StreamInfo) -> Result<bool, PlanError> {
     let Ok(serde_json::Value::Array(list)) = serde_json::from_str(side_data) else {
         return Err(PlanError::UnknownRotation);
     };
+    for item in &list {
+        // FFprobe prints the matrix as three lines, "00000000: a b c", with an offset first.
+        if let Some(matrix) = item.get("displaymatrix") {
+            let numbers: Option<Vec<i64>> = matrix
+                .as_str()
+                .ok_or(PlanError::UnknownRotation)?
+                .lines()
+                .filter(|line| !line.trim().is_empty())
+                .flat_map(|line| match line.split_once(':') {
+                    Some((_, values)) => {
+                        values.split_whitespace().map(|n| n.parse().ok()).collect()
+                    }
+                    None => vec![None],
+                })
+                .collect();
+            match numbers {
+                Some(numbers) if numbers.len() == 9 => {
+                    if numbers != IDENTITY {
+                        return Ok(true);
+                    }
+                }
+                _ => return Err(PlanError::UnknownRotation),
+            }
+        } else if let Some(degrees) = item.get("rotation").and_then(serde_json::Value::as_f64)
+            && (degrees.abs().round() as i64) % 360 != 0
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// The turns, in degrees, that the stream's display matrices record.
+fn rotations(stream: &StreamInfo) -> Result<Vec<f64>, PlanError> {
+    let side_data = stream
+        .details
+        .side_data
+        .as_deref()
+        .ok_or(PlanError::UnknownRotation)?;
+    if side_data.is_empty() {
+        return Ok(Vec::new());
+    }
+    let Ok(serde_json::Value::Array(list)) = serde_json::from_str(side_data) else {
+        return Err(PlanError::UnknownRotation);
+    };
     Ok(list
         .iter()
         .filter_map(|item| item.get("rotation")?.as_f64())
-        .any(|degrees| (degrees.abs().round() as i64) % 180 == 90))
+        .collect())
 }
 
 /// The output size for an upright `width` × `height` picture: never larger, scaled down so
@@ -315,6 +371,30 @@ pub fn ffmpeg_args(
     input: &Path,
     output: &Path,
 ) -> Result<Vec<OsString>, PlanError> {
+    ffmpeg_args_with(plan, input, output, &Picture::Scaled)
+}
+
+/// What is done to the picture besides scaling it to the plan's size.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Picture {
+    Scaled,
+    /// Filters applied after scaling, such as `subtitles=...`, already escaped for the
+    /// filter graph.
+    ScaledThen(String),
+    /// Subtitle stream `subtitles` of the input, a picture track, laid over the picture at
+    /// the stored size before scaling.
+    Overlaid {
+        subtitles: u32,
+    },
+}
+
+/// `ffmpeg_args`, with `picture` saying what else is done to the picture.
+pub fn ffmpeg_args_with(
+    plan: &VideoPlan,
+    input: &Path,
+    output: &Path,
+    picture: &Picture,
+) -> Result<Vec<OsString>, PlanError> {
     if !input.is_absolute() || !output.is_absolute() {
         return Err(PlanError::RelativePath);
     }
@@ -335,15 +415,36 @@ pub fn ffmpeg_args(
     .collect();
     args.push(prefixed(input));
     let mut push = |values: &[&str]| args.extend(values.iter().map(OsString::from));
-    push(&["-map", &format!("0:{}", plan.video)]);
+    let scale = format!("scale={}:{}", plan.width, plan.height);
+    let video_filter = match picture {
+        Picture::Scaled => Some(scale),
+        Picture::ScaledThen(filters) => Some(format!("{scale},{filters}")),
+        // The video keeps going after the last picture (`pass`), so the output is as long
+        // as the video.
+        Picture::Overlaid { subtitles } => {
+            push(&[
+                "-filter_complex",
+                &format!(
+                    "[0:{}][0:{subtitles}]overlay=eof_action=pass,{scale}[video]",
+                    plan.video
+                ),
+            ]);
+            None
+        }
+    };
+    match video_filter {
+        Some(_) => push(&["-map", &format!("0:{}", plan.video)]),
+        None => push(&["-map", "[video]"]),
+    }
     for audio in &plan.audio {
         push(&["-map", &format!("0:{}", audio.index)]);
     }
     // MP4 would hold chapters as an extra text track, which the plan does not have.
     push(&["-map_chapters", "-1"]);
+    if let Some(filter) = &video_filter {
+        push(&["-vf", filter]);
+    }
     push(&[
-        "-vf",
-        &format!("scale={}:{}", plan.width, plan.height),
         // Variable frame rate stays variable: no frame is repeated or dropped.
         "-fps_mode",
         "passthrough",
