@@ -232,13 +232,29 @@ fn aac_for(stream: &StreamInfo) -> AudioCodec {
 /// too long to keep; the turn is then unknown, and planning the stored size could stretch
 /// the upright picture, so that is an error.
 fn quarter_turned(stream: &StreamInfo) -> Result<bool, PlanError> {
+    Ok(rotations(stream)?
+        .iter()
+        .any(|degrees| (degrees.abs().round() as i64) % 180 == 90))
+}
+
+/// Whether the stream's display matrix turns it at all, a half turn included, so FFmpeg
+/// shows it differently from how it is stored. Unknown side data is an error, as for
+/// `quarter_turned`.
+pub fn turned(stream: &StreamInfo) -> Result<bool, PlanError> {
+    Ok(rotations(stream)?
+        .iter()
+        .any(|degrees| (degrees.abs().round() as i64) % 360 != 0))
+}
+
+/// The turns, in degrees, that the stream's display matrices record.
+fn rotations(stream: &StreamInfo) -> Result<Vec<f64>, PlanError> {
     let side_data = stream
         .details
         .side_data
         .as_deref()
         .ok_or(PlanError::UnknownRotation)?;
     if side_data.is_empty() {
-        return Ok(false);
+        return Ok(Vec::new());
     }
     let Ok(serde_json::Value::Array(list)) = serde_json::from_str(side_data) else {
         return Err(PlanError::UnknownRotation);
@@ -246,7 +262,7 @@ fn quarter_turned(stream: &StreamInfo) -> Result<bool, PlanError> {
     Ok(list
         .iter()
         .filter_map(|item| item.get("rotation")?.as_f64())
-        .any(|degrees| (degrees.abs().round() as i64) % 180 == 90))
+        .collect())
 }
 
 /// The output size for an upright `width` × `height` picture: never larger, scaled down so
@@ -315,6 +331,30 @@ pub fn ffmpeg_args(
     input: &Path,
     output: &Path,
 ) -> Result<Vec<OsString>, PlanError> {
+    ffmpeg_args_with(plan, input, output, &Picture::Scaled)
+}
+
+/// What is done to the picture besides scaling it to the plan's size.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Picture {
+    Scaled,
+    /// Filters applied after scaling, such as `subtitles=...`, already escaped for the
+    /// filter graph.
+    ScaledThen(String),
+    /// Subtitle stream `subtitles` of the input, a picture track, laid over the picture at
+    /// the stored size before scaling.
+    Overlaid {
+        subtitles: u32,
+    },
+}
+
+/// `ffmpeg_args`, with `picture` saying what else is done to the picture.
+pub fn ffmpeg_args_with(
+    plan: &VideoPlan,
+    input: &Path,
+    output: &Path,
+    picture: &Picture,
+) -> Result<Vec<OsString>, PlanError> {
     if !input.is_absolute() || !output.is_absolute() {
         return Err(PlanError::RelativePath);
     }
@@ -335,15 +375,36 @@ pub fn ffmpeg_args(
     .collect();
     args.push(prefixed(input));
     let mut push = |values: &[&str]| args.extend(values.iter().map(OsString::from));
-    push(&["-map", &format!("0:{}", plan.video)]);
+    let scale = format!("scale={}:{}", plan.width, plan.height);
+    let video_filter = match picture {
+        Picture::Scaled => Some(scale),
+        Picture::ScaledThen(filters) => Some(format!("{scale},{filters}")),
+        // The video keeps going after the last picture (`pass`), so the output is as long
+        // as the video.
+        Picture::Overlaid { subtitles } => {
+            push(&[
+                "-filter_complex",
+                &format!(
+                    "[0:{}][0:{subtitles}]overlay=eof_action=pass,{scale}[video]",
+                    plan.video
+                ),
+            ]);
+            None
+        }
+    };
+    match video_filter {
+        Some(_) => push(&["-map", &format!("0:{}", plan.video)]),
+        None => push(&["-map", "[video]"]),
+    }
     for audio in &plan.audio {
         push(&["-map", &format!("0:{}", audio.index)]);
     }
     // MP4 would hold chapters as an extra text track, which the plan does not have.
     push(&["-map_chapters", "-1"]);
+    if let Some(filter) = &video_filter {
+        push(&["-vf", filter]);
+    }
     push(&[
-        "-vf",
-        &format!("scale={}:{}", plan.width, plan.height),
         // Variable frame rate stays variable: no frame is repeated or dropped.
         "-fps_mode",
         "passthrough",
