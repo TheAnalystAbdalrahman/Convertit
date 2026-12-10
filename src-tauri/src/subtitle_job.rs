@@ -16,7 +16,7 @@ use crate::engine_locator::Engine;
 use crate::engine_process::{self, Limits};
 use crate::free_space;
 use crate::media_inspect;
-use crate::media_probe::StreamKind;
+use crate::media_probe::{MediaInfo, StreamKind};
 use crate::output_file::{PublishError, ReservedOutput};
 use crate::output_path::OutputPlanner;
 use crate::subtitle_extract::{self, Cue, ExtractError, ExtractPlan, TextFormat};
@@ -113,10 +113,7 @@ pub fn run_extract(
         Ok(plan) => plan,
         Err(error) => return stop(error.to_string()),
     };
-    let has_fonts = info
-        .streams
-        .iter()
-        .any(|stream| stream.kind == StreamKind::Attachment);
+    let has_fonts = has_fonts(&info);
     report(JobUpdate::Started { track: index });
     let source_cues = match read_cues(engine, source, Some(index), cancel) {
         Ok(cues) => cues,
@@ -219,12 +216,43 @@ pub fn run_extract(
     }
 }
 
+/// Whether the file stores fonts. FFmpeg reads Matroska's TrueType and OpenType font
+/// attachments as `ttf` and `otf`, newer font types with no codec, and any other file as
+/// `bin_data`; cover pictures are video streams, not attachments.
+fn has_fonts(info: &MediaInfo) -> bool {
+    info.streams.iter().any(|stream| {
+        stream.kind == StreamKind::Attachment
+            && matches!(stream.codec.as_deref(), None | Some("ttf" | "otf"))
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::engine_locator;
+    use crate::media_probe::parse_probe_output;
     use std::path::PathBuf;
     use std::process::Command;
+
+    #[test]
+    fn only_font_attachments_count_as_fonts() {
+        let with = |attachment: &str| {
+            let json = format!(
+                r#"{{"streams":[{{"index":0,"codec_type":"subtitle","codec_name":"ass"}},
+                    {{"index":1,"codec_type":"attachment"{attachment}}}],
+                    "format":{{"format_name":"matroska,webm"}}}}"#
+            );
+            has_fonts(&parse_probe_output(json.as_bytes()).unwrap())
+        };
+        assert!(with(r#","codec_name":"ttf""#));
+        assert!(with(r#","codec_name":"otf""#));
+        // A font type FFmpeg does not name, such as font/ttf.
+        assert!(with(""));
+        assert!(!with(r#","codec_name":"bin_data""#));
+        let none = r#"{"streams":[{"index":0,"codec_type":"subtitle","codec_name":"ass"}],
+            "format":{"format_name":"matroska,webm"}}"#;
+        assert!(!has_fonts(&parse_probe_output(none.as_bytes()).unwrap()));
+    }
 
     struct TempDir(PathBuf);
 
