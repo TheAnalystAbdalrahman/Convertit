@@ -51,6 +51,7 @@ mod rename_preview;
 mod rename_session;
 mod subtitle_burn;
 mod subtitle_extract;
+mod subtitle_job;
 mod subtitle_text;
 mod tag_tool;
 mod un7z;
@@ -840,6 +841,20 @@ fn run_preset(
                 cleaned: true,
             },
         },
+        job_store::JobPreset::ExtractSubtitles(preset) => match engine() {
+            Ok(engine) => subtitle_job::run_extract(
+                &engine,
+                source,
+                preset.extract_subtitles,
+                cancel,
+                reserved,
+                report,
+            ),
+            Err(message) => convert_job::JobEnd::Failed {
+                message,
+                cleaned: true,
+            },
+        },
         job_store::JobPreset::Metadata(preset) => {
             image_metadata::job::run(source, preset.metadata, cancel, reserved)
         }
@@ -1230,6 +1245,9 @@ fn batch_sources(
     }
     if matches!(preset, job_store::JobPreset::PdfUnlock(_)) {
         return Err("Passwords are removed one PDF at a time, not converted as a batch.".into());
+    }
+    if matches!(preset, job_store::JobPreset::ExtractSubtitles(_)) {
+        return Err("Subtitles are saved one video at a time, not converted as a batch.".into());
     }
     if items.is_empty() {
         return Err("Choose at least one file to convert.".into());
@@ -2490,6 +2508,14 @@ mod tests {
             batch_sources(&selection, generation, &items(&[0]), unlock)
                 .unwrap_err()
                 .contains("one PDF at a time")
+        );
+        let subtitles = job_store::JobPreset::ExtractSubtitles(job_store::ExtractSubtitlesPreset {
+            extract_subtitles: 2,
+        });
+        assert!(
+            batch_sources(&selection, generation, &items(&[0]), subtitles)
+                .unwrap_err()
+                .contains("one video at a time")
         );
     }
 

@@ -5,9 +5,6 @@
 //! builds the fixed FFmpeg and FFprobe argument vectors and compares the cues. Running them
 //! and publishing the output is `subtitle_job`.
 
-// The extraction job uses this module in a later PR.
-#![cfg_attr(not(test), allow(dead_code))]
-
 use std::ffi::OsString;
 use std::fmt;
 use std::path::{Path, PathBuf};
