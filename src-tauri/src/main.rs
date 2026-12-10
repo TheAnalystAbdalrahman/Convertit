@@ -52,6 +52,7 @@ mod rename_session;
 mod subtitle_burn;
 mod subtitle_extract;
 mod subtitle_job;
+mod subtitle_session;
 mod subtitle_text;
 mod tag_tool;
 mod un7z;
@@ -617,6 +618,42 @@ fn start_merge(
             also: sources,
             pages,
             preset: job_store::JobPreset::Merge(job_store::MergePreset::Merge),
+            track: None,
+        },
+        channel,
+    )
+}
+
+/// Starts a subtitle job on chosen file `item` of selection `generation`: a track saved as
+/// text, or subtitles burned into a converted video, from one of its tracks or from the
+/// subtitle file the page names as `subtitle_file`. Returns the job's ID, like [`start_merge`].
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+fn start_subtitles(
+    window: tauri::WebviewWindow,
+    generation: u64,
+    item: usize,
+    preset: job_store::JobPreset,
+    subtitle_file: Option<u64>,
+    channel: Channel<ConvertEvent>,
+    selection: tauri::State<'_, InputSelection>,
+    subtitles: tauri::State<'_, subtitle_session::SubtitleState>,
+    jobs: tauri::State<'_, convert_job::ActiveJob>,
+) -> Result<u64, String> {
+    if window.label() != MAIN_WINDOW {
+        return Err("Subtitles are only available in the main window.".into());
+    }
+    let also = subtitles.files_for(&preset, subtitle_file)?;
+    let source = selection.source(item, generation).map_err(String::from)?;
+    let slot = jobs.begin(1)?;
+    spawn_job(
+        window,
+        slot,
+        Plan::New {
+            source,
+            also,
+            pages: Vec::new(),
+            preset,
             track: None,
         },
         channel,
@@ -1908,6 +1945,7 @@ fn main() -> Result<(), tauri::Error> {
         .manage(tag_tool::TagState::default())
         .manage(zip_session::ZipState::default())
         .manage(unzip_session::UnzipState::default())
+        .manage(subtitle_session::SubtitleState::default())
         .manage(media_inspect::EngineCache::default())
         .manage(pdf_engine::PdfEngineCache::default())
         .manage(heif_engine::HeifEngineCache::default())
@@ -1959,6 +1997,9 @@ fn main() -> Result<(), tauri::Error> {
             unzip_session::start_unzip,
             inspect_inputs,
             start_merge,
+            subtitle_session::choose_subtitle_file,
+            subtitle_session::subtitle_code_pages,
+            start_subtitles,
             retry_conversion,
             conversion_limits,
             start_batch,
