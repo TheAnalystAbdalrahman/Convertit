@@ -810,10 +810,11 @@ mod tests {
     }
 
     /// Whether something is drawn in the bottom third at `seconds`: that part of the frame
-    /// costs half as much again as it does at `blank`, when nothing is shown. One short
-    /// word at this size costs about 1.7 times a black area.
+    /// costs a quarter more than it does at `blank`, when nothing is shown. One short word
+    /// at this size costs about 1.7 times a black area (441 bytes against 253), and a black
+    /// area costs the same at any moment.
     fn drawn(engine: &Engine, video: &Path, seconds: f64, blank: f64) -> bool {
-        bottom(engine, video, seconds).0 * 2 > bottom(engine, video, blank).0 * 3
+        bottom(engine, video, seconds).0 * 4 > bottom(engine, video, blank).0 * 5
     }
 
     /// The output's audio codecs and its video stream's length in seconds.
@@ -921,7 +922,9 @@ mod tests {
             frames.push(bottom(&engine, &output, 1.0).1);
         }
         // The same word read from either encoding draws the same picture; with its letters
-        // kept apart it does not, so the joined word was shaped.
+        // kept apart it does not, so the joined word was shaped. The two copies are the same
+        // UTF-8 text, so the frames differ only if one encoder run differs from another: a
+        // false failure, never a false pass.
         // Each UTF-8 copy was recorded while it existed, then removed and forgotten.
         assert_eq!(book.settled(), 3);
         assert_eq!(frames[0], frames[1]);

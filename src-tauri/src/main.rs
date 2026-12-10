@@ -1393,7 +1393,11 @@ fn record_start(history: &job_history::JobHistory, plan: Plan) -> Result<Started
                 .map(|path| {
                     job_store::Fingerprint::of(path).map_err(|_| {
                         let name = path.file_name().unwrap_or_default().to_string_lossy();
-                        format!("\"{name}\" could not be read. Check it and merge again.")
+                        let again = match preset {
+                            job_store::JobPreset::Merge(_) => "merge again",
+                            _ => "try again",
+                        };
+                        format!("\"{name}\" could not be read. Check it and {again}.")
                     })
                 })
                 .collect::<Result<Vec<_>, _>>()?;
@@ -1404,6 +1408,9 @@ fn record_start(history: &job_history::JobHistory, plan: Plan) -> Result<Started
                     }
                     job_store::JobPreset::PdfEdit(_) => {
                         store.queue_pages(fingerprint, pages.clone(), preset)?
+                    }
+                    job_store::JobPreset::Burn(burn) => {
+                        store.queue_burn(fingerprint, joined.into_iter().next(), burn)?
                     }
                     _ => store.queue(fingerprint, preset, track)?,
                 };
@@ -2780,6 +2787,46 @@ mod tests {
                 .all(|job| job.preset == merge && job.also == 1)
         );
         assert_eq!(view.jobs[1].output.as_deref(), Some("b joined.m4a"));
+        drop(history);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_burn_in_is_retried_with_its_subtitle_file() {
+        let dir = std::env::temp_dir().join(format!("convertit-main-burn-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir(&dir).unwrap();
+        let (video, subtitles) = (dir.join("film.mkv"), dir.join("film.srt"));
+        std::fs::write(&video, "video").unwrap();
+        std::fs::write(&subtitles, "subtitles").unwrap();
+        let history = job_history::JobHistory::new(Some(dir.join("jobs")));
+        let preset = job_store::JobPreset::Burn(job_store::BurnPreset {
+            video: video_convert::Quality::Balanced,
+            max_size: None,
+            burn: job_store::BurnChoice::File(job_store::BurnFile { code_page: 1256 }),
+        });
+        let (record, _, also, ..) = record_start(
+            &history,
+            Plan::New {
+                source: video.clone(),
+                also: vec![subtitles.clone()],
+                pages: Vec::new(),
+                preset,
+                track: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(also, std::slice::from_ref(&subtitles));
+        let failed = job_history::ending(&convert_job::JobEnd::Failed {
+            message: "stopped".into(),
+            cleaned: true,
+        });
+        history
+            .with(|store| store.transition(&record, failed.0, failed.1))
+            .unwrap();
+        let (retried, source, also, ..) =
+            record_start(&history, Plan::Retry(record.clone())).unwrap();
+        assert_eq!((retried, source, also), (record, video, vec![subtitles]));
         drop(history);
         std::fs::remove_dir_all(&dir).unwrap();
     }

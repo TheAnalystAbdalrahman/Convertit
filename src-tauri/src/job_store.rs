@@ -311,7 +311,8 @@ impl From<ImagePreset> for JobPreset {
 pub struct JobRecord {
     pub id: String,
     pub source: Fingerprint,
-    /// The files a merge joins after `source`, in order. Empty for a conversion.
+    /// The files a merge joins after `source`, in order, or the subtitle file a burn-in
+    /// draws. Empty for other jobs.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub also: Vec<Fingerprint>,
     /// The pages a PDF merge takes from each file, `source` first, as typed: blank is every
@@ -499,6 +500,23 @@ impl JobStore {
             also,
             pages,
             JobPreset::Merge(MergePreset::Merge),
+            None,
+        )
+    }
+
+    /// Records a new queued burn-in of `source`, with the subtitle file it draws, if any,
+    /// so a retry draws the same file and checks it first. Returns its ID.
+    pub fn queue_burn(
+        &mut self,
+        source: Fingerprint,
+        file: Option<Fingerprint>,
+        preset: BurnPreset,
+    ) -> Result<String, JobError> {
+        self.queue_job(
+            source,
+            file.into_iter().collect(),
+            Vec::new(),
+            JobPreset::Burn(preset),
             None,
         )
     }
@@ -1255,6 +1273,46 @@ mod tests {
             panic!("a merge with a deleted file was retried");
         };
         assert!(message.contains("a.m4a"), "{message}");
+    }
+
+    #[test]
+    fn a_burn_in_keeps_its_subtitle_file_and_retry_checks_it() {
+        use crate::video_convert::Quality;
+        let dir = Dir::new();
+        let (mut store, _) = dir.store();
+        let video = dir.source("film.mkv", "video");
+        let subtitles = dir.source("film.srt", "subtitles");
+        let preset = BurnPreset {
+            video: Quality::Balanced,
+            max_size: None,
+            burn: BurnChoice::File(BurnFile { code_page: 1256 }),
+        };
+        let id = store
+            .queue_burn(video.clone(), Some(subtitles.clone()), preset)
+            .unwrap();
+        let track = store
+            .queue_burn(
+                video.clone(),
+                None,
+                BurnPreset {
+                    burn: BurnChoice::Track(2),
+                    ..preset
+                },
+            )
+            .unwrap();
+        drop(store);
+        let (mut store, _) = dir.store();
+        let job = store.get(&id).unwrap();
+        assert_eq!(job.preset, JobPreset::Burn(preset));
+        assert_eq!(job.also, std::slice::from_ref(&subtitles));
+        assert!(store.get(&track).unwrap().also.is_empty());
+
+        // Interrupted by the reopen; an edited subtitle file stops the retry.
+        fs::write(&subtitles.path, "subtitles, edited").unwrap();
+        let Err(JobError::SourceChanged(message)) = store.retry(&id) else {
+            panic!("a burn-in with an edited subtitle file was retried");
+        };
+        assert!(message.contains("film.srt"), "{message}");
     }
 
     #[test]
