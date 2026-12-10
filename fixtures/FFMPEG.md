@@ -4,11 +4,11 @@ These steps set up Convertit's FFmpeg engine, `ffmpeg.exe` and `ffprobe.exe`, on
 
 ## Pinned artifact
 
-- Release: <https://github.com/TheAnalystAbdalrahman/Convertit/releases/tag/engine-ffmpeg-9.1-2>
-- Asset: `convertit-ffmpeg-9.1-2-win64.zip`
-- Archive: 9,397,270 bytes (~9.4 MB), SHA256 `4a1b1651852d2a44c4e2811480ad32fc743cb03d32eacfcd875ee85ec5774e1c`
-- Version: FFmpeg 9.1 with LAME 3.100, Convertit build 2, which adds H.264 encoding through Windows Media Foundation and the VP8 decoder (#23)
-- Prepared output: 2 files from `<asset name without .zip>/bin/`, 25,190,912 bytes (~25 MB) total
+- Release: <https://github.com/TheAnalystAbdalrahman/Convertit/releases/tag/engine-ffmpeg-9.1-3>
+- Asset: `convertit-ffmpeg-9.1-3-win64.zip`
+- Archive: 12,182,959 bytes (~12.2 MB), SHA256 `38fd30e2956a2b43c0dbf2b9300445a9d51792250cc42c0c7d64de41c87677b4`
+- Version: FFmpeg 9.1 with LAME 3.100, Convertit build 3, which adds subtitles through libass 0.17.5 with HarfBuzz 15.2.0, FriBiDi 1.0.18 and FreeType 2.15.0 (#132), after build 2's H.264 encoding through Windows Media Foundation and VP8 decoder (#23)
+- Prepared output: 2 files from `<asset name without .zip>/bin/`, 31,201,280 bytes (~31 MB) total
 
 Exact per-file names, byte lengths and SHA256 values live in `scripts/dev-media-engine-lock.json`. The scripts trust only that lock. The release also holds `BUILD-INFO.txt`, with the configure line and toolchain, and the notices in `FFmpeg-NOTICES.txt`.
 
@@ -31,11 +31,11 @@ $work
 ## 1. Fetch and check the exact asset
 
 ```powershell
-gh release download engine-ffmpeg-9.1-2 --repo TheAnalystAbdalrahman/Convertit --pattern "convertit-ffmpeg-9.1-2-win64.zip" --dir $work
+gh release download engine-ffmpeg-9.1-3 --repo TheAnalystAbdalrahman/Convertit --pattern "convertit-ffmpeg-9.1-3-win64.zip" --dir $work
 Assert-NativeExit
-$zip = Join-Path $work "convertit-ffmpeg-9.1-2-win64.zip"
-if ((Get-Item -LiteralPath $zip).Length -ne 9397270) { throw "archive size mismatch" }
-if ((Get-FileHash -Algorithm SHA256 -LiteralPath $zip).Hash.ToLower() -ne "4a1b1651852d2a44c4e2811480ad32fc743cb03d32eacfcd875ee85ec5774e1c") { throw "archive sha256 mismatch" }
+$zip = Join-Path $work "convertit-ffmpeg-9.1-3-win64.zip"
+if ((Get-Item -LiteralPath $zip).Length -ne 12182959) { throw "archive size mismatch" }
+if ((Get-FileHash -Algorithm SHA256 -LiteralPath $zip).Hash.ToLower() -ne "38fd30e2956a2b43c0dbf2b9300445a9d51792250cc42c0c7d64de41c87677b4") { throw "archive sha256 mismatch" }
 ```
 
 If the asset is gone or its size or hash differs, stop. Do not substitute another build; a new engine is a new build number from the workflow, and changing the pin is a reviewed change to the lock file.

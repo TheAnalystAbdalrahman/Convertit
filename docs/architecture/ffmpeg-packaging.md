@@ -53,7 +53,7 @@ Decided on 2026-12-07 by the project owner: **Convertit ships its own minimal LG
 | Licence | LGPL-2.1-or-later. Not `--enable-gpl`, `--enable-version3` or `--enable-nonfree`; LAME is LGPL-2.0-or-later. |
 | Scope | Audio, and since build 2 video to H.264 through Windows Media Foundation (#23, docs/architecture/video-encoding.md): the formats in section 5. |
 | Network | None: `--disable-network`, and only the `file` and `pipe` protocols. |
-| Linking | Static `ffmpeg.exe` and `ffprobe.exe`, with no DLLs. FFmpeg and LAME are LGPL, and their complete corresponding source and build recipe are offered (section 6), so anyone can rebuild and relink them. The MinGW runtime is linked in too, under its own permissive terms, and so is libgcc, which is GPL-3.0 with the GCC Runtime Library Exception (section 7). |
+| Linking | Static `ffmpeg.exe` and `ffprobe.exe`, with no DLLs. FFmpeg and LAME are LGPL, and so, since build 3, is FriBiDi; their complete corresponding source and build recipe are offered (section 6), so anyone can rebuild and relink them. The MinGW runtime is linked in too, under its own permissive terms, and so is libgcc, which is GPL-3.0 with the GCC Runtime Library Exception (section 7). |
 | Toolchain | Cross-compiled on GitHub's `ubuntu-24.04` runner with the distribution's mingw-w64 GCC (`x86_64-w64-mingw32-`). The package versions are recorded with each build. |
 
 Why: the prebuilt archive is about 162 MB installed and includes network, device and GPU code that Convertit never uses. It ships only FFmpeg's own `LICENSE.txt`, and its sources and notices would have to be collected by hand for about 30 libraries. A build from source is much smaller, holds no network code, and needs the sources and notices of only FFmpeg, LAME and the MinGW runtime (since build 3 also FreeType, HarfBuzz, FriBiDi and libass, for subtitles). The cost is a build pipeline, which runs only when the engine changes.
@@ -92,14 +92,14 @@ This list is the starting point. The PR that switches Convertit to the build run
   - `convertit-ffmpeg-<version>-<n>-win64.zip` (`ffmpeg.exe`, `ffprobe.exe`) and its SHA-256;
   - the exact source tarballs used, the build script, and the configure line and toolchain versions, as the LGPL source offer;
   - the licence texts (section 7).
-- `scripts/dev-media-engine-lock.json` pins that release asset (`engine-ffmpeg-9.1-1` since #140, in place of the FFmpeg-Builds archive; `engine-ffmpeg-9.1-2`, which adds H.264 through Windows Media Foundation and the VP8 decoder, since #23), and `scripts/fetch_engines.py media` fetches and verifies it.
+- `scripts/dev-media-engine-lock.json` pins that release asset (`engine-ffmpeg-9.1-1` since #140, in place of the FFmpeg-Builds archive; `engine-ffmpeg-9.1-2`, which adds H.264 through Windows Media Foundation and the VP8 decoder, since #23; `engine-ffmpeg-9.1-3`, which adds subtitles through libass, since #132), and `scripts/fetch_engines.py media` fetches and verifies it.
 
 ## 7. Notices the installer ships
 
 Through `notices/engines.json`, as for qpdf:
 - FFmpeg: its LGPL-2.1 text (`COPYING.LGPLv2.1`) and copyright notice, plus the notices of any code inside FFmpeg that is under other terms. FFmpeg's `LICENSE.md` lists such code. For example, its IDCT, used by the MPEG-4 decoder and encoder, is derived from the Independent JPEG Group's code, which asks for the statement that the software "is based in part on the work of the Independent JPEG Group". The build PR checks every entry in `LICENSE.md` against the objects the configuration compiles, and records which notices apply.
 - LAME: its `COPYING` (LGPL-2.0) and the copyright notice in its `README`.
-- Since build 3: libass's `COPYING` (ISC), HarfBuzz's `COPYING` (MIT), FriBiDi's `COPYING` (LGPL-2.1), and FreeType's `FTL.TXT` and `LICENSE.TXT`. FreeType is used under the FreeType License, which asks for a credit in the documentation (docs/architecture/subtitles.md section 3).
+- Since build 3: libass's `COPYING` (ISC), HarfBuzz's `COPYING` (MIT), FriBiDi's `COPYING` (LGPL-2.1), and FreeType's `FTL.TXT` and `LICENSE.TXT`, with the X Window System-style notices `LICENSE.TXT` points to for its BDF and PCF drivers and its hash code (`src/bdf/README`, `src/pcf/README`, and the header of `fthash.c` and `fthash.h`), which the build compiles. FreeType is used under the FreeType License, which asks for a credit in the documentation (docs/architecture/subtitles.md section 3).
 - The mingw-w64 runtime and winpthreads, linked in statically: their licence texts, from the toolchain packages.
 - libgcc: GPL-3.0 with the GCC Runtime Library Exception, which allows it to be linked into programs under other licences.
 - Where the corresponding source is: the release in section 6.
