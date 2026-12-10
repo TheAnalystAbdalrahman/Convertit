@@ -270,7 +270,8 @@ pub enum CheckError {
         expected: usize,
         found: usize,
     },
-    /// A saved cue's timing, or a copied cue's text, differs from the source's.
+    /// A source cue has no saved cue with its timing and, when the track was copied, its
+    /// bytes. `start_ms` is the source cue's start.
     CueChanged {
         start_ms: Option<i64>,
     },
@@ -297,10 +298,10 @@ impl fmt::Display for CheckError {
             Self::CueChanged { start_ms } => match start_ms {
                 Some(ms) => write!(
                     f,
-                    "The saved cue at {} did not match the track's.",
+                    "The track's cue at {} is not in the saved subtitles as it was.",
                     clock(*ms)
                 ),
-                None => f.write_str("A saved cue did not match the track's."),
+                None => f.write_str("A cue of the track is not in the saved subtitles as it was."),
             },
         }
     }
@@ -345,7 +346,10 @@ pub struct Cue {
 }
 
 /// ASS keeps times in hundredths of a second; SubRip and WebVTT in thousandths.
-const TIME_TOLERANCE_MS: i64 = 10;
+const TIME_TOLERANCE_MS: u64 = 10;
+
+/// The largest time, in seconds, read from FFprobe.
+const MAX_SECONDS: f64 = 1e9;
 
 /// MP4's `mov_text` clears the screen with a sample holding only its two-byte text length.
 const EMPTY_MOV_TEXT_SIZE: u64 = 2;
@@ -388,7 +392,8 @@ pub fn parse_cues(stdout: &[u8]) -> Result<Vec<Cue>, CheckError> {
             return Ok(None);
         }
         let seconds: f64 = value.parse().map_err(|_| CheckError::UnreadableCues)?;
-        if !seconds.is_finite() {
+        // Over a million hours is no real time, and its milliseconds might not fit in i64.
+        if !seconds.is_finite() || seconds.abs() > MAX_SECONDS {
             return Err(CheckError::UnreadableCues);
         }
         Ok(Some((seconds * 1000.0).round() as i64))
@@ -425,34 +430,49 @@ pub fn expected_cues<'a>(plan: &ExtractPlan, source: &'a [Cue]) -> Vec<&'a Cue> 
 }
 
 /// Checks that the saved file holds every expected cue with its timing, to ASS's
-/// hundredth of a second, and, when the track was copied, with the same bytes.
+/// hundredth of a second, and, when the track was copied, with the same bytes. Each source
+/// cue is paired with its own saved cue, so rounding cannot pair two cues that start
+/// together the wrong way round.
 pub fn check_cues(plan: &ExtractPlan, source: &[Cue], saved: &[Cue]) -> Result<(), CheckError> {
-    let order = |a: &&Cue, b: &&Cue| {
-        (a.start_ms, a.duration_ms, &a.hash).cmp(&(b.start_ms, b.duration_ms, &b.hash))
-    };
-    let mut expected = expected_cues(plan, source);
-    let mut found: Vec<&Cue> = saved.iter().collect();
-    if expected.len() != found.len() {
+    let expected = expected_cues(plan, source);
+    if expected.len() != saved.len() {
         return Err(CheckError::CueCount {
             expected: expected.len(),
-            found: found.len(),
+            found: saved.len(),
         });
     }
-    expected.sort_by(order);
-    found.sort_by(order);
     let close = |a: Option<i64>, b: Option<i64>| match (a, b) {
-        (Some(a), Some(b)) => (a - b).abs() <= TIME_TOLERANCE_MS,
+        (Some(a), Some(b)) => a.abs_diff(b) <= TIME_TOLERANCE_MS,
         (None, None) => true,
         _ => false,
     };
-    for (want, got) in expected.iter().zip(&found) {
-        let same = close(want.start_ms, got.start_ms)
-            && close(want.duration_ms, got.duration_ms)
-            && (plan.converted || want.hash == got.hash);
-        if !same {
-            return Err(CheckError::CueChanged {
-                start_ms: want.start_ms,
+    // A cue without a start sorts first; a saved cue can only match a source cue whose
+    // start is within the tolerance, so only that window of the sorted list is searched.
+    let start = |cue: &Cue| cue.start_ms.unwrap_or(i64::MIN);
+    let mut found: Vec<(&Cue, bool)> = saved.iter().map(|cue| (cue, false)).collect();
+    found.sort_by_key(|(cue, _)| start(cue));
+    for want in expected {
+        let from = found.partition_point(|(cue, _)| {
+            start(cue) < start(want).saturating_sub(TIME_TOLERANCE_MS as i64)
+        });
+        let pair = found[from..]
+            .iter_mut()
+            .take_while(|(cue, _)| {
+                start(cue) <= start(want).saturating_add(TIME_TOLERANCE_MS as i64)
+            })
+            .find(|(got, used)| {
+                !*used
+                    && close(want.start_ms, got.start_ms)
+                    && close(want.duration_ms, got.duration_ms)
+                    && (plan.converted || want.hash == got.hash)
             });
+        match pair {
+            Some((_, used)) => *used = true,
+            None => {
+                return Err(CheckError::CueChanged {
+                    start_ms: want.start_ms,
+                });
+            }
         }
     }
     Ok(())
@@ -778,6 +798,15 @@ mod tests {
         let args: Vec<_> = args.iter().map(|a| a.to_str().unwrap()).collect();
         assert_eq!(args[5..7], ["-select_streams", "3"]);
         assert_eq!(args[7..9], ["-show_data_hash", "SHA256"]);
+        assert_eq!(
+            args[9..13],
+            [
+                "-show_entries",
+                "packet=pts_time,duration_time,size,data_hash",
+                "-of",
+                "csv=p=0"
+            ]
+        );
         assert_eq!(args.last(), Some(&r"file:C:\v\a,b.mkv"));
         let args = cue_args(Path::new(r"C:\v\a.srt"), None).unwrap();
         assert_eq!(args[6], "s:0");
@@ -804,6 +833,8 @@ mod tests {
             b"x,0.75,10,SHA256:ab",
             b"0.5,0.75,-1,SHA256:ab",
             b"inf,0.75,10,SHA256:ab",
+            b"1e300,0.75,10,SHA256:ab",
+            b"0.5,-1e12,10,SHA256:ab",
         ] {
             assert_eq!(parse_cues(bad), Err(CheckError::UnreadableCues), "{bad:?}");
         }
@@ -850,8 +881,36 @@ mod tests {
                 start_ms: Some(3_723_004)
             }
             .to_string(),
-            "The saved cue at 1:02:03.004 did not match the track's."
+            "The track's cue at 1:02:03.004 is not in the saved subtitles as it was."
         );
+    }
+
+    #[test]
+    fn cues_that_start_together_are_paired_by_their_bytes() {
+        let ass = plan(TextFormat::Ass, false);
+        // ASS rounds both durations to 1120 ms, which no longer tells the two cues apart.
+        let source = [cue(1000, 1120, 10, "b"), cue(1000, 1123, 10, "a")];
+        let saved = [cue(1000, 1120, 10, "a"), cue(1000, 1120, 10, "b")];
+        assert_eq!(check_cues(&ass, &source, &saved), Ok(()));
+        // The same text twice at once is two cues, and both must be there.
+        let twice = [cue(1000, 500, 10, "a"), cue(1000, 500, 10, "a")];
+        assert_eq!(check_cues(&ass, &twice, &twice), Ok(()));
+        let swapped = [cue(1000, 500, 10, "a"), cue(1000, 500, 10, "b")];
+        assert_eq!(
+            check_cues(&ass, &twice, &swapped),
+            Err(CheckError::CueChanged {
+                start_ms: Some(1000)
+            })
+        );
+        // Cues without a time are compared too.
+        let untimed = [Cue {
+            start_ms: None,
+            duration_ms: None,
+            size: 3,
+            hash: "c".into(),
+        }];
+        assert_eq!(check_cues(&ass, &untimed, &untimed), Ok(()));
+        assert!(check_cues(&ass, &untimed, &[cue(0, 0, 3, "c")]).is_err());
     }
 
     #[test]
