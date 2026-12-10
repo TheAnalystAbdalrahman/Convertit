@@ -70,7 +70,7 @@ export const en = {
     },
     merge: 'Merge',
     optimizePdf: 'Optimize PDF',
-    saveSubtitles: 'Subtitles saved as text',
+    saveSubtitles: 'Save subtitles as text',
     protectPdf: 'Protect with a password',
     unlockPdf: 'Remove the password',
     deletePages: 'Delete pages',

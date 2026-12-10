@@ -271,4 +271,6 @@ test('image jobs name their format and quality', () => {
     describeJob(unlocked, t),
     'Remove the password · Saved to report protected unlocked.pdf',
   );
+  const subtitles = job({ name: 'film.mkv', preset: { extractSubtitles: 2 }, output: 'film.ar.srt' });
+  assert.strictEqual(describeJob(subtitles, t), 'Save subtitles as text · Saved to film.ar.srt');
 });

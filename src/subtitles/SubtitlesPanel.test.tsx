@@ -148,3 +148,21 @@ test('with several videos, the tracks are those of the video chosen', () => {
   // The first track of the new video is chosen: a picture track, which cannot be saved.
   assert.ok(button('Save as text')!.disabled);
 });
+
+test('a job keeps its ending and Show in folder when other files are chosen while it runs', async () => {
+  render();
+  invoke.mockResolvedValueOnce(8);
+  await act(async () => button('Save as text')!.click());
+  // Other files are chosen; their details are not read yet.
+  render({ selection: 2, names: ['notes.txt'], details: [undefined] });
+  assert.ok(button('Cancel'));
+  send({ kind: 'finished', name: 'film.ar.srt' });
+  assert.equal(status(), 'Saved film.ar.srt next to the original.');
+  assert.isUndefined(button('Save as text'));
+  invoke.mockClear();
+  await act(async () => button('Show in folder')!.click());
+  assert.deepEqual(invoke.mock.calls[0], ['show_conversion_output', { job: 8 }]);
+  // The next selection without a video hides it.
+  render({ selection: 3, names: ['notes.txt'], details: [undefined] });
+  assert.equal(container.textContent, '');
+});

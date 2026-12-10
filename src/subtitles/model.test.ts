@@ -35,7 +35,7 @@ test('tracks read by their format, and say what cannot be done with them', () =>
 });
 
 test('a saved track is named in the history, in English and Arabic', () => {
-  assert.strictEqual(presetLabel({ extractSubtitles: 2 }, t), 'Subtitles saved as text');
+  assert.strictEqual(presetLabel({ extractSubtitles: 2 }, t), 'Save subtitles as text');
   const arabic = createI18n('ar', ar).t;
   assert.strictEqual(presetLabel({ extractSubtitles: 2 }, arabic), 'حفظ الترجمة كنص');
   const forced = { ...movText, forced: true, language: 'ara' };
