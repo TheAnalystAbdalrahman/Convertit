@@ -136,6 +136,7 @@ export const en = {
     noAudio: 'no audio',
     tracks: { one: '{count} audio track: {list}', other: '{count} audio tracks: {list}' },
     trackNumbered: '{number}. {track}',
+    subtitles: { one: '{count} subtitle track', other: '{count} subtitle tracks' },
   },
   convert: {
     title: 'Convert',

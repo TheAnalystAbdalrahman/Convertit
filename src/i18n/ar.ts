@@ -41,6 +41,7 @@ const ITEMS: Noun = { one: 'عنصر واحد', two: 'عنصرين', few: '{coun
 const LINE: Noun = { one: 'سطر واحد', two: 'سطران', few: '{count} أسطر', many: '{count} سطرًا', other: '{count} سطر' };
 const CHANNEL: Noun = { one: 'قناة واحدة', two: 'قناتان', few: '{count} قنوات', many: '{count} قناة', other: '{count} قناة' };
 const TRACK: Noun = { one: 'مسار صوتي واحد', two: 'مساران صوتيان', few: '{count} مسارات صوتية', many: '{count} مسارًا صوتيًا', other: '{count} مسار صوتي' };
+const SUBTITLE_TRACK: Noun = { one: 'مسار ترجمة واحد', two: 'مسارا ترجمة', few: '{count} مسارات ترجمة', many: '{count} مسار ترجمة', other: '{count} مسار ترجمة' };
 const FOLDER: Noun = { one: 'مجلد واحد', two: 'مجلدان', few: '{count} مجلدات', many: '{count} مجلدًا', other: '{count} مجلد' };
 const FOLDERS: Noun = { ...FOLDER, two: 'مجلدين' };
 const CONFLICT: Noun = { one: 'تعارض واحد', two: 'تعارضان', few: '{count} تعارضات', many: '{count} تعارضًا', other: '{count} تعارض' };
@@ -186,6 +187,7 @@ export const ar: Catalogue = {
     noAudio: 'بلا صوت',
     tracks: plural((n) => `${n}: {list}`, TRACK),
     trackNumbered: '{number}. {track}',
+    subtitles: plural((n) => n, SUBTITLE_TRACK),
   },
   convert: {
     title: 'تحويل',

@@ -10,6 +10,7 @@ import {
   inspectionSummary,
 } from './inspection';
 import { createI18n, say } from '../i18n/i18n';
+import { ar } from '../i18n/ar';
 import { t } from '../testing/english';
 
 test('durations read as m:ss or h:mm:ss', () => {
@@ -34,6 +35,7 @@ test('summaries list every audio track in order', () => {
       container: 'mov',
       durationSeconds: 1,
       hasVideo: true,
+      subtitles: [],
       audio: [
         { index: 1, codec: 'aac', channels: 2, language: null },
         { index: 3, codec: 'aac', channels: 2, language: null },
@@ -46,14 +48,43 @@ test('summaries list every audio track in order', () => {
       container: 'mov',
       durationSeconds: 1,
       hasVideo: false,
+      subtitles: [],
       audio: [{ index: 0, codec: 'aac', channels: 1, language: 'eng' }],
     }, t),
     'MOV · 0:01 · 1 audio track: AAC mono eng',
   );
   assert.strictEqual(
-    describe({ container: 'mov', durationSeconds: null, hasVideo: true, audio: [] }, t),
+    describe({ container: 'mov', durationSeconds: null, hasVideo: true, audio: [], subtitles: [] }, t),
     'MOV · unknown length · video · no audio',
   );
+});
+
+test('summaries count subtitle tracks, in English and Arabic', () => {
+  const track = { codec: 'subrip', codecTag: null, language: null, title: null, default: false, forced: false };
+  const film = (count: number) => ({
+    container: 'matroska',
+    durationSeconds: 61,
+    hasVideo: true,
+    audio: [],
+    subtitles: Array.from({ length: count }, (_, index) => ({
+      ...track,
+      index,
+      kind: 'text' as const,
+      format: 'srt' as const,
+      converted: false,
+    })),
+  });
+  assert.strictEqual(describe(film(1), t), 'MATROSKA · 1:01 · video · no audio · 1 subtitle track');
+  assert.strictEqual(describe(film(3), t), 'MATROSKA · 1:01 · video · no audio · 3 subtitle tracks');
+  assert.strictEqual(describe(film(0), t), 'MATROSKA · 1:01 · video · no audio');
+  const arabic = createI18n('ar', ar).t;
+  const counted = (count: number) => describe(film(count), arabic).split(' · ').at(-1);
+  assert.strictEqual(counted(1), 'مسار ترجمة واحد');
+  assert.strictEqual(counted(2), 'مسارا ترجمة');
+  // Counts are written in the language's own digits, as the page shows them.
+  const digits = new Intl.NumberFormat('ar');
+  assert.strictEqual(counted(3), `${digits.format(3)} مسارات ترجمة`);
+  assert.strictEqual(counted(11), `${digits.format(11)} مسار ترجمة`);
 });
 
 test('images read as their type and shown size, and updates become details', () => {

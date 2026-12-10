@@ -50,6 +50,7 @@ const twoTracks: FileDetail = {
     container: 'mov',
     durationSeconds: 10,
     hasVideo: true,
+    subtitles: [],
     audio: [
       { index: 1, codec: 'aac', channels: 2, language: 'eng' },
       { index: 2, codec: 'opus', channels: 6, language: null },
@@ -62,6 +63,7 @@ const oneTrack: FileDetail = {
     container: 'mov',
     durationSeconds: null,
     hasVideo: true,
+    subtitles: [],
     audio: [{ index: 1, codec: 'aac', channels: 2, language: null }],
   },
 };

@@ -47,7 +47,7 @@ const pdf = (pages: number): FileDetail => ({ pdf: { pages, repaired: false } })
 const LOCKED = 'This PDF is protected by a password, so Convertit cannot open it.';
 const locked: FileDetail = { error: LOCKED };
 const song: FileDetail = {
-  summary: { container: 'mov', durationSeconds: 10, hasVideo: false, audio: [] },
+  summary: { container: 'mov', durationSeconds: 10, hasVideo: false, audio: [], subtitles: [] },
 };
 
 function respond(job: number | Promise<number>) {

@@ -48,6 +48,7 @@ const talk: FileDetail = {
     container: 'mov',
     durationSeconds: 10,
     hasVideo: true,
+    subtitles: [],
     audio: [
       { index: 1, codec: 'aac', channels: 2, language: null },
       { index: 2, codec: 'aac', channels: 1, language: 'eng' },

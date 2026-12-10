@@ -45,7 +45,7 @@ afterEach(async () => {
 
 const pdf = (pages: number): FileDetail => ({ pdf: { pages, repaired: false } });
 const song: FileDetail = {
-  summary: { container: 'mov', durationSeconds: 10, hasVideo: false, audio: [] },
+  summary: { container: 'mov', durationSeconds: 10, hasVideo: false, audio: [], subtitles: [] },
 };
 
 function respond(job: number | Promise<number>) {
