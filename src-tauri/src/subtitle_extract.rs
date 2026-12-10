@@ -434,7 +434,7 @@ pub fn expected_cues<'a>(plan: &ExtractPlan, source: &'a [Cue]) -> Vec<&'a Cue> 
 /// cue is paired with its own saved cue, so rounding cannot pair two cues that start
 /// together the wrong way round.
 pub fn check_cues(plan: &ExtractPlan, source: &[Cue], saved: &[Cue]) -> Result<(), CheckError> {
-    let expected = expected_cues(plan, source);
+    let mut expected = expected_cues(plan, source);
     if expected.len() != saved.len() {
         return Err(CheckError::CueCount {
             expected: expected.len(),
@@ -448,9 +448,16 @@ pub fn check_cues(plan: &ExtractPlan, source: &[Cue], saved: &[Cue]) -> Result<(
     };
     // A cue without a start sorts first; a saved cue can only match a source cue whose
     // start is within the tolerance, so only that window of the sorted list is searched.
+    // Both sides are taken in time order, and each source cue takes the closest unused
+    // match, so cues that could stand in for each other still pair one to one.
     let start = |cue: &Cue| cue.start_ms.unwrap_or(i64::MIN);
+    let distance = |a: Option<i64>, b: Option<i64>| match (a, b) {
+        (Some(a), Some(b)) => a.abs_diff(b),
+        _ => 0,
+    };
+    expected.sort_by_key(|cue| (start(cue), cue.duration_ms));
     let mut found: Vec<(&Cue, bool)> = saved.iter().map(|cue| (cue, false)).collect();
-    found.sort_by_key(|(cue, _)| start(cue));
+    found.sort_by_key(|(cue, _)| (start(cue), cue.duration_ms));
     for want in expected {
         let from = found.partition_point(|(cue, _)| {
             start(cue) < start(want).saturating_sub(TIME_TOLERANCE_MS as i64)
@@ -460,11 +467,17 @@ pub fn check_cues(plan: &ExtractPlan, source: &[Cue], saved: &[Cue]) -> Result<(
             .take_while(|(cue, _)| {
                 start(cue) <= start(want).saturating_add(TIME_TOLERANCE_MS as i64)
             })
-            .find(|(got, used)| {
+            .filter(|(got, used)| {
                 !*used
                     && close(want.start_ms, got.start_ms)
                     && close(want.duration_ms, got.duration_ms)
                     && (plan.converted || want.hash == got.hash)
+            })
+            .min_by_key(|(got, _)| {
+                (
+                    distance(want.start_ms, got.start_ms),
+                    distance(want.duration_ms, got.duration_ms),
+                )
             });
         match pair {
             Some((_, used)) => *used = true,
@@ -902,6 +915,21 @@ mod tests {
                 start_ms: Some(1000)
             })
         );
+        // Identical cues 10 ms apart pair one to one, whatever order FFprobe lists them in.
+        let close_together = [
+            cue(20, 500, 10, "a"),
+            cue(10, 500, 10, "a"),
+            cue(0, 500, 10, "a"),
+        ];
+        let in_order = [
+            cue(0, 500, 10, "a"),
+            cue(10, 500, 10, "a"),
+            cue(20, 500, 10, "a"),
+        ];
+        assert_eq!(check_cues(&ass, &close_together, &in_order), Ok(()));
+        assert_eq!(check_cues(&ass, &close_together, &close_together), Ok(()));
+        let movtext = plan(TextFormat::Srt, true);
+        assert_eq!(check_cues(&movtext, &close_together, &in_order), Ok(()));
         // Cues without a time are compared too.
         let untimed = [Cue {
             start_ms: None,
