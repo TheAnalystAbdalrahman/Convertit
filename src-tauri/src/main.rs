@@ -2034,6 +2034,60 @@ mod tests {
         fn forget(&self, _: &job_store::Partial) {}
     }
 
+    /// The commands registered with `generate_handler!` in this file, in order.
+    fn registered_commands() -> Vec<String> {
+        let source = include_str!("main.rs");
+        let start = source
+            .find("generate_handler![")
+            .expect("main.rs registers its commands with generate_handler!")
+            + "generate_handler![".len();
+        let end = start + source[start..].find(']').expect("the command list ends");
+        source[start..end]
+            .split(',')
+            .map(|name| name.trim().rsplit("::").next().unwrap_or("").to_string())
+            .filter(|name| !name.is_empty())
+            .collect()
+    }
+
+    #[test]
+    fn every_command_is_in_the_app_manifest_and_the_window_capability() {
+        // An app manifest makes Tauri refuse any command it does not list, and the
+        // window may only call the commands its capability allows. A command left
+        // out of either is registered but cannot be called from the window.
+        let commands = registered_commands();
+        assert!(commands.len() > 40, "found only {commands:?}");
+        let manifest = include_str!("../build.rs");
+        let config: serde_json::Value =
+            serde_json::from_str(include_str!("../tauri.conf.json")).unwrap();
+        let allowed: Vec<&str> = config["app"]["security"]["capabilities"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|capability| capability["identifier"] == "main-window")
+            .expect("the main window has a capability")["permissions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|permission| permission.as_str())
+            .collect();
+        let not_in_manifest: Vec<&String> = commands
+            .iter()
+            .filter(|name| !manifest.contains(&format!("\"{name}\"")))
+            .collect();
+        let not_allowed: Vec<&String> = commands
+            .iter()
+            .filter(|name| !allowed.contains(&format!("allow-{}", name.replace('_', "-")).as_str()))
+            .collect();
+        assert!(
+            not_in_manifest.is_empty(),
+            "missing from build.rs: {not_in_manifest:?}"
+        );
+        assert!(
+            not_allowed.is_empty(),
+            "missing from the main-window capability: {not_allowed:?}"
+        );
+    }
+
     #[test]
     fn images_and_pdfs_are_inspected_without_the_media_engine() {
         let dir =
