@@ -8,11 +8,29 @@ export interface AudioTrack {
   language: string | null;
 }
 
+/** A text subtitle file Convertit writes. */
+export type TextFormat = 'srt' | 'ass' | 'vtt';
+
+/** One subtitle track, and what can be done with it: text can be saved or burned in,
+ * pictures (PGS, DVD, DVB) only burned in, and other formats neither. `converted` text
+ * loses its styling when saved, as MP4's `mov_text` does. */
+export type SubtitleTrack = {
+  index: number;
+  codec: string | null;
+  /** The container's tag, for a track FFmpeg reads as data with no codec, such as `wvtt`. */
+  codecTag: string | null;
+  language: string | null;
+  title: string | null;
+  default: boolean;
+  forced: boolean;
+} & ({ kind: 'text'; format: TextFormat; converted: boolean } | { kind: 'picture' } | { kind: 'unreadable' });
+
 export interface MediaSummary {
   container: string;
   durationSeconds: number | null;
   hasVideo: boolean;
   audio: AudioTrack[];
+  subtitles: SubtitleTrack[];
 }
 
 /** The image formats Convertit writes. */
@@ -160,5 +178,6 @@ export function describe(summary: MediaSummary, t: Translate): string {
             .join(t('queue.separator'));
     parts.push(t('inspect.tracks', { count: tracks.length, list }));
   }
+  if (summary.subtitles.length > 0) parts.push(t('inspect.subtitles', { count: summary.subtitles.length }));
   return parts.join(' · ');
 }

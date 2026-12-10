@@ -30,6 +30,7 @@ const song = (durationSeconds: number | null, tracks = 1): FileDetail => ({
     container: 'mov',
     durationSeconds,
     hasVideo: false,
+    subtitles: [],
     audio: Array.from({ length: tracks }, (_, index) => ({ index, codec: 'aac', channels: 2, language: null })),
   },
 });

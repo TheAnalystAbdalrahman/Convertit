@@ -49,6 +49,7 @@ const tone: FileDetail = {
     container: 'mov',
     durationSeconds: 2,
     hasVideo: false,
+    subtitles: [],
     audio: [{ index: 0, codec: 'aac', channels: 2, language: null }],
   },
 };

@@ -70,6 +70,8 @@ pub struct MediaSummary {
     pub duration_seconds: Option<f64>,
     pub has_video: bool,
     pub audio: Vec<AudioTrack>,
+    /// The subtitle tracks, with what each can be used for (#132).
+    pub subtitles: Vec<crate::subtitle_extract::SubtitleTrack>,
 }
 
 impl From<&MediaInfo> for MediaSummary {
@@ -96,6 +98,7 @@ impl From<&MediaInfo> for MediaSummary {
                     language: stream.language.clone(),
                 })
                 .collect(),
+            subtitles: crate::subtitle_extract::subtitle_tracks(info),
         }
     }
 }
@@ -167,6 +170,41 @@ mod tests {
                 },
             ]
         );
+    }
+
+    /// The page reads each subtitle track's index, labels and what it can be used for.
+    #[test]
+    fn summaries_list_subtitle_tracks_as_the_page_reads_them() {
+        let info = parse_probe_output(
+            br#"{"streams":[
+                {"index":0,"codec_type":"video","codec_name":"h264"},
+                {"index":1,"codec_type":"subtitle","codec_name":"mov_text",
+                 "tags":{"language":"ara","title":"Forced"},
+                 "disposition":{"default":1,"forced":1}},
+                {"index":2,"codec_type":"subtitle","codec_name":"hdmv_pgs_subtitle"},
+                {"index":3,"codec_type":"data","codec_tag_string":"wvtt"}],
+                "format":{"format_name":"mov,mp4","duration":"1.0"}}"#,
+        )
+        .unwrap();
+        let summary = serde_json::to_value(MediaSummary::from(&info)).unwrap();
+        assert_eq!(
+            summary["subtitles"],
+            serde_json::json!([
+                {"index":1,"codec":"mov_text","codecTag":null,"language":"ara","title":"Forced",
+                 "default":true,"forced":true,"kind":"text","format":"srt","converted":true},
+                {"index":2,"codec":"hdmv_pgs_subtitle","codecTag":null,"language":null,
+                 "title":null,"default":false,"forced":false,"kind":"picture"},
+                {"index":3,"codec":null,"codecTag":"wvtt","language":null,"title":null,
+                 "default":false,"forced":false,"kind":"unreadable"}
+            ])
+        );
+        // A file without subtitles lists none.
+        let audio = parse_probe_output(
+            br#"{"streams":[{"index":0,"codec_type":"audio","codec_name":"mp3"}],
+                "format":{"format_name":"mp3","duration":"1.0"}}"#,
+        )
+        .unwrap();
+        assert_eq!(MediaSummary::from(&audio).subtitles, []);
     }
 
     #[test]

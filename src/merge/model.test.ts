@@ -53,7 +53,7 @@ describe('a running merge', () => {
 describe('what is merged', () => {
   const pdf = (pages: number): FileDetail => ({ pdf: { pages, repaired: false } });
   const song: FileDetail = {
-    summary: { container: 'mov', durationSeconds: 1, hasVideo: false, audio: [] },
+    summary: { container: 'mov', durationSeconds: 1, hasVideo: false, audio: [], subtitles: [] },
   };
 
   it('adds up the pages of PDFs, counting a file listed twice twice', () => {

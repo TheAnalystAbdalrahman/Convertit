@@ -19,6 +19,7 @@ const file = (audio: { index: number; codec: string | null }[]): FileDetail => (
     container: 'mov',
     durationSeconds: 60,
     hasVideo: true,
+    subtitles: [],
     audio: audio.map((track) => ({ ...track, channels: 2, language: null })),
   },
 });
@@ -43,7 +44,7 @@ test('videos take the video presets, which name no track', () => {
   assert.strictEqual(block(file([{ index: 1, codec: 'aac' }]), balanced, null), null);
   assert.strictEqual(block(file([]), capped, null), null, 'a silent video converts');
   const song: FileDetail = {
-    summary: { container: 'mp3', durationSeconds: 60, hasVideo: false, audio: [] },
+    summary: { container: 'mp3', durationSeconds: 60, hasVideo: false, audio: [], subtitles: [] },
   };
   assert.strictEqual(block(song, balanced, null), 'This file has no video. Choose an audio format.');
   const picture: FileDetail = { image: { format: 'png', width: 4, height: 3 } };
