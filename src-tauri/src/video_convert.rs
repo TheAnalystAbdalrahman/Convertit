@@ -237,13 +237,53 @@ fn quarter_turned(stream: &StreamInfo) -> Result<bool, PlanError> {
         .any(|degrees| (degrees.abs().round() as i64) % 180 == 90))
 }
 
-/// Whether the stream's display matrix turns it at all, a half turn included, so FFmpeg
-/// shows it differently from how it is stored. Unknown side data is an error, as for
-/// `quarter_turned`.
+/// Whether FFmpeg shows the stream differently from how it is stored: any display matrix
+/// other than the identity, so a half turn and a flip count too. A flip alone is reported
+/// with a rotation of 0, so the matrix itself is read when FFprobe prints it, and the
+/// rotation otherwise. Unknown side data is an error, as for `quarter_turned`.
 pub fn turned(stream: &StreamInfo) -> Result<bool, PlanError> {
-    Ok(rotations(stream)?
-        .iter()
-        .any(|degrees| (degrees.abs().round() as i64) % 360 != 0))
+    const IDENTITY: [i64; 9] = [65536, 0, 0, 0, 65536, 0, 0, 0, 1 << 30];
+    let side_data = stream
+        .details
+        .side_data
+        .as_deref()
+        .ok_or(PlanError::UnknownRotation)?;
+    if side_data.is_empty() {
+        return Ok(false);
+    }
+    let Ok(serde_json::Value::Array(list)) = serde_json::from_str(side_data) else {
+        return Err(PlanError::UnknownRotation);
+    };
+    for item in &list {
+        // FFprobe prints the matrix as three lines, "00000000: a b c", with an offset first.
+        if let Some(matrix) = item.get("displaymatrix") {
+            let numbers: Option<Vec<i64>> = matrix
+                .as_str()
+                .ok_or(PlanError::UnknownRotation)?
+                .lines()
+                .filter(|line| !line.trim().is_empty())
+                .flat_map(|line| match line.split_once(':') {
+                    Some((_, values)) => {
+                        values.split_whitespace().map(|n| n.parse().ok()).collect()
+                    }
+                    None => vec![None],
+                })
+                .collect();
+            match numbers {
+                Some(numbers) if numbers.len() == 9 => {
+                    if numbers != IDENTITY {
+                        return Ok(true);
+                    }
+                }
+                _ => return Err(PlanError::UnknownRotation),
+            }
+        } else if let Some(degrees) = item.get("rotation").and_then(serde_json::Value::as_f64)
+            && (degrees.abs().round() as i64) % 360 != 0
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// The turns, in degrees, that the stream's display matrices record.

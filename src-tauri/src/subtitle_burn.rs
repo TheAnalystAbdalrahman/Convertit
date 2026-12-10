@@ -55,6 +55,7 @@ pub enum BurnError {
     TurnedPicture,
     /// The subtitles' path is not Unicode, so it cannot be written into the filter.
     UnusablePath,
+    NoFile,
 }
 
 impl fmt::Display for BurnError {
@@ -75,6 +76,7 @@ impl fmt::Display for BurnError {
             Self::UnusablePath => {
                 f.write_str("The subtitles' file path has characters FFmpeg cannot be given.")
             }
+            Self::NoFile => f.write_str("Choose a subtitle file to burn in."),
         }
     }
 }
@@ -150,7 +152,7 @@ pub fn picture(
         Burned::Text { ordinal } => {
             let path = match ordinal {
                 Some(_) => video,
-                None => text_file.ok_or(BurnError::UnusablePath)?,
+                None => text_file.ok_or(BurnError::NoFile)?,
             };
             // `file:` keeps a path from being read as another protocol's address.
             let mut prefixed = std::ffi::OsString::from("file:");
@@ -250,15 +252,33 @@ mod tests {
             // A text track is drawn on the upright picture, so it is fine.
             assert!(plan_burn(&film(&side_data), PRESET, None, BurnSource::Track(3)).is_ok());
         }
-        assert!(
-            plan_burn(
-                &film(r#"[{"rotation":360}]"#),
-                PRESET,
-                None,
-                BurnSource::Track(4)
+        // FFprobe's own output: a flip alone is reported as rotation 0 (and a mirror as
+        // -180), but its matrix is not the identity.
+        let matrix = |numbers: &str| {
+            let lines: Vec<String> = numbers
+                .split(';')
+                .enumerate()
+                .map(|(n, row)| format!("0000000{n}: {row}"))
+                .collect();
+            format!(
+                r#"[{{"side_data_type":"Display Matrix","displaymatrix":"\n{}\n","rotation":0}}]"#,
+                lines.join("\\n")
             )
-            .is_ok()
+        };
+        let flipped = matrix("65536 0 0;0 -65536 0;0 0 1073741824");
+        assert_eq!(
+            plan_burn(&film(&flipped), PRESET, None, BurnSource::Track(4)),
+            Err(BurnError::TurnedPicture)
         );
+        let upright = matrix("65536 0 0;0 65536 0;0 0 1073741824");
+        for side_data in [upright.as_str(), r#"[{"rotation":360}]"#, "[]"] {
+            assert!(
+                plan_burn(&film(side_data), PRESET, None, BurnSource::Track(4)).is_ok(),
+                "{side_data}"
+            );
+        }
+        let unreadable = r#"[{"side_data_type":"Display Matrix","displaymatrix":"0: x"}]"#;
+        assert!(plan_burn(&film(unreadable), PRESET, None, BurnSource::Track(4)).is_err());
     }
 
     #[test]
@@ -311,7 +331,7 @@ mod tests {
                 r"subtitles=filename=file\\:C\\:\\\\Films\\\\copy.tmp".into()
             ))
         );
-        assert_eq!(picture(&file, video, None), Err(BurnError::UnusablePath));
+        assert_eq!(picture(&file, video, None), Err(BurnError::NoFile));
         let pgs = plan_burn(&info, PRESET, None, BurnSource::Track(4)).unwrap();
         assert_eq!(
             picture(&pgs, video, None),
@@ -321,44 +341,44 @@ mod tests {
 
     #[test]
     fn the_arguments_carry_the_filter() {
+        // video_convert's tests pin the plain conversion's arguments; each kind of burn-in
+        // changes only the picture's part of them.
         let info = film("");
         let plan = plan_burn(&info, PRESET, None, BurnSource::Track(4)).unwrap();
-        let input = Path::new(r"C:\in.mkv");
-        let output = Path::new(r"C:\out.tmp");
-        let args = video_convert::ffmpeg_args_with(
-            &plan.video,
-            input,
-            output,
-            &Picture::Overlaid { subtitles: 4 },
-        )
-        .unwrap();
-        let args: Vec<_> = args.iter().map(|a| a.to_str().unwrap()).collect();
-        let at = args.iter().position(|a| *a == "-filter_complex").unwrap();
+        let args = |picture: &Picture| -> Vec<String> {
+            let input = Path::new(r"C:\in.mkv");
+            let output = Path::new(r"C:\out.tmp");
+            video_convert::ffmpeg_args_with(&plan.video, input, output, picture)
+                .unwrap()
+                .into_iter()
+                .map(|arg| arg.into_string().unwrap())
+                .collect()
+        };
+        let plain = args(&Picture::Scaled);
+        let video = plain.iter().position(|a| a == "0:0").unwrap() - 1;
+        let filter = plain.iter().position(|a| a == "-vf").unwrap();
+        assert_eq!(plain[video], "-map");
+        assert_eq!(plain[filter + 1], "scale=1920:1080");
+
+        let mut drawn = plain.clone();
+        drawn[filter + 1] = "scale=1920:1080,subtitles=filename=x".into();
         assert_eq!(
-            args[at + 1..at + 5],
+            args(&Picture::ScaledThen("subtitles=filename=x".into())),
+            drawn
+        );
+
+        let mut overlaid = plain.clone();
+        overlaid.drain(filter..filter + 2);
+        overlaid.splice(
+            video..video + 2,
             [
+                "-filter_complex",
                 "[0:0][0:4]overlay=eof_action=pass,scale=1920:1080[video]",
                 "-map",
                 "[video]",
-                "-map"
             ]
+            .map(String::from),
         );
-        assert!(!args.contains(&"-vf"));
-        let drawn = video_convert::ffmpeg_args_with(
-            &plan.video,
-            input,
-            output,
-            &Picture::ScaledThen("subtitles=filename=x".into()),
-        )
-        .unwrap();
-        let drawn: Vec<_> = drawn.iter().map(|a| a.to_str().unwrap()).collect();
-        let at = drawn.iter().position(|a| *a == "-vf").unwrap();
-        assert_eq!(drawn[at + 1], "scale=1920:1080,subtitles=filename=x");
-        assert!(!drawn.contains(&"-filter_complex"));
-        // Without subtitles the arguments are what they were.
-        assert_eq!(
-            video_convert::ffmpeg_args(&plan.video, input, output),
-            video_convert::ffmpeg_args_with(&plan.video, input, output, &Picture::Scaled)
-        );
+        assert_eq!(args(&Picture::Overlaid { subtitles: 4 }), overlaid);
     }
 }
