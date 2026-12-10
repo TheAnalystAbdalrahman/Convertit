@@ -68,7 +68,11 @@ fn files_for(
 
 /// A chosen subtitle file, as the page shows it.
 #[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase", tag = "kind")]
+#[serde(
+    tag = "kind",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
 pub enum SubtitlePick {
     Cancelled,
     Chosen {
@@ -247,6 +251,23 @@ mod tests {
         assert_eq!(needs_code_page(&arabic), Ok(true));
         // As many NUL bytes on each side cannot be read either way.
         assert!(needs_code_page(b"a\0\0b").is_err());
+    }
+
+    #[test]
+    fn a_pick_reaches_the_page_in_its_own_words() {
+        let chosen = SubtitlePick::Chosen {
+            id: 3,
+            name: "film.srt".into(),
+            needs_code_page: true,
+        };
+        assert_eq!(
+            serde_json::to_string(&chosen).unwrap(),
+            r#"{"kind":"chosen","id":3,"name":"film.srt","needsCodePage":true}"#
+        );
+        assert_eq!(
+            serde_json::to_string(&SubtitlePick::Cancelled).unwrap(),
+            r#"{"kind":"cancelled"}"#
+        );
     }
 
     #[test]
