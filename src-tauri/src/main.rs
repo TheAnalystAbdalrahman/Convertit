@@ -779,6 +779,7 @@ fn convert_one(
             &|| app.state::<media_inspect::EngineCache>().get(),
             &|| app.state::<pdf_engine::PdfEngineCache>().get(),
             &|| app.state::<heif_engine::HeifEngineCache>().get(),
+            &*history,
         );
         // If this cannot be saved, the next launch marks the job interrupted and removes
         // any output it left.
@@ -820,6 +821,7 @@ fn run_preset(
     engine: &dyn Fn() -> Result<engine_locator::Engine, String>,
     pdf_engine: &dyn Fn() -> Result<pdf_engine::PdfEngine, String>,
     heif_engine: &dyn Fn() -> Result<heif_engine::HeifEngine, String>,
+    ledger: &dyn job_history::Ledger,
 ) -> convert_job::JobEnd {
     match preset {
         job_store::JobPreset::Media(preset) => match engine() {
@@ -850,6 +852,37 @@ fn run_preset(
                 reserved,
                 report,
             ),
+            Err(message) => convert_job::JobEnd::Failed {
+                message,
+                cleaned: true,
+            },
+        },
+        job_store::JobPreset::Burn(preset) => match engine() {
+            Ok(engine) => {
+                let burn = match preset.burn {
+                    job_store::BurnChoice::Track(index) => video_job::Burn {
+                        source: subtitle_burn::BurnSource::Track(index),
+                        file: None,
+                        code_page: 0,
+                        ledger,
+                    },
+                    job_store::BurnChoice::File(file) => video_job::Burn {
+                        source: subtitle_burn::BurnSource::File,
+                        file: also.first().map(PathBuf::as_path),
+                        code_page: file.code_page,
+                        ledger,
+                    },
+                };
+                video_job::run_burn(
+                    &engine,
+                    source,
+                    preset.video_preset(),
+                    burn,
+                    cancel,
+                    reserved,
+                    report,
+                )
+            }
             Err(message) => convert_job::JobEnd::Failed {
                 message,
                 cleaned: true,
@@ -1249,6 +1282,11 @@ fn batch_sources(
     if matches!(preset, job_store::JobPreset::ExtractSubtitles(_)) {
         return Err("Subtitles are saved one video at a time, not converted as a batch.".into());
     }
+    if matches!(preset, job_store::JobPreset::Burn(_)) {
+        return Err(
+            "Subtitles are burned in one video at a time, not converted as a batch.".into(),
+        );
+    }
     if items.is_empty() {
         return Err("Choose at least one file to convert.".into());
     }
@@ -1355,7 +1393,11 @@ fn record_start(history: &job_history::JobHistory, plan: Plan) -> Result<Started
                 .map(|path| {
                     job_store::Fingerprint::of(path).map_err(|_| {
                         let name = path.file_name().unwrap_or_default().to_string_lossy();
-                        format!("\"{name}\" could not be read. Check it and merge again.")
+                        let again = match preset {
+                            job_store::JobPreset::Merge(_) => "merge again",
+                            _ => "try again",
+                        };
+                        format!("\"{name}\" could not be read. Check it and {again}.")
                     })
                 })
                 .collect::<Result<Vec<_>, _>>()?;
@@ -1366,6 +1408,9 @@ fn record_start(history: &job_history::JobHistory, plan: Plan) -> Result<Started
                     }
                     job_store::JobPreset::PdfEdit(_) => {
                         store.queue_pages(fingerprint, pages.clone(), preset)?
+                    }
+                    job_store::JobPreset::Burn(burn) => {
+                        store.queue_burn(fingerprint, joined.into_iter().next(), burn)?
                     }
                     _ => store.queue(fingerprint, preset, track)?,
                 };
@@ -1937,6 +1982,17 @@ fn main() -> Result<(), tauri::Error> {
 mod tests {
     use super::*;
 
+    /// A ledger for jobs that reserve nothing outside their output.
+    struct NoLedger;
+
+    impl job_history::Ledger for NoLedger {
+        fn record(&self, _: &job_store::Partial) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn forget(&self, _: &job_store::Partial) {}
+    }
+
     #[test]
     fn images_and_pdfs_are_inspected_without_the_media_engine() {
         let dir =
@@ -2085,6 +2141,7 @@ mod tests {
             &|| panic!("images do not need the media engine"),
             &|| panic!("images do not need the PDF engine"),
             &|| panic!("these jobs do not need the HEIC and AVIF reader"),
+            &NoLedger,
         );
         let convert_job::JobEnd::Finished { output, .. } = end else {
             panic!("the image did not convert: {end:?}");
@@ -2103,6 +2160,7 @@ mod tests {
             &|| Err("The media engine is missing.".into()),
             &|| panic!("media jobs do not need the PDF engine"),
             &|| panic!("these jobs do not need the HEIC and AVIF reader"),
+            &NoLedger,
         );
         assert!(matches!(
             end,
@@ -2123,6 +2181,7 @@ mod tests {
             &|| Err("The media engine is missing.".into()),
             &|| panic!("media jobs do not need the PDF engine"),
             &|| panic!("these jobs do not need the HEIC and AVIF reader"),
+            &NoLedger,
         );
         assert!(matches!(
             end,
@@ -2144,6 +2203,7 @@ mod tests {
             &|| panic!("PDF merges do not need the media engine"),
             &|| Err("The PDF engine is missing.".into()),
             &|| panic!("these jobs do not need the HEIC and AVIF reader"),
+            &NoLedger,
         );
         assert!(matches!(
             end,
@@ -2517,6 +2577,16 @@ mod tests {
                 .unwrap_err()
                 .contains("one video at a time")
         );
+        let burn = job_store::JobPreset::Burn(job_store::BurnPreset {
+            video: video_convert::Quality::Balanced,
+            max_size: None,
+            burn: job_store::BurnChoice::Track(2),
+        });
+        assert!(
+            batch_sources(&selection, generation, &items(&[0]), burn)
+                .unwrap_err()
+                .contains("one video at a time")
+        );
     }
 
     #[test]
@@ -2674,6 +2744,7 @@ mod tests {
                 &|| Ok(engine.clone()),
                 &|| panic!("media jobs do not need the PDF engine"),
                 &|| panic!("these jobs do not need the HEIC and AVIF reader"),
+                &NoLedger,
             );
             let (state, details) = job_history::ending(&end);
             history
@@ -2716,6 +2787,46 @@ mod tests {
                 .all(|job| job.preset == merge && job.also == 1)
         );
         assert_eq!(view.jobs[1].output.as_deref(), Some("b joined.m4a"));
+        drop(history);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_burn_in_is_retried_with_its_subtitle_file() {
+        let dir = std::env::temp_dir().join(format!("convertit-main-burn-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir(&dir).unwrap();
+        let (video, subtitles) = (dir.join("film.mkv"), dir.join("film.srt"));
+        std::fs::write(&video, "video").unwrap();
+        std::fs::write(&subtitles, "subtitles").unwrap();
+        let history = job_history::JobHistory::new(Some(dir.join("jobs")));
+        let preset = job_store::JobPreset::Burn(job_store::BurnPreset {
+            video: video_convert::Quality::Balanced,
+            max_size: None,
+            burn: job_store::BurnChoice::File(job_store::BurnFile { code_page: 1256 }),
+        });
+        let (record, _, also, ..) = record_start(
+            &history,
+            Plan::New {
+                source: video.clone(),
+                also: vec![subtitles.clone()],
+                pages: Vec::new(),
+                preset,
+                track: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(also, std::slice::from_ref(&subtitles));
+        let failed = job_history::ending(&convert_job::JobEnd::Failed {
+            message: "stopped".into(),
+            cleaned: true,
+        });
+        history
+            .with(|store| store.transition(&record, failed.0, failed.1))
+            .unwrap();
+        let (retried, source, also, ..) =
+            record_start(&history, Plan::Retry(record.clone())).unwrap();
+        assert_eq!((retried, source, also), (record, video, vec![subtitles]));
         drop(history);
         std::fs::remove_dir_all(&dir).unwrap();
     }

@@ -6,9 +6,6 @@
 //! track is laid over the stored picture before scaling. Everything here is pure; the job
 //! decodes an external file, runs FFmpeg and checks the result.
 
-// The burn-in job uses this module in a later PR.
-#![cfg_attr(not(test), allow(dead_code))]
-
 use std::fmt;
 use std::path::Path;
 

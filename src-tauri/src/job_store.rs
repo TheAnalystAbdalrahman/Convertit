@@ -168,8 +168,9 @@ pub struct Details {
 /// (#129), stored as an object with `metadata`, or a PDF protected with a password (#127),
 /// stored as an object with `pdfProtect`, or a PDF's password removed (#127), stored as
 /// `"pdfUnlock"`; a password is never stored. A video converted to MP4 (#23) is stored as
-/// an object with `video`, and a subtitle track saved as text (#132) as an object with
-/// `extractSubtitles`, the track's stream index.
+/// an object with `video`, a subtitle track saved as text (#132) as an object with
+/// `extractSubtitles`, the track's stream index, and a video with subtitles burned in
+/// (#132) as an object with `video` and `burn`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum JobPreset {
@@ -185,6 +186,7 @@ pub enum JobPreset {
     PdfUnlock(UnlockPreset),
     Video(crate::video_convert::VideoPreset),
     ExtractSubtitles(ExtractSubtitlesPreset),
+    Burn(BurnPreset),
 }
 
 /// Subtitle stream `extract_subtitles` of a video saved as a text file, stored as
@@ -193,6 +195,42 @@ pub enum JobPreset {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ExtractSubtitlesPreset {
     pub extract_subtitles: u32,
+}
+
+/// A video converted to MP4 with subtitles burned in, stored as
+/// `{"video":"balanced","burn":{"track":3}}`, with the subtitle stream's index, or
+/// `{"video":"smaller","maxSize":"720p","burn":{"file":{"codePage":1256}}}`, with the code
+/// page for a file that is neither UTF-8 nor UTF-16; the file is the job's second file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct BurnPreset {
+    pub video: crate::video_convert::Quality,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_size: Option<crate::video_convert::SizeCap>,
+    pub burn: BurnChoice,
+}
+
+impl BurnPreset {
+    pub fn video_preset(self) -> crate::video_convert::VideoPreset {
+        crate::video_convert::VideoPreset {
+            video: self.video,
+            max_size: self.max_size,
+        }
+    }
+}
+
+/// What a burn-in draws: a subtitle stream of the video, or an external file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum BurnChoice {
+    Track(u32),
+    File(BurnFile),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct BurnFile {
+    pub code_page: u32,
 }
 
 /// Metadata removed from an image into a new file, stored as `{"metadata":"location"}` or
@@ -273,7 +311,8 @@ impl From<ImagePreset> for JobPreset {
 pub struct JobRecord {
     pub id: String,
     pub source: Fingerprint,
-    /// The files a merge joins after `source`, in order. Empty for a conversion.
+    /// The files a merge joins after `source`, in order, or the subtitle file a burn-in
+    /// draws. Empty for other jobs.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub also: Vec<Fingerprint>,
     /// The pages a PDF merge takes from each file, `source` first, as typed: blank is every
@@ -461,6 +500,23 @@ impl JobStore {
             also,
             pages,
             JobPreset::Merge(MergePreset::Merge),
+            None,
+        )
+    }
+
+    /// Records a new queued burn-in of `source`, with the subtitle file it draws, if any,
+    /// so a retry draws the same file and checks it first. Returns its ID.
+    pub fn queue_burn(
+        &mut self,
+        source: Fingerprint,
+        file: Option<Fingerprint>,
+        preset: BurnPreset,
+    ) -> Result<String, JobError> {
+        self.queue_job(
+            source,
+            file.into_iter().collect(),
+            Vec::new(),
+            JobPreset::Burn(preset),
             None,
         )
     }
@@ -976,6 +1032,50 @@ mod tests {
     }
 
     #[test]
+    fn a_burn_in_is_stored_with_its_video_settings_and_subtitles() {
+        use crate::video_convert::{Quality, SizeCap};
+        for (stored, preset) in [
+            (
+                r#"{"video":"balanced","burn":{"track":3}}"#,
+                BurnPreset {
+                    video: Quality::Balanced,
+                    max_size: None,
+                    burn: BurnChoice::Track(3),
+                },
+            ),
+            (
+                r#"{"video":"smaller","maxSize":"720p","burn":{"file":{"codePage":1256}}}"#,
+                BurnPreset {
+                    video: Quality::Smaller,
+                    max_size: Some(SizeCap::P720),
+                    burn: BurnChoice::File(BurnFile { code_page: 1256 }),
+                },
+            ),
+        ] {
+            let preset = JobPreset::Burn(preset);
+            assert_eq!(serde_json::to_string(&preset).unwrap(), stored);
+            assert_eq!(serde_json::from_str::<JobPreset>(stored).unwrap(), preset);
+        }
+        // A plain video conversion is still read as one.
+        assert!(matches!(
+            serde_json::from_str::<JobPreset>(r#"{"video":"balanced"}"#).unwrap(),
+            JobPreset::Video(_)
+        ));
+        for refused in [
+            r#"{"video":"balanced","burn":{}}"#,
+            r#"{"video":"balanced","burn":{"track":-1}}"#,
+            r#"{"video":"balanced","burn":{"file":{}}}"#,
+            r#"{"video":"balanced","burn":{"file":{"codePage":1256,"path":"x"}}}"#,
+            r#"{"video":"balanced","burn":{"track":3},"track":1}"#,
+        ] {
+            assert!(
+                serde_json::from_str::<JobPreset>(refused).is_err(),
+                "{refused}"
+            );
+        }
+    }
+
+    #[test]
     fn the_pdf_optimize_preset_round_trips_by_name() {
         let optimize = JobPreset::Optimize(OptimizePreset::PdfOptimize);
         assert_eq!(
@@ -1173,6 +1273,46 @@ mod tests {
             panic!("a merge with a deleted file was retried");
         };
         assert!(message.contains("a.m4a"), "{message}");
+    }
+
+    #[test]
+    fn a_burn_in_keeps_its_subtitle_file_and_retry_checks_it() {
+        use crate::video_convert::Quality;
+        let dir = Dir::new();
+        let (mut store, _) = dir.store();
+        let video = dir.source("film.mkv", "video");
+        let subtitles = dir.source("film.srt", "subtitles");
+        let preset = BurnPreset {
+            video: Quality::Balanced,
+            max_size: None,
+            burn: BurnChoice::File(BurnFile { code_page: 1256 }),
+        };
+        let id = store
+            .queue_burn(video.clone(), Some(subtitles.clone()), preset)
+            .unwrap();
+        let track = store
+            .queue_burn(
+                video.clone(),
+                None,
+                BurnPreset {
+                    burn: BurnChoice::Track(2),
+                    ..preset
+                },
+            )
+            .unwrap();
+        drop(store);
+        let (mut store, _) = dir.store();
+        let job = store.get(&id).unwrap();
+        assert_eq!(job.preset, JobPreset::Burn(preset));
+        assert_eq!(job.also, std::slice::from_ref(&subtitles));
+        assert!(store.get(&track).unwrap().also.is_empty());
+
+        // Interrupted by the reopen; an edited subtitle file stops the retry.
+        fs::write(&subtitles.path, "subtitles, edited").unwrap();
+        let Err(JobError::SourceChanged(message)) = store.retry(&id) else {
+            panic!("a burn-in with an edited subtitle file was retried");
+        };
+        assert!(message.contains("film.srt"), "{message}");
     }
 
     #[test]
