@@ -71,6 +71,8 @@ The `subtitles` filter takes the subtitle file's path inside the filter graph te
 1. The option value: `\`, `'` and `:` get a backslash.
 2. The filter graph: `\`, `'`, `[`, `]`, `,` and `;` get a backslash.
 
+At both levels a space, tab, carriage return or line feed at either end of the value gets a backslash too, because FFmpeg trims those from the ends of a token.
+
 FFmpeg is started without a shell, so there is no third level. Unit tests cover each special character. Engine tests burn in from files whose paths hold an apostrophe, a colon after the drive letter, brackets, commas, a semicolon, spaces, and Arabic and Chinese characters.
 
 ## 7. Extracting

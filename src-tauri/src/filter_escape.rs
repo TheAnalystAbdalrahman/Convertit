@@ -13,11 +13,17 @@
 
 use std::path::Path;
 
-/// Escapes `value` with a backslash before each character in `special`.
+/// The characters FFmpeg trims from both ends of an unescaped token (`av_get_token`).
+const TRIMMED: [char; 4] = [' ', '\n', '\t', '\r'];
+
+/// Escapes `value` with a backslash before each character in `special`, and before a
+/// character FFmpeg would trim at either end, so that the token keeps it.
 fn escape(value: &str, special: &[char]) -> String {
     let mut escaped = String::with_capacity(value.len() + 8);
-    for c in value.chars() {
-        if special.contains(&c) {
+    let last = value.chars().count().saturating_sub(1);
+    for (position, c) in value.chars().enumerate() {
+        let at_end = position == 0 || position == last;
+        if special.contains(&c) || (at_end && TRIMMED.contains(&c)) {
             escaped.push('\\');
         }
         escaped.push(c);
@@ -26,7 +32,7 @@ fn escape(value: &str, special: &[char]) -> String {
 }
 
 /// A filter option value, escaped for both levels, so that `name=` followed by it is one
-/// option inside a filter graph.
+/// option inside a filter graph, whether or not another option follows it.
 pub fn filter_value(value: &str) -> String {
     let option = escape(value, &['\\', '\'', ':']);
     escape(&option, &['\\', '\'', '[', ']', ',', ';'])
@@ -44,60 +50,78 @@ pub fn filter_path(path: &Path) -> Option<String> {
 mod tests {
     use super::*;
 
-    /// FFmpeg's `av_get_token`: reads up to an unescaped character in `term`, dropping one
-    /// level of `\` escapes and `'` quotes, and trimming unquoted whitespace at the ends.
+    /// FFmpeg's `av_get_token` (libavutil/avstring.c), step for step: it skips the trimmed
+    /// characters, then reads up to an unescaped character in `term`. It drops a backslash
+    /// before any character but keeps one at the very end, drops the quotes of a closed
+    /// quote, and trims the trimmed characters from the end, but not escaped or closed-quoted
+    /// ones.
     fn get_token<'a>(input: &'a str, term: &[char]) -> (String, &'a str) {
+        let input = input.trim_start_matches(TRIMMED);
         let mut out = String::new();
         let mut end = 0;
-        let mut chars = input.char_indices().peekable();
-        while let Some(&(_, c)) = chars.peek() {
-            if c.is_ascii_whitespace() {
-                chars.next();
-            } else {
-                break;
-            }
-        }
         let mut rest = "";
-        while let Some((i, c)) = chars.next() {
+        let mut chars = input.char_indices().peekable();
+        while let Some(&(i, c)) = chars.peek() {
             if term.contains(&c) {
                 rest = &input[i..];
                 break;
             }
+            chars.next();
             if c == '\\' {
-                if let Some((_, next)) = chars.next() {
-                    out.push(next);
-                    end = out.len();
+                match chars.next() {
+                    Some((_, next)) => {
+                        out.push(next);
+                        end = out.len();
+                    }
+                    None => out.push(c),
                 }
             } else if c == '\'' {
+                let mut closed = false;
                 for (_, quoted) in chars.by_ref() {
                     if quoted == '\'' {
+                        closed = true;
                         break;
                     }
                     out.push(quoted);
                 }
-                end = out.len();
-            } else {
-                out.push(c);
-                if !c.is_ascii_whitespace() {
+                if closed {
                     end = out.len();
                 }
+            } else {
+                out.push(c);
             }
         }
-        out.truncate(end);
+        while out.len() > end && out.ends_with(TRIMMED) {
+            out.pop();
+        }
         (out, rest)
     }
 
-    /// What FFmpeg makes of `subtitles=filename=<value>:si=1` followed by `,scale=2:2`:
-    /// the filename option's value, and what is left of the graph after the filter.
-    fn parse(value: &str) -> (String, String) {
-        let graph = format!("subtitles=filename={value}:si=1,scale=2:2");
+    #[test]
+    fn the_model_reads_tokens_as_ffmpeg_does() {
+        let term = [':'];
+        assert_eq!(get_token(" \t a b \r\n:x", &term), ("a b".into(), ":x"));
+        // A backslash at the very end is kept; an unclosed quote protects nothing.
+        assert_eq!(get_token(r"a\", &term), (r"a\".into(), ""));
+        assert_eq!(get_token("a'b  ", &term), ("ab".into(), ""));
+        assert_eq!(get_token("'a  '", &term), ("a  ".into(), ""));
+        assert_eq!(get_token(r"a\  ", &term), ("a ".into(), ""));
+        // A form feed is not one of the trimmed characters.
+        assert_eq!(get_token("a\u{c}", &term), ("a\u{c}".into(), ""));
+    }
+
+    /// What FFmpeg makes of `subtitles=filename=<value>` and `others`, followed by
+    /// `,scale=2:2`: the filename option's value, and what is left of the graph after the
+    /// filter.
+    fn parse(value: &str, others: &str) -> (String, String) {
+        let graph = format!("subtitles=filename={value}{others},scale=2:2");
         // The graph parser takes the filter name, then its options up to `[],;`.
         let options = graph.strip_prefix("subtitles=").unwrap();
         let (options, after) = get_token(options, &['[', ']', ',', ';']);
         // The filter splits its options at `:`; `filename` is the first.
         let first = options.strip_prefix("filename=").unwrap();
-        let (filename, others) = get_token(first, &[':']);
-        assert_eq!(others, ":si=1", "the next option survives");
+        let (filename, rest) = get_token(first, &[':']);
+        assert_eq!(rest, others, "the next option survives");
         (filename, after.to_string())
     }
 
@@ -113,12 +137,22 @@ mod tests {
             r"C:\Films\=equals=\film.srt",
             r"C:\Films\:colon:\film.srt",
             "C:\\Films\\'''\\film.srt",
+            r"C:\Films\ends in a backslash\",
+            r"C:\Films\ends in spaces  ",
+            "  starts with spaces",
+            "\tC:\\Films\\tabs and line ends\r\n",
+            "  ",
+            " ",
+            "",
         ];
         for path in paths {
             let escaped = filter_path(Path::new(path)).unwrap();
-            let (filename, after) = parse(&escaped);
-            assert_eq!(filename, path, "escaped as {escaped}");
-            assert_eq!(after, ",scale=2:2", "the graph continues after {escaped}");
+            // The value reads the same whether another option follows it or not.
+            for others in [":si=1", ""] {
+                let (filename, after) = parse(&escaped, others);
+                assert_eq!(filename, path, "escaped as {escaped}");
+                assert_eq!(after, ",scale=2:2", "the graph continues after {escaped}");
+            }
         }
     }
 
@@ -132,6 +166,8 @@ mod tests {
         assert_eq!(filter_value(r"C:\a"), r"C\\:\\\\a");
         assert_eq!(filter_value("[x];y"), r"\[x\]\;y");
         assert_eq!(filter_value("plain name.srt"), "plain name.srt");
+        // One escaped character at each end keeps a whole run of spaces, at both levels.
+        assert_eq!(filter_value("  a  "), r"\\  a \\\ ");
     }
 
     #[cfg(windows)]
