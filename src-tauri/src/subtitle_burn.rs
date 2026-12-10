@@ -186,6 +186,7 @@ mod tests {
             channels: None,
             language: None,
             duration_seconds: None,
+            tagged_duration_seconds: None,
             details: StreamDetails::default(),
             labels: StreamLabels::default(),
         }

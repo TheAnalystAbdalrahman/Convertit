@@ -766,11 +766,17 @@ pub fn validate_output(
     }
     // Lengths are compared like for like. The output's video always has a length of its
     // own; it is compared with the source video's, which copied audio running longer does
-    // not hide. A source video with no length of its own, as in Matroska, leaves the whole
-    // files to compare. A source of unknown length leaves nothing to compare.
+    // not hide. In Matroska the video has no length of its own but the muxer usually tags
+    // one; without that, the whole files are compared, though subtitles that outlast the
+    // video make the source file longer. A source of unknown length leaves nothing to
+    // compare.
     let video_length =
         stream_length(output, video.index).ok_or(ValidationError::MissingDuration)?;
-    let (expected, found) = match stream_length(source, plan.video) {
+    let source_video = stream_length(source, plan.video).or_else(|| {
+        let stream = source.streams.iter().find(|s| s.index == plan.video);
+        positive(stream.and_then(|stream| stream.tagged_duration_seconds))
+    });
+    let (expected, found) = match source_video {
         Some(expected) => (Some(expected), video_length),
         None => match positive(source.duration_seconds) {
             Some(expected) => (
@@ -803,6 +809,7 @@ mod tests {
             channels: None,
             language: None,
             duration_seconds: Some(10.0),
+            tagged_duration_seconds: None,
             details: Default::default(),
             labels: Default::default(),
         }
@@ -1302,6 +1309,21 @@ mod tests {
             validate_output(&plan, &source, &output),
             Err(ValidationError::MissingDuration)
         );
+        // A tagged length stands for the video's own, so subtitles that outlast the video
+        // and stretch the source file do not count.
+        source.streams[0].tagged_duration_seconds = Some(20.0);
+        source.duration_seconds = Some(26.0);
+        output.duration_seconds = Some(20.5);
+        assert_eq!(validate_output(&plan, &source, &output), Ok(()));
+        output.streams[0].duration_seconds = Some(18.0);
+        assert_eq!(
+            validate_output(&plan, &source, &output),
+            Err(ValidationError::DurationMismatch {
+                expected: 20.0,
+                found: 18.0
+            })
+        );
+        source.streams[0].tagged_duration_seconds = None;
         // A source of unknown length, zero included, leaves nothing to compare, but the
         // output's video still needs a length.
         source.duration_seconds = Some(0.0);

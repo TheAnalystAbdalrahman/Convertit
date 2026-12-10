@@ -364,6 +364,37 @@ mod tests {
         assert_eq!(names(&tmp.0), ["tracks ü 音.mkv", "tracks ü 音.mp4"]);
     }
 
+    /// Matroska whose subtitles outlast the video: the file runs to the last cue, but the
+    /// output is checked against the video's own tagged length, so it passes.
+    #[test]
+    fn converts_matroska_whose_subtitles_outlast_the_video() {
+        let Some(engine) = engine() else { return };
+        let tmp = TempDir::new("outlast");
+        let cues = tmp.0.join("cues.srt");
+        fs::write(&cues, "1\r\n00:00:01,000 --> 00:00:04,000\r\nLate\r\n").unwrap();
+        let source = tmp.0.join("late.mkv");
+        #[rustfmt::skip]
+        let args = [
+            "-f", "lavfi", "-i", "color=c=black:s=64x36:r=25:d=2",
+            "-f", "lavfi", "-i", "sine=f=440:d=2", "-i", cues.to_str().unwrap(),
+            "-map", "0", "-map", "1", "-map", "2",
+            "-c:v", "mpeg4", "-c:a", "aac", "-c:s", "subrip", "-f", "matroska",
+        ];
+        ffmpeg(&engine, &args, &source);
+        let info = probe(&engine, &source);
+        assert!(info.duration_seconds.unwrap() > 3.9);
+        assert_eq!(info.streams[0].tagged_duration_seconds, Some(2.0));
+
+        let (end, _) = convert(&engine, &source, BALANCED);
+        let (output, _, note) = finished(end);
+        assert_eq!(
+            note.as_deref(),
+            Some("Not carried over: 1 subtitle track (SUBRIP).")
+        );
+        let length = probe(&engine, &output).streams[0].duration_seconds.unwrap();
+        assert!((length - 2.0).abs() < 0.1, "{length}");
+    }
+
     /// A turned MOV with AAC and MP3 tracks and a timecode: upright output at the cap,
     /// both tracks copied, and the timecode dropped with a notice.
     #[test]

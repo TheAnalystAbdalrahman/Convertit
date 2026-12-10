@@ -511,6 +511,7 @@ mod tests {
             channels,
             language: None,
             duration_seconds: Some(1.0),
+            tagged_duration_seconds: None,
             details: Default::default(),
             labels: Default::default(),
         }

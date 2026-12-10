@@ -25,7 +25,7 @@ const MAX_DETAIL_LEN: usize = 512;
 /// and HDR metadata take a few hundred bytes.
 const MAX_SIDE_DATA_LEN: usize = 4096;
 
-const SHOW_ENTRIES: &str = "format=format_name,duration:stream=index,codec_type,codec_name,codec_tag_string,channels,duration,profile,sample_rate,channel_layout,width,height,pix_fmt,sample_aspect_ratio,r_frame_rate,avg_frame_rate,time_base,bit_rate,extradata_size,extradata_hash,color_range,color_space,color_transfer,color_primaries,chroma_location,field_order:stream_tags=language,alpha_mode,title:stream_disposition=attached_pic,default,forced:stream_side_data_list";
+const SHOW_ENTRIES: &str = "format=format_name,duration:stream=index,codec_type,codec_name,codec_tag_string,channels,duration,profile,sample_rate,channel_layout,width,height,pix_fmt,sample_aspect_ratio,r_frame_rate,avg_frame_rate,time_base,bit_rate,extradata_size,extradata_hash,color_range,color_space,color_transfer,color_primaries,chroma_location,field_order:stream_tags=language,alpha_mode,title,DURATION:stream_disposition=attached_pic,default,forced:stream_side_data_list";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProbeError {
@@ -108,6 +108,9 @@ pub struct StreamInfo {
     pub language: Option<String>,
     /// The stream's own length, which can differ from the file's.
     pub duration_seconds: Option<f64>,
+    /// The length a Matroska muxer wrote in the track's `DURATION` tag, for tracks that
+    /// have no length of their own there. Only a check of a conversion's length reads it.
+    pub tagged_duration_seconds: Option<f64>,
     /// What joining files without re-encoding must find equal in each.
     pub details: StreamDetails,
     /// What tells tracks apart in a list, which joining does not compare.
@@ -253,6 +256,8 @@ struct RawTags {
     language: Option<String>,
     alpha_mode: Option<String>,
     title: Option<String>,
+    #[serde(rename = "DURATION")]
+    duration: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -296,6 +301,7 @@ pub fn parse_probe_output(stdout: &[u8]) -> Result<MediaInfo, ProbeError> {
             language: bounded(stream.tags.language, MAX_LANGUAGE_LEN)
                 .filter(|language| !language.eq_ignore_ascii_case("und")),
             duration_seconds: stream.duration.as_deref().and_then(parse_duration),
+            tagged_duration_seconds: stream.tags.duration.as_deref().and_then(parse_clock),
             details: StreamDetails {
                 profile: detail(stream.profile, &mut truncated),
                 sample_rate: stream
@@ -410,6 +416,26 @@ fn parse_duration(value: &str) -> Option<f64> {
         .parse::<f64>()
         .ok()
         .filter(|seconds| seconds.is_finite() && *seconds >= 0.0)
+}
+
+/// A length written as `h:mm:ss.fraction`, as Matroska muxers tag each track.
+fn parse_clock(value: &str) -> Option<f64> {
+    let [hours, minutes, seconds] = value.trim().split(':').collect::<Vec<_>>()[..] else {
+        return None;
+    };
+    let digits = |part: &str, dot: bool| {
+        !part.is_empty()
+            && part
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (dot && b == b'.'))
+    };
+    if !(digits(hours, false) && digits(minutes, false) && digits(seconds, true)) {
+        return None;
+    }
+    let (hours, minutes) = (hours.parse::<u32>().ok()?, minutes.parse::<u32>().ok()?);
+    let seconds = parse_duration(seconds)?;
+    (minutes < 60 && seconds < 60.0)
+        .then(|| f64::from(hours) * 3600.0 + f64::from(minutes) * 60.0 + seconds)
 }
 
 #[cfg(test)]
@@ -530,6 +556,38 @@ mod tests {
         assert_eq!(details[2].profile, None);
         assert!(details[2].truncated);
         assert_eq!(details[2].alpha_mode.as_deref(), Some("1"));
+    }
+
+    #[test]
+    fn reads_the_length_a_matroska_muxer_tags_on_each_track() {
+        let json = r#"{"streams":[
+            {"index":0,"codec_type":"video","tags":{"DURATION":"00:00:03.000000000"}},
+            {"index":1,"codec_type":"subtitle","duration":"1.5",
+             "tags":{"DURATION":"01:02:03.500000000"}},
+            {"index":2,"codec_type":"audio","tags":{"DURATION":"3.0"}}],
+            "format":{"format_name":"matroska,webm","duration":"4.0"}}"#;
+        let info = parse_probe_output(json.as_bytes()).unwrap();
+        let tagged: Vec<_> = info
+            .streams
+            .iter()
+            .map(|s| s.tagged_duration_seconds)
+            .collect();
+        assert_eq!(tagged, [Some(3.0), Some(3723.5), None]);
+        assert_eq!(info.streams[0].duration_seconds, None);
+        assert_eq!(info.streams[1].duration_seconds, Some(1.5));
+        for refused in [
+            "",
+            "1:2",
+            "0:60:00",
+            "0:00:60",
+            "-1:00:00",
+            "0:0:1e3",
+            "a:00:01",
+            "0:00:01:0",
+        ] {
+            assert_eq!(parse_clock(refused), None, "{refused}");
+        }
+        assert_eq!(parse_clock(" 0:00:00.5 "), Some(0.5));
     }
 
     #[test]
