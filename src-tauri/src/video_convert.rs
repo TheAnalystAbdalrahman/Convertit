@@ -365,7 +365,9 @@ pub fn bitrate(quality: Quality, width: u32, height: u32, fps: f64, source: Opti
 
 /// The complete FFmpeg argument vector. `output` is the reserved temporary file, which
 /// FFmpeg overwrites in place (`-y`); both paths get the `file:` prefix, and the muxer is
-/// named because the temporary name has no media extension.
+/// named because the temporary name has no media extension. The job calls
+/// `ffmpeg_args_with`; this is the plain conversion's arguments, which the tests compare.
+#[cfg(test)]
 pub fn ffmpeg_args(
     plan: &VideoPlan,
     input: &Path,

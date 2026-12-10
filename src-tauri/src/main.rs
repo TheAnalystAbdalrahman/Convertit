@@ -779,6 +779,7 @@ fn convert_one(
             &|| app.state::<media_inspect::EngineCache>().get(),
             &|| app.state::<pdf_engine::PdfEngineCache>().get(),
             &|| app.state::<heif_engine::HeifEngineCache>().get(),
+            &*history,
         );
         // If this cannot be saved, the next launch marks the job interrupted and removes
         // any output it left.
@@ -820,6 +821,7 @@ fn run_preset(
     engine: &dyn Fn() -> Result<engine_locator::Engine, String>,
     pdf_engine: &dyn Fn() -> Result<pdf_engine::PdfEngine, String>,
     heif_engine: &dyn Fn() -> Result<heif_engine::HeifEngine, String>,
+    ledger: &dyn job_history::Ledger,
 ) -> convert_job::JobEnd {
     match preset {
         job_store::JobPreset::Media(preset) => match engine() {
@@ -850,6 +852,37 @@ fn run_preset(
                 reserved,
                 report,
             ),
+            Err(message) => convert_job::JobEnd::Failed {
+                message,
+                cleaned: true,
+            },
+        },
+        job_store::JobPreset::Burn(preset) => match engine() {
+            Ok(engine) => {
+                let burn = match preset.burn {
+                    job_store::BurnChoice::Track(index) => video_job::Burn {
+                        source: subtitle_burn::BurnSource::Track(index),
+                        file: None,
+                        code_page: 0,
+                        ledger,
+                    },
+                    job_store::BurnChoice::File(file) => video_job::Burn {
+                        source: subtitle_burn::BurnSource::File,
+                        file: also.first().map(PathBuf::as_path),
+                        code_page: file.code_page,
+                        ledger,
+                    },
+                };
+                video_job::run_burn(
+                    &engine,
+                    source,
+                    preset.video_preset(),
+                    burn,
+                    cancel,
+                    reserved,
+                    report,
+                )
+            }
             Err(message) => convert_job::JobEnd::Failed {
                 message,
                 cleaned: true,
@@ -1248,6 +1281,11 @@ fn batch_sources(
     }
     if matches!(preset, job_store::JobPreset::ExtractSubtitles(_)) {
         return Err("Subtitles are saved one video at a time, not converted as a batch.".into());
+    }
+    if matches!(preset, job_store::JobPreset::Burn(_)) {
+        return Err(
+            "Subtitles are burned in one video at a time, not converted as a batch.".into(),
+        );
     }
     if items.is_empty() {
         return Err("Choose at least one file to convert.".into());
@@ -1937,6 +1975,17 @@ fn main() -> Result<(), tauri::Error> {
 mod tests {
     use super::*;
 
+    /// A ledger for jobs that reserve nothing outside their output.
+    struct NoLedger;
+
+    impl job_history::Ledger for NoLedger {
+        fn record(&self, _: &job_store::Partial) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn forget(&self, _: &job_store::Partial) {}
+    }
+
     #[test]
     fn images_and_pdfs_are_inspected_without_the_media_engine() {
         let dir =
@@ -2085,6 +2134,7 @@ mod tests {
             &|| panic!("images do not need the media engine"),
             &|| panic!("images do not need the PDF engine"),
             &|| panic!("these jobs do not need the HEIC and AVIF reader"),
+            &NoLedger,
         );
         let convert_job::JobEnd::Finished { output, .. } = end else {
             panic!("the image did not convert: {end:?}");
@@ -2103,6 +2153,7 @@ mod tests {
             &|| Err("The media engine is missing.".into()),
             &|| panic!("media jobs do not need the PDF engine"),
             &|| panic!("these jobs do not need the HEIC and AVIF reader"),
+            &NoLedger,
         );
         assert!(matches!(
             end,
@@ -2123,6 +2174,7 @@ mod tests {
             &|| Err("The media engine is missing.".into()),
             &|| panic!("media jobs do not need the PDF engine"),
             &|| panic!("these jobs do not need the HEIC and AVIF reader"),
+            &NoLedger,
         );
         assert!(matches!(
             end,
@@ -2144,6 +2196,7 @@ mod tests {
             &|| panic!("PDF merges do not need the media engine"),
             &|| Err("The PDF engine is missing.".into()),
             &|| panic!("these jobs do not need the HEIC and AVIF reader"),
+            &NoLedger,
         );
         assert!(matches!(
             end,
@@ -2517,6 +2570,16 @@ mod tests {
                 .unwrap_err()
                 .contains("one video at a time")
         );
+        let burn = job_store::JobPreset::Burn(job_store::BurnPreset {
+            video: video_convert::Quality::Balanced,
+            max_size: None,
+            burn: job_store::BurnChoice::Track(2),
+        });
+        assert!(
+            batch_sources(&selection, generation, &items(&[0]), burn)
+                .unwrap_err()
+                .contains("one video at a time")
+        );
     }
 
     #[test]
@@ -2674,6 +2737,7 @@ mod tests {
                 &|| Ok(engine.clone()),
                 &|| panic!("media jobs do not need the PDF engine"),
                 &|| panic!("these jobs do not need the HEIC and AVIF reader"),
+                &NoLedger,
             );
             let (state, details) = job_history::ending(&end);
             history
