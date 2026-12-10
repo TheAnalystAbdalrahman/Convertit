@@ -488,6 +488,7 @@ mod tests {
             channels: Some(channels),
             language: None,
             duration_seconds: None,
+            tagged_duration_seconds: None,
             details: StreamDetails {
                 profile: Some("LC".into()),
                 sample_rate: Some(rate),
@@ -510,6 +511,7 @@ mod tests {
             channels: None,
             language: None,
             duration_seconds: None,
+            tagged_duration_seconds: None,
             details: StreamDetails {
                 profile: Some("High".into()),
                 width: Some(width),

@@ -489,6 +489,7 @@ mod tests {
             channels: (kind == StreamKind::Audio).then_some(2),
             language: None,
             duration_seconds: None,
+            tagged_duration_seconds: None,
             details: StreamDetails {
                 sample_rate: (kind == StreamKind::Audio).then_some(48_000),
                 width: (kind == StreamKind::Video).then_some(160),
