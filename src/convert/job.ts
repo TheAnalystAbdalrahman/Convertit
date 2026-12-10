@@ -1,6 +1,7 @@
 /** Convert job model: what can be converted, and how a running job reads on the page. */
 import type { Message, Translate } from '../i18n/i18n';
 import { IMAGE_FORMAT_NAMES, type FileDetail, type ImageFormat } from './inspection';
+import type { ExtractSubtitlesPreset } from '../subtitles/model';
 
 export type AudioPreset = 'mp3' | 'original' | 'm4aCopy' | 'mp3Small' | 'm4aSmall' | 'wav' | 'flac';
 export type ImageQuality = 'high' | 'balanced' | 'small';
@@ -64,7 +65,8 @@ export interface PdfProtectPreset {
 /** What a recorded job did: a conversion's preset, `'merge'` for files joined into one, a
  * part cut out of a file, pages copied out of a PDF, `'pdfOptimize'` for a PDF made
  * smaller, a change to a PDF's pages, an image's metadata removed, a PDF protected with a
- * password, or `'pdfUnlock'` for a PDF's password removed. */
+ * password, `'pdfUnlock'` for a PDF's password removed, or a video's subtitle track saved
+ * as text. */
 export type JobPreset =
   | Preset
   | 'merge'
@@ -74,7 +76,8 @@ export type JobPreset =
   | PdfEditPreset
   | MetadataPreset
   | PdfProtectPreset
-  | 'pdfUnlock';
+  | 'pdfUnlock'
+  | ExtractSubtitlesPreset;
 
 export function isCutPreset(preset: JobPreset): preset is CutPreset {
   return typeof preset === 'object' && 'part' in preset;
@@ -94,6 +97,10 @@ export function isMetadataPreset(preset: JobPreset): preset is MetadataPreset {
 
 export function isPdfProtectPreset(preset: JobPreset): preset is PdfProtectPreset {
   return typeof preset === 'object' && 'pdfProtect' in preset;
+}
+
+export function isExtractSubtitlesPreset(preset: JobPreset): preset is ExtractSubtitlesPreset {
+  return typeof preset === 'object' && 'extractSubtitles' in preset;
 }
 
 /** A time as people read it, as Rust writes it: `0:05`, `1:02:03` or `1:05.25`. */
@@ -169,6 +176,7 @@ export function presetLabel(preset: JobPreset, t: Translate): string {
   }
   if (isPdfProtectPreset(preset)) return t('preset.protectPdf');
   if (preset === 'pdfUnlock') return t('preset.unlockPdf');
+  if (isExtractSubtitlesPreset(preset)) return t('preset.saveSubtitles');
   if (isPdfEditPreset(preset)) {
     const { pdfEdit } = preset;
     if (pdfEdit === 'delete') return t('preset.deletePages');

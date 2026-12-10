@@ -22,6 +22,7 @@ import { RenameWorkspace } from './rename/RenameWorkspace';
 import { PagesPanel } from './pages/PagesPanel';
 import { PasswordsPanel } from './passwords/PasswordsPanel';
 import { SplitPanel } from './split/SplitPanel';
+import { SubtitlesPanel } from './subtitles/SubtitlesPanel';
 import { TagsPanel } from './tags/TagsPanel';
 import { StatusLine } from './StatusLine';
 import {
@@ -307,6 +308,14 @@ function InputPicker({
           names={names}
           details={details}
           unreadable={unreadable}
+          onEnded={onJobEnded}
+        />
+        <SubtitlesPanel
+          desktop={desktop}
+          selection={selection}
+          generation={generation}
+          names={names}
+          details={details}
           onEnded={onJobEnded}
         />
       </div>
