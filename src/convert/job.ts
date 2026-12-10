@@ -1,7 +1,7 @@
 /** Convert job model: what can be converted, and how a running job reads on the page. */
 import type { Message, Translate } from '../i18n/i18n';
 import { IMAGE_FORMAT_NAMES, type FileDetail, type ImageFormat } from './inspection';
-import type { ExtractSubtitlesPreset } from '../subtitles/model';
+import type { BurnPreset, ExtractSubtitlesPreset } from '../subtitles/model';
 
 export type AudioPreset = 'mp3' | 'original' | 'm4aCopy' | 'mp3Small' | 'm4aSmall' | 'wav' | 'flac';
 export type ImageQuality = 'high' | 'balanced' | 'small';
@@ -65,8 +65,8 @@ export interface PdfProtectPreset {
 /** What a recorded job did: a conversion's preset, `'merge'` for files joined into one, a
  * part cut out of a file, pages copied out of a PDF, `'pdfOptimize'` for a PDF made
  * smaller, a change to a PDF's pages, an image's metadata removed, a PDF protected with a
- * password, `'pdfUnlock'` for a PDF's password removed, or a video's subtitle track saved
- * as text. */
+ * password, `'pdfUnlock'` for a PDF's password removed, a video's subtitle track saved as
+ * text, or a video converted with subtitles burned in. */
 export type JobPreset =
   | Preset
   | 'merge'
@@ -77,7 +77,8 @@ export type JobPreset =
   | MetadataPreset
   | PdfProtectPreset
   | 'pdfUnlock'
-  | ExtractSubtitlesPreset;
+  | ExtractSubtitlesPreset
+  | BurnPreset;
 
 export function isCutPreset(preset: JobPreset): preset is CutPreset {
   return typeof preset === 'object' && 'part' in preset;
@@ -103,6 +104,10 @@ export function isExtractSubtitlesPreset(preset: JobPreset): preset is ExtractSu
   return typeof preset === 'object' && 'extractSubtitles' in preset;
 }
 
+export function isBurnPreset(preset: JobPreset): preset is BurnPreset {
+  return typeof preset === 'object' && 'burn' in preset;
+}
+
 /** A time as people read it, as Rust writes it: `0:05`, `1:02:03` or `1:05.25`. */
 export function clock(ms: number): string {
   const hours = Math.floor(ms / 3_600_000);
@@ -118,8 +123,9 @@ export function isImagePreset(preset: Preset): preset is ImagePreset {
   return typeof preset === 'object' && 'format' in preset;
 }
 
+/** A video conversion, without subtitles burned in. */
 export function isVideoPreset(preset: JobPreset): preset is VideoPreset {
-  return typeof preset === 'object' && 'video' in preset;
+  return typeof preset === 'object' && 'video' in preset && !('burn' in preset);
 }
 
 const AUDIO_PRESETS = ['mp3', 'original', 'mp3Small', 'm4aSmall', 'wav', 'flac'] as const satisfies AudioPreset[];
@@ -198,11 +204,12 @@ export function presetLabel(preset: JobPreset, t: Translate): string {
       ? t('preset.splitFast', times)
       : t('preset.splitAccurate', { ...times, preset: presetLabel(cut.accurate, t) });
   }
-  if (isVideoPreset(preset)) {
-    const label = (VIDEO_QUALITIES as readonly string[]).includes(preset.video)
+  if (isVideoPreset(preset) || isBurnPreset(preset)) {
+    const quality = (VIDEO_QUALITIES as readonly string[]).includes(preset.video)
       ? t(`preset.video.${preset.video}.label`)
       : `MP4, ${preset.video}`;
-    return preset.maxSize ? t('preset.videoUpTo', { preset: label, size: preset.maxSize }) : label;
+    const label = preset.maxSize ? t('preset.videoUpTo', { preset: quality, size: preset.maxSize }) : quality;
+    return isBurnPreset(preset) ? t('preset.burnSubtitles', { preset: label }) : label;
   }
   if (preset === 'm4aCopy') return t('preset.m4aCopy');
   if (!isImagePreset(preset)) return isAudioPreset(preset) ? t(`preset.audio.${preset}.label`) : preset;
