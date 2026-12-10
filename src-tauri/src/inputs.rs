@@ -31,6 +31,8 @@ pub const CONVERT_EXTENSIONS: [&str; 14] = [
     "mp4", "mov", "mkv", "webm", "m4a", "wav", "jpg", "jpeg", "png", "webp", "heic", "heif",
     "avif", "pdf",
 ];
+/// External subtitle files that can be burned into a video (#132).
+pub const SUBTITLE_EXTENSIONS: [&str; 3] = ["srt", "ass", "ssa"];
 pub const MAX_OFFERED_ITEMS: usize = 1000;
 pub const TOO_MANY_ITEMS: &str = "You can add up to 1,000 items at a time.";
 
@@ -153,6 +155,13 @@ enum Kind {
 /// Applies the module policy to the dialog's or a drop's items. Blocking; never recursive.
 pub fn classify(offered: &[PathBuf]) -> Result<Accepted, &'static str> {
     classify_with(offered, local_volume, has_convert_extension)
+}
+
+/// [`classify`] for a subtitle file to burn in.
+pub fn classify_subtitles(offered: &[PathBuf]) -> Result<Accepted, &'static str> {
+    classify_with(offered, local_volume, |path| {
+        has_extension(path, &SUBTITLE_EXTENSIONS)
+    })
 }
 
 /// [`classify`] for tools that take any kind of file, such as Rename.
@@ -418,6 +427,20 @@ mod tests {
             classify_any_file(&[text.clone(), tmp.0.clone(), raw.clone()]).expect("within limit");
         assert_eq!(accepted.paths, vec![text, raw]);
         assert_eq!(accepted.skipped.folders, 1);
+    }
+
+    #[test]
+    fn subtitle_mode_accepts_only_subtitle_files() {
+        let tmp = TempDir::new("subtitles");
+        let srt = tmp.file("film.ar.srt");
+        let ass = tmp.file("Film.ASS");
+        let ssa = tmp.file("old.ssa");
+        let video = tmp.file("film.mkv");
+        let text = tmp.file("film.txt");
+        let accepted = classify_subtitles(&[srt.clone(), ass.clone(), ssa.clone(), video, text])
+            .expect("within limit");
+        assert_eq!(accepted.paths, vec![srt, ass, ssa]);
+        assert_eq!(accepted.skipped.unsupported, 2);
     }
 
     #[test]
