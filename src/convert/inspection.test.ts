@@ -81,8 +81,10 @@ test('summaries count subtitle tracks, in English and Arabic', () => {
   const counted = (count: number) => describe(film(count), arabic).split(' · ').at(-1);
   assert.strictEqual(counted(1), 'مسار ترجمة واحد');
   assert.strictEqual(counted(2), 'مسارا ترجمة');
-  assert.strictEqual(counted(3), '3 مسارات ترجمة');
-  assert.strictEqual(counted(11), '11 مسار ترجمة');
+  // Counts are written in the language's own digits, as the page shows them.
+  const digits = new Intl.NumberFormat('ar');
+  assert.strictEqual(counted(3), `${digits.format(3)} مسارات ترجمة`);
+  assert.strictEqual(counted(11), `${digits.format(11)} مسار ترجمة`);
 });
 
 test('images read as their type and shown size, and updates become details', () => {
