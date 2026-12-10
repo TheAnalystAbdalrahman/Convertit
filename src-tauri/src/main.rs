@@ -309,6 +309,8 @@ async fn choose_input_files(
         .ok_or_else(|| "Choose files from the Convert workspace.".to_string())?;
 
     // The dialog and the metadata checks are blocking: neither runs on the main thread.
+    const SUPPORTED_FILES: &str =
+        "Supported files (MP4, MOV, MKV, WebM, M4A, WAV, JPEG, PNG, WebP, HEIC, AVIF, PDF)";
     let parent = window.clone();
     let classified = tauri::async_runtime::spawn_blocking(move || {
         let picked = parent
@@ -316,15 +318,15 @@ async fn choose_input_files(
             .file()
             .set_parent(&parent)
             .set_title("Choose media files, images or PDFs")
-            .add_filter(
-                "Supported files (MP4, MOV, MKV, WebM, M4A, WAV, JPEG, PNG, WebP, PDF)",
-                &inputs::CONVERT_EXTENSIONS,
-            )
+            .add_filter(SUPPORTED_FILES, &inputs::CONVERT_EXTENSIONS)
             .add_filter(
                 "Media (MP4, MOV, MKV, WebM, M4A, WAV)",
                 &inputs::MEDIA_EXTENSIONS,
             )
-            .add_filter("Images (JPEG, PNG, WebP)", &inputs::IMAGE_EXTENSIONS)
+            .add_filter(
+                "Images (JPEG, PNG, WebP, HEIC, AVIF)",
+                &inputs::IMAGE_EXTENSIONS,
+            )
             .add_filter("PDF documents (PDF)", &inputs::PDF_EXTENSIONS)
             .blocking_pick_files()
             .filter(|files| !files.is_empty())?;
@@ -1247,7 +1249,7 @@ fn batch_sources(
     if matches!(preset, job_store::JobPreset::Metadata(_))
         && !sources
             .iter()
-            .all(|source| inputs::has_image_extension(source))
+            .all(|source| inputs::has_metadata_extension(source))
     {
         return Err("Metadata can only be removed from JPEG, PNG and WebP images.".into());
     }
@@ -1962,6 +1964,25 @@ mod tests {
             panic!("a media file without FFmpeg should fail on its own");
         };
         assert_eq!(error, "FFmpeg is missing.");
+        assert_eq!(media_asked.get(), 1);
+
+        // A HEIC is read from its boxes, with no engine at all.
+        let heic = dir.join("photo.HEIC");
+        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../fixtures/heif/grid-rotated.heic");
+        std::fs::copy(fixture, &heic).unwrap();
+        let InspectUpdate::File {
+            image: Some(image),
+            error: None,
+            ..
+        } = inspect_one(3, &heic, &counting_media, &no_pdf)
+        else {
+            panic!("the HEIC was not inspected");
+        };
+        assert_eq!(
+            (image.format, image.width, image.height),
+            (image_convert::SourceFormat::Heic, 112, 176)
+        );
         assert_eq!(media_asked.get(), 1);
         let _ = std::fs::remove_dir_all(&dir);
     }

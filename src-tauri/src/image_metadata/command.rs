@@ -100,7 +100,7 @@ fn read_all(
 
 /// What the metadata of the chosen file `path`, at `index`, holds.
 fn read_one(index: usize, path: &Path) -> MetadataUpdate {
-    let read = if inputs::has_image_extension(path) {
+    let read = if inputs::has_metadata_extension(path) {
         image_convert::read_source(path).and_then(|bytes| {
             inspect(&bytes).map_err(|_| {
                 "This file is not a JPEG, PNG or WebP that can be read, or its metadata is \

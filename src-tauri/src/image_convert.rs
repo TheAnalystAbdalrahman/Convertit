@@ -141,10 +141,10 @@ impl std::fmt::Display for ImageError {
         match self {
             Self::Unsupported(Some(name)) => write!(
                 f,
-                "{name} images are not supported. Choose JPEG, PNG or WebP files."
+                "{name} images are not supported. Choose JPEG, PNG, WebP, HEIC or AVIF files."
             ),
             Self::Unsupported(None) => {
-                f.write_str("This is not a JPEG, PNG or WebP image, so it cannot be converted.")
+                f.write_str("This is not a JPEG, PNG, WebP, HEIC or AVIF image, so it cannot be converted.")
             }
             Self::Animated => f.write_str(
                 "Animated WebP images are not supported: only the first frame would be kept.",
@@ -1723,8 +1723,8 @@ mod tests {
             assert_eq!(decode(bytes).unwrap_err(), ImageError::Unsupported(name));
         }
         assert_eq!(
-            ImageError::Unsupported(Some("HEIC")).to_string(),
-            "HEIC images are not supported. Choose JPEG, PNG or WebP files."
+            ImageError::Unsupported(Some("GIF")).to_string(),
+            "GIF images are not supported. Choose JPEG, PNG, WebP, HEIC or AVIF files."
         );
         assert_eq!(sniff(&[]), Err(ImageError::Unsupported(None)));
     }
