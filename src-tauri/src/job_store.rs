@@ -168,7 +168,8 @@ pub struct Details {
 /// (#129), stored as an object with `metadata`, or a PDF protected with a password (#127),
 /// stored as an object with `pdfProtect`, or a PDF's password removed (#127), stored as
 /// `"pdfUnlock"`; a password is never stored. A video converted to MP4 (#23) is stored as
-/// an object with `video`.
+/// an object with `video`, and a subtitle track saved as text (#132) as an object with
+/// `extractSubtitles`, the track's stream index.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum JobPreset {
@@ -183,6 +184,15 @@ pub enum JobPreset {
     PdfProtect(PdfProtectPreset),
     PdfUnlock(UnlockPreset),
     Video(crate::video_convert::VideoPreset),
+    ExtractSubtitles(ExtractSubtitlesPreset),
+}
+
+/// Subtitle stream `extract_subtitles` of a video saved as a text file, stored as
+/// `{"extractSubtitles":2}`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ExtractSubtitlesPreset {
+    pub extract_subtitles: u32,
 }
 
 /// Metadata removed from an image into a new file, stored as `{"metadata":"location"}` or
@@ -938,6 +948,26 @@ mod tests {
             assert_eq!(serde_json::from_str::<JobPreset>(stored).unwrap(), preset);
         }
         for refused in [r#"{"video":"best"}"#, r#"{"video":"balanced","track":1}"#] {
+            assert!(
+                serde_json::from_str::<JobPreset>(refused).is_err(),
+                "{refused}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_subtitle_extraction_is_stored_with_its_stream_index() {
+        let preset = JobPreset::ExtractSubtitles(ExtractSubtitlesPreset {
+            extract_subtitles: 3,
+        });
+        let stored = r#"{"extractSubtitles":3}"#;
+        assert_eq!(serde_json::to_string(&preset).unwrap(), stored);
+        assert_eq!(serde_json::from_str::<JobPreset>(stored).unwrap(), preset);
+        for refused in [
+            r#"{"extractSubtitles":-1}"#,
+            r#"{"extractSubtitles":"3"}"#,
+            r#"{"extractSubtitles":3,"track":1}"#,
+        ] {
             assert!(
                 serde_json::from_str::<JobPreset>(refused).is_err(),
                 "{refused}"
