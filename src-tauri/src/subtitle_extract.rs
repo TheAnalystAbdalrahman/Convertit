@@ -1,9 +1,9 @@
 //! Lists a video's subtitle tracks and plans saving one as a text file (#132,
 //! docs/architecture/subtitles.md section 7).
 //!
-//! Everything here is pure, like `video_convert`: it sorts the tracks, names the output and
-//! builds the fixed FFmpeg argument vector. Running FFmpeg, counting the output's cues and
-//! publishing it are separate steps.
+//! Everything here is pure, like `video_convert`: it sorts the tracks, names the output,
+//! builds the fixed FFmpeg and FFprobe argument vectors and compares the cues. Running them
+//! and publishing the output is `subtitle_job`.
 
 // The extraction job uses this module in a later PR.
 #![cfg_attr(not(test), allow(dead_code))]
@@ -137,6 +137,8 @@ pub enum ExtractError {
     /// Carries the codec, or the container's tag when there is no codec.
     Unreadable(String),
     RelativePath,
+    /// The track holds no cues, so there is nothing to save.
+    NoCues,
 }
 
 impl fmt::Display for ExtractError {
@@ -155,6 +157,9 @@ impl fmt::Display for ExtractError {
                 name.to_uppercase()
             ),
             Self::RelativePath => f.write_str("The file path is not absolute."),
+            Self::NoCues => {
+                f.write_str("This subtitle track holds no cues, so there is nothing to save.")
+            }
         }
     }
 }
@@ -258,6 +263,18 @@ pub enum CheckError {
         found: Option<String>,
     },
     NotUtf8,
+    /// FFprobe's list of cues could not be read.
+    UnreadableCues,
+    /// The saved file holds a different number of cues than the source track.
+    CueCount {
+        expected: usize,
+        found: usize,
+    },
+    /// A source cue has no saved cue with its timing and, when the track was copied, its
+    /// bytes. `start_ms` is the source cue's start.
+    CueChanged {
+        start_ms: Option<i64>,
+    },
 }
 
 impl fmt::Display for CheckError {
@@ -273,6 +290,19 @@ impl fmt::Display for CheckError {
                 expected.to_uppercase()
             ),
             Self::NotUtf8 => f.write_str("The saved subtitles were not UTF-8 text."),
+            Self::UnreadableCues => f.write_str("The subtitles' cues could not be read."),
+            Self::CueCount { expected, found } => write!(
+                f,
+                "The saved subtitles held {found} cues instead of the track's {expected}."
+            ),
+            Self::CueChanged { start_ms } => match start_ms {
+                Some(ms) => write!(
+                    f,
+                    "The track's cue at {} is not in the saved subtitles as it was.",
+                    clock(*ms)
+                ),
+                None => f.write_str("A cue of the track is not in the saved subtitles as it was."),
+            },
         }
     }
 }
@@ -303,6 +333,199 @@ pub fn check_text(bytes: &[u8]) -> Result<(), CheckError> {
     std::str::from_utf8(bytes)
         .map(|_| ())
         .map_err(|_| CheckError::NotUtf8)
+}
+
+/// One cue as FFprobe reads it: when it starts and how long it shows, in milliseconds, its
+/// size in bytes and the SHA-256 of its bytes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Cue {
+    pub start_ms: Option<i64>,
+    pub duration_ms: Option<i64>,
+    pub size: u64,
+    pub hash: String,
+}
+
+/// ASS keeps times in hundredths of a second; SubRip and WebVTT in thousandths.
+const TIME_TOLERANCE_MS: u64 = 10;
+
+/// The largest time, in seconds, read from FFprobe.
+const MAX_SECONDS: f64 = 1e9;
+
+/// MP4's `mov_text` clears the screen with a sample holding only its two-byte text length.
+const EMPTY_MOV_TEXT_SIZE: u64 = 2;
+
+/// FFprobe's arguments to list the cues of stream `index` of `input`, or of its first
+/// subtitle stream: one `start,duration,size,SHA256:hash` line each.
+pub fn cue_args(input: &Path, index: Option<u32>) -> Result<Vec<OsString>, ExtractError> {
+    if !input.is_absolute() {
+        return Err(ExtractError::RelativePath);
+    }
+    let stream = index.map_or_else(|| "s:0".to_string(), |index| index.to_string());
+    let mut args: Vec<OsString> = [
+        "-hide_banner",
+        "-v",
+        "error",
+        "-protocol_whitelist",
+        "file",
+        "-select_streams",
+        &stream,
+        "-show_data_hash",
+        "SHA256",
+        "-show_entries",
+        "packet=pts_time,duration_time,size,data_hash",
+        "-of",
+        "csv=p=0",
+        "-i",
+    ]
+    .into_iter()
+    .map(OsString::from)
+    .collect();
+    args.push(prefixed(input));
+    Ok(args)
+}
+
+/// Reads the cues `cue_args` lists.
+pub fn parse_cues(stdout: &[u8]) -> Result<Vec<Cue>, CheckError> {
+    let text = std::str::from_utf8(stdout).map_err(|_| CheckError::UnreadableCues)?;
+    let ms = |value: &str| -> Result<Option<i64>, CheckError> {
+        if value == "N/A" {
+            return Ok(None);
+        }
+        let seconds: f64 = value.parse().map_err(|_| CheckError::UnreadableCues)?;
+        // Over a million hours is no real time, and its milliseconds might not fit in i64.
+        if !seconds.is_finite() || seconds.abs() > MAX_SECONDS {
+            return Err(CheckError::UnreadableCues);
+        }
+        Ok(Some((seconds * 1000.0).round() as i64))
+    };
+    text.lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| {
+            let [start, duration, size, hash] = line
+                .trim()
+                .split(',')
+                .collect::<Vec<_>>()
+                .try_into()
+                .map_err(|_| CheckError::UnreadableCues)?;
+            let hash = hash
+                .strip_prefix("SHA256:")
+                .ok_or(CheckError::UnreadableCues)?;
+            Ok(Cue {
+                start_ms: ms(start)?,
+                duration_ms: ms(duration)?,
+                size: size.parse().map_err(|_| CheckError::UnreadableCues)?,
+                hash: hash.to_string(),
+            })
+        })
+        .collect()
+}
+
+/// The source track's cues the saved file must hold: all of them, but for MP4's empty
+/// samples when the track is converted.
+pub fn expected_cues<'a>(plan: &ExtractPlan, source: &'a [Cue]) -> Vec<&'a Cue> {
+    source
+        .iter()
+        .filter(|cue| !(plan.converted && cue.size <= EMPTY_MOV_TEXT_SIZE))
+        .collect()
+}
+
+/// Checks that the saved file holds every expected cue with its timing, to ASS's
+/// hundredth of a second, and, when the track was copied, with the same bytes. Each source
+/// cue is paired with its own saved cue, so rounding cannot pair two cues that start
+/// together the wrong way round.
+pub fn check_cues(plan: &ExtractPlan, source: &[Cue], saved: &[Cue]) -> Result<(), CheckError> {
+    let mut expected = expected_cues(plan, source);
+    if expected.len() != saved.len() {
+        return Err(CheckError::CueCount {
+            expected: expected.len(),
+            found: saved.len(),
+        });
+    }
+    let close = |a: Option<i64>, b: Option<i64>| match (a, b) {
+        (Some(a), Some(b)) => a.abs_diff(b) <= TIME_TOLERANCE_MS,
+        (None, None) => true,
+        _ => false,
+    };
+    // A saved cue can stand for a source cue when its start and duration are close and,
+    // for a copy, its bytes are the same. Several can stand for one another, such as a
+    // line repeated in ASS, whose rounding moves each by a different amount, so the cues
+    // are paired by a maximum matching (augmenting paths), which finds a pairing whenever
+    // one exists. Saved cues are sorted by start, and only those within the tolerance of a
+    // source cue's start are candidates; a cue without a start sorts first.
+    let start = |cue: &Cue| cue.start_ms.unwrap_or(i64::MIN);
+    let mut found: Vec<&Cue> = saved.iter().collect();
+    found.sort_by_key(|cue| start(cue));
+    expected.sort_by_key(|cue| start(cue));
+    let candidates: Vec<Vec<usize>> = expected
+        .iter()
+        .map(|want| {
+            let from = found.partition_point(|cue| {
+                start(cue) < start(want).saturating_sub(TIME_TOLERANCE_MS as i64)
+            });
+            (from..found.len())
+                .take_while(|&j| {
+                    start(found[j]) <= start(want).saturating_add(TIME_TOLERANCE_MS as i64)
+                })
+                .filter(|&j| {
+                    let got = found[j];
+                    close(want.start_ms, got.start_ms)
+                        && close(want.duration_ms, got.duration_ms)
+                        && (plan.converted || want.hash == got.hash)
+                })
+                .collect()
+        })
+        .collect();
+    // `owner[j]` is the source cue saved cue `j` is paired with; `visited[j]` is the round
+    // that last tried it.
+    let mut owner: Vec<Option<usize>> = vec![None; found.len()];
+    let mut visited: Vec<usize> = vec![usize::MAX; found.len()];
+    for (round, want) in expected.iter().enumerate() {
+        if !augment(round, round, &candidates, &mut owner, &mut visited) {
+            return Err(CheckError::CueChanged {
+                start_ms: want.start_ms,
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Pairs source cue `i` with a saved cue, moving earlier pairs to other candidates when
+/// that frees one (Kuhn's algorithm). `round` marks the saved cues tried in this search.
+fn augment(
+    i: usize,
+    round: usize,
+    candidates: &[Vec<usize>],
+    owner: &mut [Option<usize>],
+    visited: &mut [usize],
+) -> bool {
+    for &j in &candidates[i] {
+        if visited[j] == round {
+            continue;
+        }
+        visited[j] = round;
+        let free = match owner[j] {
+            None => true,
+            Some(other) => augment(other, round, candidates, owner, visited),
+        };
+        if free {
+            owner[j] = Some(i);
+            return true;
+        }
+    }
+    false
+}
+
+/// `ms` as `h:mm:ss.mmm`.
+fn clock(ms: i64) -> String {
+    let sign = if ms < 0 { "-" } else { "" };
+    let ms = ms.unsigned_abs();
+    format!(
+        "{sign}{}:{:02}:{:02}.{:03}",
+        ms / 3_600_000,
+        ms / 60_000 % 60,
+        ms / 1000 % 60,
+        ms % 1000
+    )
 }
 
 #[cfg(test)]
@@ -586,5 +809,217 @@ mod tests {
             converted: false,
         };
         assert_eq!(formats, [text(TextFormat::Srt), text(TextFormat::Ass)]);
+    }
+
+    fn cue(start_ms: i64, duration_ms: i64, size: u64, hash: &str) -> Cue {
+        Cue {
+            start_ms: Some(start_ms),
+            duration_ms: Some(duration_ms),
+            size,
+            hash: hash.into(),
+        }
+    }
+
+    fn plan(format: TextFormat, converted: bool) -> ExtractPlan {
+        ExtractPlan {
+            index: 2,
+            format,
+            converted,
+            tag: None,
+        }
+    }
+
+    #[test]
+    fn lists_the_cues_of_one_stream_with_their_hashes() {
+        let args = cue_args(Path::new(r"C:\v\a,b.mkv"), Some(3)).unwrap();
+        let args: Vec<_> = args.iter().map(|a| a.to_str().unwrap()).collect();
+        assert_eq!(args[5..7], ["-select_streams", "3"]);
+        assert_eq!(args[7..9], ["-show_data_hash", "SHA256"]);
+        assert_eq!(
+            args[9..13],
+            [
+                "-show_entries",
+                "packet=pts_time,duration_time,size,data_hash",
+                "-of",
+                "csv=p=0"
+            ]
+        );
+        assert_eq!(args.last(), Some(&r"file:C:\v\a,b.mkv"));
+        let args = cue_args(Path::new(r"C:\v\a.srt"), None).unwrap();
+        assert_eq!(args[6], "s:0");
+        assert_eq!(
+            cue_args(Path::new("a.mkv"), None),
+            Err(ExtractError::RelativePath)
+        );
+
+        let stdout = b"0.500000,0.750000,10,SHA256:ab\r\n4.000000,N/A,11,SHA256:cd\n\n";
+        assert_eq!(
+            parse_cues(stdout),
+            Ok(vec![
+                cue(500, 750, 10, "ab"),
+                Cue {
+                    duration_ms: None,
+                    ..cue(4000, 0, 11, "cd")
+                },
+            ])
+        );
+        assert_eq!(parse_cues(b""), Ok(vec![]));
+        for bad in [
+            &b"0.5,0.75,10"[..],
+            b"0.5,0.75,10,ab",
+            b"x,0.75,10,SHA256:ab",
+            b"0.5,0.75,-1,SHA256:ab",
+            b"inf,0.75,10,SHA256:ab",
+            b"1e300,0.75,10,SHA256:ab",
+            b"0.5,-1e12,10,SHA256:ab",
+        ] {
+            assert_eq!(parse_cues(bad), Err(CheckError::UnreadableCues), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn a_copy_keeps_every_cue_its_bytes_and_its_timing() {
+        let srt = plan(TextFormat::Srt, false);
+        let source = [
+            cue(9000, 3000, 16, "d"),
+            cue(500, 750, 10, "a"),
+            cue(1000, 1000, 27, "b"),
+        ];
+        // Order does not matter; ASS rounds to hundredths of a second.
+        let saved = [
+            cue(500, 750, 10, "a"),
+            cue(1000, 1000, 27, "b"),
+            cue(9000, 2990, 16, "d"),
+        ];
+        assert_eq!(check_cues(&srt, &source, &saved), Ok(()));
+        assert_eq!(
+            check_cues(&srt, &source, &saved[..2]),
+            Err(CheckError::CueCount {
+                expected: 3,
+                found: 2
+            })
+        );
+        let changed_text = [saved[0].clone(), cue(1000, 1000, 27, "x"), saved[2].clone()];
+        assert_eq!(
+            check_cues(&srt, &source, &changed_text),
+            Err(CheckError::CueChanged {
+                start_ms: Some(1000)
+            })
+        );
+        let moved = [saved[0].clone(), saved[1].clone(), cue(9011, 3000, 16, "d")];
+        assert_eq!(
+            check_cues(&srt, &source, &moved),
+            Err(CheckError::CueChanged {
+                start_ms: Some(9000)
+            })
+        );
+        assert_eq!(
+            CheckError::CueChanged {
+                start_ms: Some(3_723_004)
+            }
+            .to_string(),
+            "The track's cue at 1:02:03.004 is not in the saved subtitles as it was."
+        );
+    }
+
+    #[test]
+    fn cues_that_start_together_are_paired_by_their_bytes() {
+        let ass = plan(TextFormat::Ass, false);
+        // ASS rounds both durations to 1120 ms, which no longer tells the two cues apart.
+        let source = [cue(1000, 1120, 10, "b"), cue(1000, 1123, 10, "a")];
+        let saved = [cue(1000, 1120, 10, "a"), cue(1000, 1120, 10, "b")];
+        assert_eq!(check_cues(&ass, &source, &saved), Ok(()));
+        // The same text twice at once is two cues, and both must be there.
+        let twice = [cue(1000, 500, 10, "a"), cue(1000, 500, 10, "a")];
+        assert_eq!(check_cues(&ass, &twice, &twice), Ok(()));
+        let swapped = [cue(1000, 500, 10, "a"), cue(1000, 500, 10, "b")];
+        assert_eq!(
+            check_cues(&ass, &twice, &swapped),
+            Err(CheckError::CueChanged {
+                start_ms: Some(1000)
+            })
+        );
+        // Identical cues 10 ms apart pair one to one, whatever order FFprobe lists them in.
+        let close_together = [
+            cue(20, 500, 10, "a"),
+            cue(10, 500, 10, "a"),
+            cue(0, 500, 10, "a"),
+        ];
+        let in_order = [
+            cue(0, 500, 10, "a"),
+            cue(10, 500, 10, "a"),
+            cue(20, 500, 10, "a"),
+        ];
+        assert_eq!(check_cues(&ass, &close_together, &in_order), Ok(()));
+        assert_eq!(check_cues(&ass, &close_together, &close_together), Ok(()));
+        let movtext = plan(TextFormat::Srt, true);
+        assert_eq!(check_cues(&movtext, &close_together, &in_order), Ok(()));
+        // A line repeated in ASS: rounding moves each copy by a different amount, and only
+        // one pairing keeps every cue within the tolerance.
+        let repeated = [
+            cue(6, 98, 10, "r"),
+            cue(6, 100, 10, "r"),
+            cue(6, 108, 10, "r"),
+        ];
+        let rounded = [
+            cue(10, 90, 10, "r"),
+            cue(10, 100, 10, "r"),
+            cue(10, 100, 10, "r"),
+        ];
+        assert_eq!(check_cues(&ass, &repeated, &rounded), Ok(()));
+        let too_far = [
+            cue(10, 80, 10, "r"),
+            cue(10, 100, 10, "r"),
+            cue(10, 100, 10, "r"),
+        ];
+        assert!(check_cues(&ass, &repeated, &too_far).is_err());
+        // Cues without a time are compared too.
+        let untimed = [Cue {
+            start_ms: None,
+            duration_ms: None,
+            size: 3,
+            hash: "c".into(),
+        }];
+        assert_eq!(check_cues(&ass, &untimed, &untimed), Ok(()));
+        assert!(check_cues(&ass, &untimed, &[cue(0, 0, 3, "c")]).is_err());
+    }
+
+    #[test]
+    fn mov_text_converted_to_subrip_drops_only_its_empty_samples() {
+        let movtext = plan(TextFormat::Srt, true);
+        // As FFprobe reads an MP4 made from four cues: empty samples clear the screen.
+        let source = [
+            cue(0, 500, 2, "e"),
+            cue(500, 500, 12, "a"),
+            cue(1000, 1000, 44, "b"),
+            cue(2000, 2000, 2, "e"),
+            cue(4000, 1123, 13, "c"),
+        ];
+        assert_eq!(expected_cues(&movtext, &source).len(), 3);
+        // The text is converted, so only the timing is compared.
+        let saved = [
+            cue(500, 500, 10, "x"),
+            cue(1000, 1000, 27, "y"),
+            cue(4000, 1123, 11, "z"),
+        ];
+        assert_eq!(check_cues(&movtext, &source, &saved), Ok(()));
+        assert_eq!(
+            check_cues(&movtext, &source, &saved[1..]),
+            Err(CheckError::CueCount {
+                expected: 3,
+                found: 2
+            })
+        );
+        // A track of empty samples only has nothing to save, which the job says.
+        assert!(expected_cues(&movtext, &source[..1]).is_empty());
+        assert_eq!(
+            ExtractError::NoCues.to_string(),
+            "This subtitle track holds no cues, so there is nothing to save."
+        );
+        // A copied track keeps even two-byte cues.
+        assert_eq!(
+            expected_cues(&plan(TextFormat::Srt, false), &source).len(),
+            5
+        );
     }
 }
