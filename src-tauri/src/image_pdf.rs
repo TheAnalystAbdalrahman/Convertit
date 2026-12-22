@@ -17,6 +17,9 @@ use std::io::{self, Write};
 /// The largest page side a PDF reader has to accept, in points (200 inches).
 pub const MAX_SIDE: f64 = 14_400.0;
 
+/// The largest file written, in bytes: a cross-reference entry holds a ten-digit offset.
+pub const MAX_FILE: u64 = 9_999_999_999;
+
 /// A JPEG on a page. `x` and `y` are its lower left corner, in points from the page's lower
 /// left corner; `width` and `height` are the size it is drawn at.
 #[derive(Debug, Clone, Copy)]
@@ -55,6 +58,8 @@ pub enum WriteError {
         page: usize,
         image: usize,
     },
+    /// The file would pass [`MAX_FILE`].
+    TooLarge,
     Io(io::Error),
 }
 
@@ -77,6 +82,7 @@ impl std::fmt::Display for WriteError {
                 image + 1,
                 page + 1
             ),
+            Self::TooLarge => f.write_str("The PDF would be too large to write."),
             Self::Io(error) => write!(f, "The PDF could not be written. {error}"),
         }
     }
@@ -99,11 +105,16 @@ struct Frame {
 /// Reads the frame header of a baseline, extended or progressive Huffman JPEG. `None` for
 /// anything else: not a JPEG, 12-bit, lossless, arithmetic coded, or with two, four or more
 /// components (a four-component JPEG may be CMYK either way up, which this does not sort out).
+///
+/// The file has to be whole in outline: one frame header of the right length, then a scan,
+/// and the end marker as its last two bytes. The scan's own data is not decoded, so this
+/// catches a cut-off file, not damaged picture data. Hand in JPEGs that are known to decode.
 fn frame(jpeg: &[u8]) -> Option<Frame> {
-    if jpeg.get(..2)? != [0xff, 0xd8] {
+    if jpeg.get(..2)? != [0xff, 0xd8] || !jpeg.ends_with(&[0xff, 0xd9]) {
         return None;
     }
     let mut at = 2;
+    let mut found = None;
     loop {
         if *jpeg.get(at)? != 0xff {
             return None;
@@ -113,26 +124,34 @@ fn frame(jpeg: &[u8]) -> Option<Frame> {
             // A fill byte before the marker.
             0xff => at += 1,
             // Markers with no segment.
-            0x01 | 0xd0..=0xd8 => at += 2,
-            // Entropy-coded data or the end, before any frame header.
-            0xda | 0xd9 | 0x00 => return None,
+            0x01 | 0xd0..=0xd7 => at += 2,
+            // A second start, the end, or a stuffed byte, before any scan.
+            0xd8 | 0xd9 | 0x00 => return None,
             _ => {
                 let length =
                     usize::from(u16::from_be_bytes([*jpeg.get(at + 2)?, *jpeg.get(at + 3)?]));
-                let segment = jpeg.get(at + 4..(at + 2).checked_add(length)?)?;
+                // The end marker comes after every segment.
+                let end = (at + 2).checked_add(length)?;
+                let segment = jpeg.get(at + 4..end).filter(|_| end <= jpeg.len() - 2)?;
                 match marker {
                     0xc0..=0xc2 => {
-                        let [8, h1, h0, w1, w0, components, ..] = *segment else {
+                        let [8, h1, h0, w1, w0, components, rest @ ..] = segment else {
                             return None;
                         };
-                        let (width, height) =
-                            (u16::from_be_bytes([w1, w0]), u16::from_be_bytes([h1, h0]));
+                        let (width, height) = (
+                            u16::from_be_bytes([*w1, *w0]),
+                            u16::from_be_bytes([*h1, *h0]),
+                        );
                         let grey = match components {
                             1 => true,
                             3 => false,
                             _ => return None,
                         };
-                        return (width > 0 && height > 0).then_some(Frame {
+                        let whole = rest.len() == 3 * usize::from(*components);
+                        if found.is_some() || !whole || width == 0 || height == 0 {
+                            return None;
+                        }
+                        found = Some(Frame {
                             width,
                             height,
                             grey,
@@ -140,8 +159,11 @@ fn frame(jpeg: &[u8]) -> Option<Frame> {
                     }
                     // Any other frame header: lossless, differential or arithmetic coded.
                     0xc3 | 0xc5..=0xc7 | 0xc9..=0xcb | 0xcd..=0xcf => return None,
-                    _ => at += 2 + length,
+                    // The first scan: the frame header has to come before it.
+                    0xda => return found,
+                    _ => {}
                 }
+                at = end;
             }
         }
     }
@@ -158,9 +180,26 @@ fn number(value: f64) -> String {
     }
 }
 
-fn check(pages: &[Page<'_>]) -> Result<Vec<Vec<Frame>>, WriteError> {
+/// At least as many bytes as `pages` take as a file: every image, and more than the header,
+/// the table and each object's own text can come to.
+fn size_bound(pages: &[Page<'_>]) -> u64 {
+    pages.iter().fold(1024, |total: u64, page| {
+        page.images
+            .iter()
+            .fold(total.saturating_add(512), |total, placed| {
+                total
+                    .saturating_add(512)
+                    .saturating_add(placed.jpeg.len() as u64)
+            })
+    })
+}
+
+fn check(pages: &[Page<'_>], max_file: u64) -> Result<Vec<Vec<Frame>>, WriteError> {
     if pages.is_empty() {
         return Err(WriteError::NoPages);
+    }
+    if size_bound(pages) > max_file {
+        return Err(WriteError::TooLarge);
     }
     let side = |value: f64| (1.0..=MAX_SIDE).contains(&value);
     pages
@@ -226,7 +265,11 @@ impl<W: Write> Objects<W> {
 /// Objects are numbered as they are written: the catalog, the page list, then for each page
 /// the page itself, what it draws, and its images.
 pub fn write<W: Write>(pages: &[Page<'_>], out: W) -> Result<u64, WriteError> {
-    let frames = check(pages)?;
+    write_within(pages, out, MAX_FILE)
+}
+
+fn write_within<W: Write>(pages: &[Page<'_>], out: W, max_file: u64) -> Result<u64, WriteError> {
+    let frames = check(pages, max_file)?;
     // The first page is object 3; each page takes two objects and one more an image.
     let mut next = 3;
     let page_ids: Vec<usize> = pages
@@ -378,6 +421,23 @@ mod tests {
         assert!(frame(&changed(1, 0xc2)).is_some());
         // A segment that runs past the end of the file.
         assert_eq!(frame(&[0xff, 0xd8, 0xff, 0xe0, 0xff, 0xff, 0]), None);
+        // Cut off after the frame header, without its end marker, with a frame header that
+        // stops before its components, and with a second frame header.
+        let length = usize::from(u16::from_be_bytes([jpeg[at + 2], jpeg[at + 3]]));
+        let header_end = at + 2 + length;
+        assert_eq!(frame(&jpeg[..header_end]), None);
+        assert_eq!(frame(&[&jpeg[..header_end], &[0xff, 0xd9]].concat()), None);
+        assert_eq!(frame(&jpeg[..jpeg.len() - 2]), None);
+        let short = [0xff, 0xd8, 0xff, 0xc0, 0, 8, 8, 0, 1, 0, 1, 3];
+        assert_eq!(frame(&short), None);
+        assert_eq!(
+            frame(&[&short[..], &[0xff, 0xda, 0, 2, 0xff, 0xd9]].concat()),
+            None
+        );
+        let twice = [&jpeg[..header_end], &jpeg[at..]].concat();
+        assert_eq!(frame(&twice), None);
+        // A scan with no frame header before it.
+        assert_eq!(frame(&[&jpeg[..at], &jpeg[header_end..]].concat()), None);
         // Fill bytes before a marker are allowed.
         let mut filled = jpeg[..2].to_vec();
         filled.extend([0xff, 0xff]);
@@ -520,6 +580,31 @@ mod tests {
             vec![placed(&jpeg, -20.0, 90.0, 50.0, 50.0)],
         )];
         assert!(String::from_utf8_lossy(&written(&over)).contains("q 50 0 0 50 -20 90 cm"));
+    }
+
+    #[test]
+    fn a_file_too_large_for_its_table_is_refused_before_anything_is_written() {
+        let jpeg = colour(80, 60);
+        let image = placed(&jpeg, 0.0, 0.0, 100.0, 100.0);
+        let pages = [
+            page(100.0, 100.0, vec![image; 40]),
+            page(100.0, 100.0, vec![]),
+            page(100.0, 100.0, vec![image]),
+        ];
+        let size = written(&pages).len() as u64;
+        let bound = size_bound(&pages);
+        assert!(size <= bound && bound < size + 30_000, "{size} {bound}");
+        let mut out = Vec::new();
+        assert_eq!(write_within(&pages, &mut out, bound).unwrap(), size);
+        let mut out = Vec::new();
+        let error = write_within(&pages, &mut out, bound - 1).unwrap_err();
+        assert!(matches!(error, WriteError::TooLarge), "{error:?}");
+        assert_eq!(error.to_string(), "The PDF would be too large to write.");
+        assert!(out.is_empty());
+        // The largest offset a table entry can hold still has ten digits.
+        assert_eq!(format!("{MAX_FILE:010}").len(), 10);
+        let huge = [page(100.0, 100.0, vec![image; 3])];
+        assert!(size_bound(&huge) < MAX_FILE);
     }
 
     #[test]

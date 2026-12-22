@@ -2,7 +2,8 @@
 //!
 //! The quality is searched by halving, from [`MIN_QUALITY`] to [`MAX_QUALITY`]: about seven
 //! encodings an image. The result is the highest quality tried that fits, and the next quality
-//! up was tried and did not fit, whether or not size grows steadily with quality.
+//! up was tried and did not fit, whether or not size grows steadily with quality. It is not
+//! promised to be the highest of all ninety that fits: see [`fit`].
 //!
 //! A grey image is written with one component. Anything else is written as RGB, without its
 //! alpha: flatten a transparent image first.
@@ -84,7 +85,10 @@ pub fn encode(image: &DynamicImage, quality: u8) -> Result<Vec<u8>, FitError> {
     Pixels::of(image).encode(quality)
 }
 
-/// `image` as the highest-quality JPEG of at most `budget` bytes.
+/// `image` as a JPEG of at most `budget` bytes, at the quality the search stops at: it fits,
+/// and one quality higher does not. Size nearly always grows with quality; where it does not
+/// (a few bytes either way on a tiny or flat image), a still higher quality that happens to
+/// fit is not looked for.
 pub fn fit(image: &DynamicImage, budget: usize) -> Result<Fitted, FitError> {
     let pixels = Pixels::of(image);
     let lowest = pixels.encode(MIN_QUALITY)?;
@@ -156,6 +160,29 @@ pub(crate) mod tests {
         assert_eq!(fit(&image, smallest).unwrap().jpeg.len(), smallest);
         let middle = fit(&image, (smallest + largest) / 2).unwrap().quality;
         assert!(middle > MIN_QUALITY);
+    }
+
+    #[test]
+    fn where_size_does_not_grow_with_quality_the_result_still_fits() {
+        // A flat image's sizes go up and down by a byte or two from one quality to the next.
+        for image in [
+            DynamicImage::ImageLuma8(GrayImage::new(8, 1)),
+            DynamicImage::ImageRgb8(RgbImage::from_pixel(9, 7, Rgb([255, 0, 128]))),
+        ] {
+            let sizes: Vec<usize> = (MIN_QUALITY..=MAX_QUALITY)
+                .map(|quality| encode(&image, quality).unwrap().len())
+                .collect();
+            let smallest = sizes[0];
+            for budget in smallest..=*sizes.iter().max().unwrap() {
+                let fitted = fit(&image, budget).unwrap();
+                assert!(fitted.jpeg.len() <= budget, "{budget}");
+                let above = usize::from(fitted.quality - MIN_QUALITY) + 1;
+                assert!(
+                    sizes.get(above).is_none_or(|&size| size > budget),
+                    "{budget}"
+                );
+            }
+        }
     }
 
     #[test]
