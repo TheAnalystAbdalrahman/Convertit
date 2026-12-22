@@ -49,15 +49,20 @@ struct Pixels<'a> {
 impl<'a> Pixels<'a> {
     fn of(image: &'a DynamicImage) -> Self {
         let (width, height) = (image.width(), image.height());
+        // A buffer may hold more bytes than its pixels take; the encoder wants exactly them.
+        let used = |raw: &'a [u8], channels: usize| {
+            let length = width as usize * height as usize * channels;
+            std::borrow::Cow::Borrowed(&raw[..length])
+        };
         match image {
             DynamicImage::ImageLuma8(grey) => Self {
-                data: grey.as_raw().as_slice().into(),
+                data: used(grey.as_raw(), 1),
                 width,
                 height,
                 color: ExtendedColorType::L8,
             },
             DynamicImage::ImageRgb8(rgb) => Self {
-                data: rgb.as_raw().as_slice().into(),
+                data: used(rgb.as_raw(), 3),
                 width,
                 height,
                 color: ExtendedColorType::Rgb8,
@@ -183,6 +188,20 @@ pub(crate) mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn a_buffer_with_spare_bytes_is_written_as_its_pixels() {
+        let rgb = photo(8, 6);
+        let mut spare = rgb.as_raw().clone();
+        spare.extend([7; 5]);
+        let padded = DynamicImage::ImageRgb8(RgbImage::from_raw(8, 6, spare).unwrap());
+        let exact = DynamicImage::ImageRgb8(rgb);
+        assert_eq!(encode(&padded, 50), encode(&exact, 50));
+        assert_eq!(fit(&padded, usize::MAX), fit(&exact, usize::MAX));
+        let padded = DynamicImage::ImageLuma8(GrayImage::from_raw(1, 1, vec![9, 0]).unwrap());
+        let exact = DynamicImage::ImageLuma8(GrayImage::from_raw(1, 1, vec![9]).unwrap());
+        assert_eq!(fit(&padded, usize::MAX), fit(&exact, usize::MAX));
     }
 
     #[test]

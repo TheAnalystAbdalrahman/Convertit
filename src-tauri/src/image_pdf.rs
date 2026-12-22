@@ -147,7 +147,17 @@ fn frame(jpeg: &[u8]) -> Option<Frame> {
                             3 => false,
                             _ => return None,
                         };
-                        let whole = rest.len() == 3 * usize::from(*components);
+                        // Each component: an identifier no other has, sampling factors from
+                        // 1 to 4 across and down, and one of four quantization tables.
+                        let (parts, _) = rest.as_chunks::<3>();
+                        let whole = rest.len() == 3 * usize::from(*components)
+                            && parts.iter().enumerate().all(|(index, part)| {
+                                let (across, down) = (part[1] >> 4, part[1] & 15);
+                                (1..=4).contains(&across)
+                                    && (1..=4).contains(&down)
+                                    && part[2] <= 3
+                                    && parts[..index].iter().all(|other| other[0] != part[0])
+                            });
                         if found.is_some() || !whole || width == 0 || height == 0 {
                             return None;
                         }
@@ -434,6 +444,12 @@ mod tests {
             frame(&[&short[..], &[0xff, 0xda, 0, 2, 0xff, 0xd9]].concat()),
             None
         );
+        // Components with no sampling factor, one over four, a table that cannot be, and
+        // two with the same identifier.
+        for (offset, value) in [(11, 0x01), (11, 0x10), (11, 0x51), (12, 4)] {
+            assert_eq!(frame(&changed(offset, value)), None, "{offset} {value:x}");
+        }
+        assert_eq!(frame(&changed(13, jpeg[at + 10])), None);
         let twice = [&jpeg[..header_end], &jpeg[at..]].concat();
         assert_eq!(frame(&twice), None);
         // A scan with no frame header before it.
