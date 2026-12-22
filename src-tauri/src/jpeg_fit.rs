@@ -1,0 +1,206 @@
+//! Encodes an image as the best JPEG that fits a number of bytes (#258).
+//!
+//! The quality is searched by halving, from [`MIN_QUALITY`] to [`MAX_QUALITY`]: about seven
+//! encodings an image. The result is the highest quality tried that fits, and the next quality
+//! up was tried and did not fit, whether or not size grows steadily with quality.
+//!
+//! A grey image is written with one component. Anything else is written as RGB, without its
+//! alpha: flatten a transparent image first.
+
+// Not called by the app until the tool that uses it is added.
+#![cfg_attr(not(test), allow(dead_code))]
+
+use image::codecs::jpeg::JpegEncoder;
+use image::{DynamicImage, ExtendedColorType};
+
+/// The lowest quality tried. Below about 5 a page is blocks of flat colour, but a small crop
+/// can still be worth having at any quality, so the caller decides what is too low.
+pub const MIN_QUALITY: u8 = 1;
+/// The highest quality tried. Above this a JPEG grows quickly for a difference no reader of a
+/// document sees.
+pub const MAX_QUALITY: u8 = 90;
+
+/// A JPEG that fits its budget, and the quality it was written at.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Fitted {
+    pub jpeg: Vec<u8>,
+    pub quality: u8,
+}
+
+/// Why no JPEG was made.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FitError {
+    /// Even the lowest quality is larger than the budget: `smallest` bytes.
+    TooSmall { smallest: usize },
+    /// The image cannot be written as a JPEG, such as one with no pixels or a side over
+    /// 65,535.
+    Encode,
+}
+
+/// The pixels the encoder is given: grey as it is, anything else as 8-bit RGB.
+struct Pixels<'a> {
+    data: std::borrow::Cow<'a, [u8]>,
+    width: u32,
+    height: u32,
+    color: ExtendedColorType,
+}
+
+impl<'a> Pixels<'a> {
+    fn of(image: &'a DynamicImage) -> Self {
+        let (width, height) = (image.width(), image.height());
+        match image {
+            DynamicImage::ImageLuma8(grey) => Self {
+                data: grey.as_raw().as_slice().into(),
+                width,
+                height,
+                color: ExtendedColorType::L8,
+            },
+            DynamicImage::ImageRgb8(rgb) => Self {
+                data: rgb.as_raw().as_slice().into(),
+                width,
+                height,
+                color: ExtendedColorType::Rgb8,
+            },
+            other => Self {
+                data: other.to_rgb8().into_raw().into(),
+                width,
+                height,
+                color: ExtendedColorType::Rgb8,
+            },
+        }
+    }
+
+    fn encode(&self, quality: u8) -> Result<Vec<u8>, FitError> {
+        let mut out = Vec::new();
+        JpegEncoder::new_with_quality(&mut out, quality)
+            .encode(&self.data, self.width, self.height, self.color)
+            .map_err(|_| FitError::Encode)?;
+        Ok(out)
+    }
+}
+
+/// `image` as a JPEG at `quality`, as [`fit`] would write it.
+pub fn encode(image: &DynamicImage, quality: u8) -> Result<Vec<u8>, FitError> {
+    Pixels::of(image).encode(quality)
+}
+
+/// `image` as the highest-quality JPEG of at most `budget` bytes.
+pub fn fit(image: &DynamicImage, budget: usize) -> Result<Fitted, FitError> {
+    let pixels = Pixels::of(image);
+    let lowest = pixels.encode(MIN_QUALITY)?;
+    if lowest.len() > budget {
+        return Err(FitError::TooSmall {
+            smallest: lowest.len(),
+        });
+    }
+    let mut best = Fitted {
+        jpeg: lowest,
+        quality: MIN_QUALITY,
+    };
+    // Every quality up to `best.quality` is settled, and so is every one above `high`.
+    let mut high = MAX_QUALITY;
+    while best.quality < high {
+        let quality = best.quality + (high - best.quality).div_ceil(2);
+        let jpeg = pixels.encode(quality)?;
+        if jpeg.len() <= budget {
+            best = Fitted { jpeg, quality };
+        } else {
+            high = quality - 1;
+        }
+    }
+    Ok(best)
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use image::{GrayImage, Rgb, RgbImage, Rgba, RgbaImage};
+
+    /// A picture with smooth areas, edges and noise, so its size depends on the quality.
+    pub(crate) fn photo(width: u32, height: u32) -> RgbImage {
+        let mut seed = 0x2545_f491u32;
+        RgbImage::from_fn(width, height, |x, y| {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            let noise = (seed % 48) as u8;
+            let edge = if (x / 16 + y / 16) % 2 == 0 { 90 } else { 0 };
+            Rgb([
+                ((x * 255 / width) as u8 / 2).saturating_add(noise),
+                ((y * 255 / height) as u8 / 2).saturating_add(edge),
+                noise.saturating_add(edge),
+            ])
+        })
+    }
+
+    #[test]
+    fn the_result_fits_and_the_next_quality_up_does_not() {
+        let image = DynamicImage::ImageRgb8(photo(160, 120));
+        let smallest = encode(&image, MIN_QUALITY).unwrap().len();
+        let largest = encode(&image, MAX_QUALITY).unwrap().len();
+        assert!(smallest < largest);
+        for budget in [
+            smallest,
+            smallest + 1,
+            (smallest + largest) / 2,
+            largest - 1,
+        ] {
+            let fitted = fit(&image, budget).unwrap();
+            assert!(fitted.jpeg.len() <= budget, "{budget}");
+            assert!(fitted.quality < MAX_QUALITY, "{budget}");
+            assert_eq!(fitted.jpeg, encode(&image, fitted.quality).unwrap());
+            let above = encode(&image, fitted.quality + 1).unwrap();
+            assert!(above.len() > budget, "{budget}: {}", fitted.quality);
+        }
+        // The lowest few qualities can give the same bytes; the highest of them is chosen.
+        assert_eq!(fit(&image, smallest).unwrap().jpeg.len(), smallest);
+        let middle = fit(&image, (smallest + largest) / 2).unwrap().quality;
+        assert!(middle > MIN_QUALITY);
+    }
+
+    #[test]
+    fn a_generous_budget_stops_at_the_highest_quality() {
+        let image = DynamicImage::ImageRgb8(photo(64, 48));
+        let largest = encode(&image, MAX_QUALITY).unwrap();
+        for budget in [largest.len(), usize::MAX] {
+            let fitted = fit(&image, budget).unwrap();
+            assert_eq!(fitted.quality, MAX_QUALITY);
+            assert_eq!(fitted.jpeg, largest);
+        }
+    }
+
+    #[test]
+    fn a_budget_below_the_lowest_quality_is_reported() {
+        let image = DynamicImage::ImageRgb8(photo(64, 48));
+        let smallest = encode(&image, MIN_QUALITY).unwrap().len();
+        for budget in [0, smallest - 1] {
+            assert_eq!(fit(&image, budget), Err(FitError::TooSmall { smallest }));
+        }
+        let one = DynamicImage::ImageRgb8(RgbImage::new(1, 1));
+        let fitted = fit(&one, usize::MAX).unwrap();
+        assert_eq!(image::load_from_memory(&fitted.jpeg).unwrap().width(), 1);
+        let none = DynamicImage::ImageRgb8(RgbImage::new(0, 0));
+        assert_eq!(fit(&none, usize::MAX), Err(FitError::Encode));
+    }
+
+    #[test]
+    fn grey_stays_one_component_and_other_kinds_are_written_as_rgb() {
+        let rgb = photo(64, 48);
+        let grey = DynamicImage::ImageLuma8(GrayImage::from_fn(64, 48, |x, y| {
+            image::Luma([rgb.get_pixel(x, y).0[0]])
+        }));
+        let fitted = fit(&grey, usize::MAX).unwrap();
+        let read = image::load_from_memory(&fitted.jpeg).unwrap();
+        assert_eq!(read.color(), image::ColorType::L8);
+
+        let rgba = DynamicImage::ImageRgba8(RgbaImage::from_fn(64, 48, |x, y| {
+            let [r, g, b] = rgb.get_pixel(x, y).0;
+            Rgba([r, g, b, 255])
+        }));
+        let from_rgba = fit(&rgba, usize::MAX).unwrap();
+        let from_rgb = fit(&DynamicImage::ImageRgb8(rgb), usize::MAX).unwrap();
+        assert_eq!(from_rgba, from_rgb);
+        let read = image::load_from_memory(&from_rgba.jpeg).unwrap();
+        assert_eq!(read.color(), image::ColorType::Rgb8);
+    }
+}
