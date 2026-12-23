@@ -7,6 +7,12 @@
       ],
       "source": "LICENSE of https://github.com/dropbox/rust-alloc-no-stdlib at 0a81fd6928ea3b33c8cd484aa4575d50ffb98012, the crate's repository"
     },
+    "jpeg-encoder 0.7.1": {
+      "files": [
+        "jpeg-encoder-IJG-statement.txt"
+      ],
+      "source": "Written for this project. The crate's own LICENSE-MIT, LICENSE-APACHE and LICENSE-IJG are found in the crate and included as well; this adds the statement the IJG licence asks of a distribution without source."
+    },
     "libwebp-sys 0.9.6": {
       "files": [
         "libwebp-sys-MIT.txt"
