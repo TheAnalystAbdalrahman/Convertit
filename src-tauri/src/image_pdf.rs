@@ -8,9 +8,6 @@
 //! The file is PDF 1.4 with a plain cross-reference table and nothing but pages and images,
 //! and the same input always gives the same bytes.
 
-// Not called by the app until the tool that uses it is added.
-#![cfg_attr(not(test), allow(dead_code))]
-
 use std::fmt::Write as _;
 use std::io::{self, Write};
 
@@ -193,6 +190,7 @@ fn number(value: f64) -> String {
 /// At least as many bytes as `pages` take as a file: every image, and more than the header,
 /// the table and each object's own text can come to.
 fn size_bound(pages: &[Page<'_>]) -> u64 {
+    // As `overhead`, a page and an image at a time.
     pages.iter().fold(1024, |total: u64, page| {
         page.images
             .iter()
@@ -202,6 +200,15 @@ fn size_bound(pages: &[Page<'_>]) -> u64 {
                     .saturating_add(placed.jpeg.len() as u64)
             })
     })
+}
+
+/// At least as many bytes as a file of `pages` pages showing `images` images in all takes
+/// beyond the images themselves.
+pub fn overhead(pages: usize, images: usize) -> u64 {
+    (pages as u64)
+        .saturating_add(images as u64)
+        .saturating_mul(512)
+        .saturating_add(1024)
 }
 
 fn check(pages: &[Page<'_>], max_file: u64) -> Result<Vec<Vec<Frame>>, WriteError> {
@@ -619,6 +626,8 @@ mod tests {
         assert!(out.is_empty());
         // The largest offset a table entry can hold still has ten digits.
         assert_eq!(format!("{MAX_FILE:010}").len(), 10);
+        let images = 41 * jpeg.len() as u64;
+        assert_eq!(bound, overhead(3, 41) + images);
         let huge = [page(100.0, 100.0, vec![image; 3])];
         assert!(size_bound(&huge) < MAX_FILE);
     }
