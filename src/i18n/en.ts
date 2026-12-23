@@ -69,6 +69,7 @@ export const en = {
       small: { label: 'Small size', hint: 'Smallest files; detail may soften.', preset: '{format}, small size' },
     },
     merge: 'Merge',
+    photosPdf: 'Photos to PDF, up to {limit}',
     optimizePdf: 'Optimize PDF',
     saveSubtitles: 'Save subtitles as text',
     burnSubtitles: '{preset}, subtitles burned in',
@@ -445,7 +446,7 @@ export const en = {
   merge: {
     title: 'Merge',
     about:
-      'The files are joined in this order into one file next to the first. MP4, M4A and WAV files are joined without re-encoding when they share the same format and settings. PDFs are joined page by page: leave Pages blank for every page, or type pages and ranges such as 1-3, 5 or 9-7 for backwards.',
+      'The files are joined in this order into one file next to the first. MP4, M4A and WAV files are joined without re-encoding when they share the same format and settings. PDFs are joined page by page: leave Pages blank for every page, or type pages and ranges such as 1-3, 5 or 9-7 for backwards. Photos become one PDF, a page for each photo, no larger than the size limit you pick.',
     merging: { other: 'Merging {count} files' },
     order: { other: 'Merge order, {count} files' },
     pages: 'Pages',
@@ -460,6 +461,13 @@ export const en = {
     leftOut: { other: '{left} of {count} chosen files left out.' },
     useAll: 'Use all files again',
     start: 'Merge',
+    startPhotos: 'Make PDF',
+    sizeLimit: 'Size limit',
+    sizeLimitHint:
+      'The PDF is never larger than this. A smaller limit makes the pages smaller and softer, and small print may become hard to read.',
+    photoPages: { one: 'The PDF will have {count} page.', other: 'The PDF will have {count} pages, one for each photo.' },
+    mixedPhotos: 'Photos can only be made into a PDF with other photos. Leave out the other files.',
+    savedSizes: '{saved} The photos take {before}; the PDF takes {after}.',
     chooseTwo: 'Choose at least two files to merge.',
     mixed: 'PDFs can only be merged with other PDFs. Leave out the other files.',
     notJoinable: 'Convertit merges only MP4, M4A and WAV files. Leave out {name}.',
@@ -909,7 +917,7 @@ export const en = {
     plan: {
       convert: 'Convert audio, video, images and documents between formats.',
       compress: 'Shrink audio, video, images and PDFs using quality presets.',
-      merge: 'Join PDFs, audio tracks or compatible video clips in your order.',
+      merge: 'Join PDFs, audio tracks or compatible video clips in your order, or make photos into one small PDF.',
       split: 'Cut PDFs by page range, and audio or video by time.',
       pages: 'Rotate, delete or extract PDF pages without re-rendering them.',
       passwords: 'Add a password to a PDF, or remove one you know.',
@@ -935,7 +943,7 @@ export const en = {
     dropHint: {
       convert: 'Drop MP4, MOV, MKV, WebM, M4A or WAV files, or JPEG, PNG, WebP, HEIC or AVIF images, here, or',
       compress: 'Drop the PDF files to compress here, or',
-      merge: 'Drop the MP4, M4A, WAV or PDF files to merge here, or',
+      merge: 'Drop the MP4, M4A, WAV or PDF files to merge, or the photos to make into a PDF, here, or',
       split: 'Drop the MP4, MOV, MKV, WebM, M4A, WAV or PDF file to split here, or',
       pages: 'Drop the PDF file to change here, or',
       passwords: 'Drop the PDF file here, or',

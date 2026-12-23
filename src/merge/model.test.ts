@@ -1,5 +1,17 @@
 import { describe, expect, it } from 'vitest';
-import { initialOrder, keepsType, leaveOut, mergeAdvance, mergeKind, mergeText, move, type MergeState } from './model';
+import {
+  DEFAULT_PHOTO_LIMIT,
+  initialOrder,
+  keepsType,
+  leaveOut,
+  limitText,
+  mergeAdvance,
+  mergeKind,
+  mergeText,
+  move,
+  PHOTO_LIMITS,
+  type MergeState,
+} from './model';
 import type { FileDetail } from '../convert/inspection';
 import { t } from '../testing/english';
 
@@ -69,10 +81,33 @@ describe('what is merged', () => {
 
   it('tells media from a mix, and leaves out files not read or unreadable', () => {
     expect(mergeKind([song, song])).toEqual({ kind: 'media' });
-    expect(mergeKind([pdf(2), song])).toEqual({ kind: 'mixed' });
+    expect(mergeKind([pdf(2), song])).toEqual({ kind: 'mixed', photos: false });
     expect(mergeKind([pdf(2), undefined])).toEqual({ kind: 'pdf', pages: null });
     expect(mergeKind([pdf(2), { error: 'Damaged.' }])).toEqual({ kind: 'pdf', pages: null });
     expect(mergeKind([undefined, { error: 'Damaged.' }])).toBeNull();
     expect(mergeKind([])).toBeNull();
+  });
+
+  it('tells photos, which become a PDF, from photos mixed with other files', () => {
+    const photo: FileDetail = { image: { format: 'heic', width: 4000, height: 3000 } };
+    expect(mergeKind([photo])).toEqual({ kind: 'photos' });
+    expect(mergeKind([photo, undefined, { error: 'Damaged.' }])).toEqual({ kind: 'photos' });
+    expect(mergeKind([photo, song])).toEqual({ kind: 'mixed', photos: true });
+    expect(mergeKind([photo, pdf(1)])).toEqual({ kind: 'mixed', photos: false });
+    expect(mergeKind([photo, song, pdf(1)])).toEqual({ kind: 'mixed', photos: false });
+  });
+
+  it('offers size limits Rust accepts, written as upload forms write them', () => {
+    expect(PHOTO_LIMITS.map(limitText)).toEqual(['500 KB', '1 MB', '2 MB', '5 MB', '10 MB', '25 MB']);
+    expect(PHOTO_LIMITS).toContain(DEFAULT_PHOTO_LIMIT);
+    // Rust's photo_pdf::MIN_LIMIT and MAX_LIMIT.
+    for (const bytes of PHOTO_LIMITS) expect(bytes >= 50_000 && bytes <= 200_000_000).toBe(true);
+  });
+
+  it('keeps the sizes Rust reports with a finished job', () => {
+    const running: MergeState = { stage: 'running', step: 'checking', fraction: 1 };
+    const sizes = { before: 9_000_000, after: 990_000 };
+    expect(mergeAdvance(running, { kind: 'finished', name: 'a joined.pdf', sizes })).toMatchObject({ ok: true, sizes });
+    expect(mergeAdvance(running, { kind: 'finished', name: 'a joined.pdf' })).not.toHaveProperty('sizes');
   });
 });

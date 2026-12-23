@@ -317,3 +317,66 @@ test('leaving every file out moves focus to Use all files again, and other updat
   assert.equal(document.activeElement, outside);
   outside.remove();
 });
+
+const photo: FileDetail = { image: { format: 'jpeg', width: 4000, height: 3000 } };
+const startMerge = () => invoke.mock.calls.find((item) => item[0] === 'start_merge')?.[1] as Record<string, unknown>;
+
+test('photos become one PDF within the size limit picked, and the result says the sizes', async () => {
+  invoke.mockImplementation(async (command: string) => (command === 'start_merge' ? 9 : undefined));
+  render({ names: ['1.jpg', '2.jpg'], details: [photo, photo] });
+  assert.isUndefined(button('Merge'));
+  assert.include(container.textContent, 'The PDF will have 2 pages, one for each photo.');
+  const limit = container.querySelector('select')!;
+  assert.deepEqual([...limit.options].map((option) => option.textContent), ['500 KB', '1 MB', '2 MB', '5 MB', '10 MB', '25 MB']);
+  assert.equal(limit.value, '1000000');
+  act(() => {
+    limit.value = '2000000';
+    limit.dispatchEvent(new Event('change', { bubbles: true }));
+  });
+  click('Move 2.jpg up');
+
+  await act(async () => button('Make PDF')!.click());
+  assert.deepEqual({ ...startMerge(), channel: undefined }, {
+    generation: 7,
+    order: [1, 0],
+    pages: null,
+    sizeLimit: 2_000_000,
+    channel: undefined,
+  });
+  // The limit cannot change under a running job.
+  assert.isNull(container.querySelector('select:not([disabled])'));
+  send({ kind: 'finished', name: '2 joined.pdf', sizes: { before: 9 * 1024 * 1024, after: 1900 * 1024 } });
+  assert.equal(status(), 'Saved 2 joined.pdf next to 2.jpg. The photos take 9.0 MB; the PDF takes 1.9 MB.');
+});
+
+test('one photo is enough for a PDF, and photos cannot be mixed with media', async () => {
+  invoke.mockResolvedValue(3);
+  render({ names: ['1.jpg', 'a.m4a'], details: [photo, tone] });
+  assert.include(container.textContent, 'Photos can only be made into a PDF with other photos.');
+  assert.isNull(container.querySelector('select'));
+  assert.isTrue(button('Merge')!.disabled);
+  click('Leave a.m4a out');
+  assert.include(container.textContent, 'The PDF will have 1 page.');
+  assert.notInclude(container.textContent, 'Choose at least two files');
+  await act(async () => button('Make PDF')!.click());
+  assert.deepEqual({ ...startMerge(), channel: undefined }, {
+    generation: 7,
+    order: [0],
+    pages: null,
+    sizeLimit: 1_000_000,
+    channel: undefined,
+  });
+  send({ kind: 'failed', message: 'The size limit is too small for these 1 photos.', cleaned: true });
+  assert.equal(status(), 'The size limit is too small for these 1 photos.');
+});
+
+test('media and PDF merges send no size limit, and Make PDF waits for every photo to be read', async () => {
+  invoke.mockResolvedValue(5);
+  render();
+  await act(async () => button('Merge')!.click());
+  assert.notProperty(startMerge(), 'sizeLimit');
+  render({ names: ['1.jpg', '2.jpg'], details: [photo, undefined], selection: 2 });
+  send({ kind: 'cancelled', cleaned: true });
+  assert.isTrue(button('Make PDF')!.disabled);
+  assert.notInclude(container.textContent, 'The PDF will have');
+});

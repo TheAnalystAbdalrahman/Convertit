@@ -1,6 +1,7 @@
 /** Convert job model: what can be converted, and how a running job reads on the page. */
 import type { Message, Translate } from '../i18n/i18n';
 import { IMAGE_FORMAT_NAMES, type FileDetail, type ImageFormat } from './inspection';
+import { limitText } from '../merge/model';
 import type { BurnPreset, ExtractSubtitlesPreset } from '../subtitles/model';
 
 export type AudioPreset = 'mp3' | 'original' | 'm4aCopy' | 'mp3Small' | 'm4aSmall' | 'wav' | 'flac';
@@ -62,11 +63,16 @@ export interface PdfProtectPreset {
   pdfProtect: { print: boolean; copy: boolean; edit: boolean };
 }
 
+/** Photos made into one PDF of at most this many bytes. */
+export interface PhotosPdfPreset {
+  photosPdf: number;
+}
+
 /** What a recorded job did: a conversion's preset, `'merge'` for files joined into one, a
  * part cut out of a file, pages copied out of a PDF, `'pdfOptimize'` for a PDF made
  * smaller, a change to a PDF's pages, an image's metadata removed, a PDF protected with a
  * password, `'pdfUnlock'` for a PDF's password removed, a video's subtitle track saved as
- * text, or a video converted with subtitles burned in. */
+ * text, a video converted with subtitles burned in, or photos made into one PDF. */
 export type JobPreset =
   | Preset
   | 'merge'
@@ -78,7 +84,12 @@ export type JobPreset =
   | PdfProtectPreset
   | 'pdfUnlock'
   | ExtractSubtitlesPreset
-  | BurnPreset;
+  | BurnPreset
+  | PhotosPdfPreset;
+
+export function isPhotosPdfPreset(preset: JobPreset): preset is PhotosPdfPreset {
+  return typeof preset === 'object' && 'photosPdf' in preset;
+}
 
 export function isCutPreset(preset: JobPreset): preset is CutPreset {
   return typeof preset === 'object' && 'part' in preset;
@@ -177,6 +188,7 @@ const isAudioPreset = (preset: string): preset is (typeof AUDIO_PRESETS)[number]
 export function presetLabel(preset: JobPreset, t: Translate): string {
   if (preset === 'merge') return t('preset.merge');
   if (preset === 'pdfOptimize') return t('preset.optimizePdf');
+  if (isPhotosPdfPreset(preset)) return t('preset.photosPdf', { limit: limitText(preset.photosPdf) });
   if (isMetadataPreset(preset)) {
     return preset.metadata === 'location' ? t('preset.removeLocation') : t('preset.removePersonalData');
   }

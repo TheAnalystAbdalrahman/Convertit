@@ -16,7 +16,27 @@ export type MergeState =
   | { stage: 'idle' }
   | { stage: 'running'; step: 'reading' | 'merging' | 'checking'; fraction: number | null }
   // The ending is Rust's words or a message, written in the language shown.
-  | { stage: 'ended'; ok: boolean; message: string | Message; saved: string | null };
+  // `sizes`: what the photos took and what the PDF made from them takes, when Rust read both.
+  | {
+      stage: 'ended';
+      ok: boolean;
+      message: string | Message;
+      saved: string | null;
+      sizes?: { before: number; after: number };
+    };
+
+/** The size limits offered for a PDF made from photos, in bytes, as Rust's
+ * `photo_pdf::MIN_LIMIT` to `MAX_LIMIT` allow. Decimal units, as upload forms count them. */
+export const PHOTO_LIMITS = [500_000, 1_000_000, 2_000_000, 5_000_000, 10_000_000, 25_000_000] as const;
+export const DEFAULT_PHOTO_LIMIT = 1_000_000;
+
+/** A size limit as it is offered: "500 KB", "1 MB". Units are written the same in every language,
+ * as `sizeText` writes them. */
+export function limitText(bytes: number): string {
+  const units = ['KB', 'MB'];
+  const mega = bytes >= 1_000_000;
+  return `${bytes / (mega ? 1_000_000 : 1000)} ${units[mega ? 1 : 0]}`;
+}
 
 /** Every chosen file, in the order chosen. */
 export function initialOrder(count: number): number[] {
@@ -38,20 +58,30 @@ export function leaveOut(order: readonly number[], at: number): number[] {
 }
 
 /**
- * What the files about to be merged are: PDFs; media; or a mix, which cannot be merged.
+ * What the files about to be merged are: PDFs; photos, which become one PDF; media; or a
+ * mix, which cannot be merged (`photos`: a mix of photos and media, with no PDF in it).
  * Files not read yet, or that could not be read, do not decide it. The pages of PDFs are
  * counted only once every file has been read as a PDF; otherwise `pages` is null.
  */
 export function mergeKind(
   details: readonly (FileDetail | undefined)[],
-): { kind: 'pdf'; pages: number | null } | { kind: 'media' } | { kind: 'mixed' } | null {
+):
+  | { kind: 'pdf'; pages: number | null }
+  | { kind: 'photos' }
+  | { kind: 'media' }
+  | { kind: 'mixed'; photos: boolean }
+  | null {
   const read = details.filter(
     (detail): detail is Exclude<FileDetail, { error: unknown }> => detail !== undefined && !('error' in detail),
   );
   if (read.length === 0) return null;
   const pdfs = read.filter((detail): detail is { pdf: PdfSummary } => 'pdf' in detail);
-  if (pdfs.length === 0) return { kind: 'media' };
-  if (pdfs.length < read.length) return { kind: 'mixed' };
+  const photos = read.filter((detail) => 'image' in detail).length;
+  if (pdfs.length === 0) {
+    if (photos === 0) return { kind: 'media' };
+    return photos === read.length ? { kind: 'photos' } : { kind: 'mixed', photos: true };
+  }
+  if (pdfs.length < read.length) return { kind: 'mixed', photos: false };
   if (pdfs.length < details.length) return { kind: 'pdf', pages: null };
   return { kind: 'pdf', pages: pdfs.reduce((total, detail) => total + detail.pdf.pages, 0) };
 }
@@ -78,6 +108,7 @@ export function mergeAdvance(state: MergeState, event: ConvertEvent): MergeState
         ok: true,
         saved: event.name,
         message: { key: 'merge.saved', params: { name: event.name } },
+        ...(event.sizes && { sizes: event.sizes }),
       };
     case 'cancelled':
       return {
