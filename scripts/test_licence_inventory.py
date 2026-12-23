@@ -37,6 +37,9 @@ class ChooseTests(unittest.TestCase):
         self.assertEqual(choose('Apache-2.0 WITH LLVM-exception OR MIT'), 'Apache-2.0')
         self.assertIsNone(choose('GPL-2.0-only WITH Classpath-exception-2.0'))
 
+    def test_ijg_code_beside_a_permissive_choice_is_allowed(self):
+        self.assertEqual(choose('(MIT OR Apache-2.0) AND IJG'), 'MIT AND IJG')
+
     def test_a_permissive_and_beats_mpl(self):
         self.assertEqual(choose('MPL-2.0 OR (MIT AND Zlib)'), 'MIT AND Zlib')
 

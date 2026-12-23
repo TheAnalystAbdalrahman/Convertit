@@ -33,9 +33,10 @@ Fixtures are for tests only and are not part of the installed app.
 
 ### What was found
 
-At the time of writing, 259 crates and 4 npm packages are counted. Every one is allowed:
+At the time of writing, 260 crates and 4 npm packages are counted. Every one is allowed:
 
 - **Permissive** (MIT, Apache-2.0, BSD, ISC, Zlib, Unicode-3.0, Unlicense, CC0-1.0, 0BSD and similar): everything except the crates below. These require their copyright and licence notices to ship with the app.
+- **IJG**, the Independent JPEG Group's permissive licence: parts of `jpeg-encoder`, which writes the JPEGs inside the PDFs Convertit makes from photos, beside its MIT or Apache-2.0 terms. The licence asks that a distribution without source state that it "is based in part on the work of the Independent JPEG Group". The crate's own licence files do not say so, so `notices/jpeg-encoder-IJG-statement.txt` adds it to the notices file.
 - **MPL-2.0**, a file-level copyleft: `cssparser`, `cssparser-macros`, `dtoa-short`, `option-ext` and `selectors`. Convertit does not modify them. A release must also tell users where the source of each one can be found. Their source is published on crates.io at the exact versions in `src-tauri/Cargo.lock`.
 - **npm:** `react`, `react-dom` and `scheduler` are MIT. `@tauri-apps/api` is offered under Apache-2.0 or MIT.
 

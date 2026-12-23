@@ -1,0 +1,4 @@
+Convertit writes JPEG images with the jpeg-encoder crate, parts of which are ported from the
+Independent JPEG Group's software.
+
+This software is based in part on the work of the Independent JPEG Group.

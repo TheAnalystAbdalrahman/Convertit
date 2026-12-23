@@ -35,6 +35,9 @@ TARGET = 'x86_64-pc-windows-msvc'
 PERMISSIVE = {
     '0BSD', 'Apache-2.0', 'BSD-2-Clause', 'BSD-3-Clause', 'BSL-1.0', 'CC0-1.0', 'ISC', 'MIT',
     'MIT-0', 'Unicode-3.0', 'Unicode-DFS-2016', 'Unlicense', 'Zlib',
+    # The Independent JPEG Group's licence. A release must also say that the software "is based
+    # in part on the work of the Independent JPEG Group": see docs/licensing.md.
+    'IJG',
 }
 # File-level copyleft: allowed, but a release must also say where each package's source is.
 WEAK_COPYLEFT = {'MPL-2.0'}

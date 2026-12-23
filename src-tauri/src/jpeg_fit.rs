@@ -5,11 +5,13 @@
 //! up was tried and did not fit, whether or not size grows steadily with quality. It is not
 //! promised to be the highest of all ninety that fits: see [`fit`].
 //!
-//! A grey image is written with one component. Anything else is written as RGB, without its
-//! alpha: flatten a transparent image first.
+//! A grey image is written with one component. Anything else is written in colour, without its
+//! alpha: flatten a transparent image first. Colour is kept at half the size each way (4:2:0)
+//! and the Huffman tables are made for the image, which on photos of documents takes about an
+//! eighth fewer bytes at the same quality than full-size colour with the standard tables.
 
-use image::codecs::jpeg::JpegEncoder;
-use image::{DynamicImage, ExtendedColorType};
+use image::DynamicImage;
+use jpeg_encoder::{ChromaSubsamplingMethod, ColorType, Encoder, SamplingFactor};
 
 /// The lowest quality tried. Below about 5 a page is blocks of flat colour, but a small crop
 /// can still be worth having at any quality, so the caller decides what is too low.
@@ -40,7 +42,7 @@ struct Pixels<'a> {
     data: std::borrow::Cow<'a, [u8]>,
     width: u32,
     height: u32,
-    color: ExtendedColorType,
+    color: ColorType,
 }
 
 impl<'a> Pixels<'a> {
@@ -56,27 +58,35 @@ impl<'a> Pixels<'a> {
                 data: used(grey.as_raw(), 1),
                 width,
                 height,
-                color: ExtendedColorType::L8,
+                color: ColorType::Luma,
             },
             DynamicImage::ImageRgb8(rgb) => Self {
                 data: used(rgb.as_raw(), 3),
                 width,
                 height,
-                color: ExtendedColorType::Rgb8,
+                color: ColorType::Rgb,
             },
             other => Self {
                 data: other.to_rgb8().into_raw().into(),
                 width,
                 height,
-                color: ExtendedColorType::Rgb8,
+                color: ColorType::Rgb,
             },
         }
     }
 
     fn encode(&self, quality: u8) -> Result<Vec<u8>, FitError> {
+        let side = |side: u32| u16::try_from(side).map_err(|_| FitError::Encode);
+        let (width, height) = (side(self.width)?, side(self.height)?);
         let mut out = Vec::new();
-        JpegEncoder::new_with_quality(&mut out, quality)
-            .encode(&self.data, self.width, self.height, self.color)
+        let mut encoder = Encoder::new(&mut out, quality);
+        // Colour at half the size each way, averaged, and Huffman tables made for this image:
+        // both spend the budget on the detail a reader looks at.
+        encoder.set_sampling_factor(SamplingFactor::R_4_2_0);
+        encoder.set_chroma_subsampling_method(ChromaSubsamplingMethod::Average);
+        encoder.set_optimized_huffman_tables(true);
+        encoder
+            .encode(&self.data, width, height, self.color)
             .map_err(|_| FitError::Encode)?;
         Ok(out)
     }
@@ -225,6 +235,42 @@ pub(crate) mod tests {
         assert_eq!(image::load_from_memory(&fitted.jpeg).unwrap().width(), 1);
         let none = DynamicImage::ImageRgb8(RgbImage::new(0, 0));
         assert_eq!(fit(&none, usize::MAX), Err(FitError::Encode));
+    }
+
+    /// The sampling factors of each component in the frame header, as (horizontal, vertical).
+    fn sampling(jpeg: &[u8]) -> Vec<(u8, u8)> {
+        let at = jpeg.windows(2).position(|pair| pair == [0xff, 0xc0]);
+        let frame = &jpeg[at.expect("a baseline frame") + 4..];
+        (0..usize::from(frame[5]))
+            .map(|index| frame[7 + index * 3])
+            .map(|factors| (factors >> 4, factors & 15))
+            .collect()
+    }
+
+    #[test]
+    fn colour_is_kept_at_half_size_and_grey_has_nothing_to_halve() {
+        let rgb = photo(65, 47);
+        let colour = fit(&DynamicImage::ImageRgb8(rgb.clone()), usize::MAX).unwrap();
+        assert_eq!(sampling(&colour.jpeg), [(2, 2), (1, 1), (1, 1)]);
+        let read = image::load_from_memory(&colour.jpeg).unwrap();
+        assert_eq!((read.width(), read.height()), (65, 47));
+        let grey = DynamicImage::ImageRgb8(rgb).into_luma8();
+        let grey = fit(&DynamicImage::ImageLuma8(grey), usize::MAX).unwrap();
+        assert_eq!(sampling(&grey.jpeg), [(1, 1)]);
+    }
+
+    #[test]
+    fn a_side_too_long_for_a_jpeg_is_refused() {
+        for (width, height) in [(65_536, 1), (1, 65_536)] {
+            let image = DynamicImage::ImageLuma8(GrayImage::new(width, height));
+            assert_eq!(fit(&image, usize::MAX), Err(FitError::Encode));
+        }
+        let longest = DynamicImage::ImageLuma8(GrayImage::new(65_535, 1));
+        let fitted = fit(&longest, usize::MAX).unwrap();
+        assert_eq!(
+            image::load_from_memory(&fitted.jpeg).unwrap().width(),
+            65_535
+        );
     }
 
     #[test]
