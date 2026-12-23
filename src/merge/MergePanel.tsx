@@ -112,7 +112,7 @@ export function MergePanel({
   }
 
   async function start() {
-    if (running || generation === null || order.length < least || !pagesReady) return;
+    if (running || generation === null || order.length < least || !pagesReady || unread) return;
     const current = ++runs.current;
     setRun({ selection, names: order.map((index) => names[index]), job: null });
     setNotice('');
@@ -185,6 +185,10 @@ export function MergePanel({
   const photos = kind?.kind === 'photos';
   // One photo is enough for a PDF; anything else is joined to another file.
   const least = photos ? 1 : 2;
+  // A file that could not be read is not known to be a photo, so it cannot go into the PDF.
+  const unread = photos
+    ? order.map((index) => ({ index, detail: detailOf(index) })).find(({ detail }) => detail && 'error' in detail)
+    : undefined;
   // Rust writes a joined file only as MP4, M4A or WAV, keeping the files' type.
   const unjoinable =
     kind?.kind === 'media' ? order.map((index) => names[index] ?? '').find((name) => !keepsType(name)) : undefined;
@@ -363,6 +367,7 @@ export function MergePanel({
               !ready ||
               mixed ||
               unjoinable !== undefined ||
+              unread !== undefined ||
               !pagesReady
             }
             onClick={() => void start()}
@@ -374,7 +379,10 @@ export function MergePanel({
         {!running && order.length >= 2 && mixed && (
           <p className="hint">{t(kind.photos ? 'merge.mixedPhotos' : 'merge.mixed')}</p>
         )}
-        {!running && photos && ready && (
+        {!running && unread !== undefined && (
+          <p className="hint">{t('merge.notAPhoto', { name: names[unread.index] ?? '' })}</p>
+        )}
+        {!running && photos && ready && unread === undefined && (
           <p className="hint">{t('merge.photoPages', { count: order.length })}</p>
         )}
         {!running && order.length >= 2 && unjoinable !== undefined && (

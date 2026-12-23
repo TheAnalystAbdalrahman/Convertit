@@ -146,7 +146,7 @@ test('files left out are not merged, and fewer than two cannot be', async () => 
   assert.include(container.textContent, '1 of 3 chosen files left out.');
   click('Leave a.m4a out');
   assert.isTrue(button('Merge')!.disabled);
-  assert.include(container.textContent, 'Choose at least two files to merge.');
+  assert.include(container.textContent, 'Choose at least two files to merge, or one photo to make a PDF.');
   click('Use all files again');
   assert.deepEqual(order(), NAMES);
   assert.isFalse(button('Merge')!.disabled);
@@ -379,4 +379,20 @@ test('media and PDF merges send no size limit, and Make PDF waits for every phot
   send({ kind: 'cancelled', cleaned: true });
   assert.isTrue(button('Make PDF')!.disabled);
   assert.notInclude(container.textContent, 'The PDF will have');
+});
+
+test('a file that could not be read keeps photos from becoming a PDF until it is left out', async () => {
+  invoke.mockResolvedValue(6);
+  render({ names: ['1.jpg', 'bad.mp4'], details: [photo, { error: 'The media engine is missing.' }] });
+  assert.isTrue(button('Make PDF')!.disabled);
+  assert.include(container.textContent, 'bad.mp4 could not be read, so it cannot go into the PDF. Leave it out.');
+  assert.notInclude(container.textContent, 'The PDF will have');
+  await act(async () => button('Make PDF')!.click());
+  assert.isUndefined(startMerge());
+  click('Leave bad.mp4 out');
+  assert.isFalse(button('Make PDF')!.disabled);
+  assert.include(container.textContent, 'The PDF will have 1 page.');
+  // With the only photo left out too, the hint still allows one photo.
+  click('Leave 1.jpg out');
+  assert.include(container.textContent, 'Choose at least two files to merge, or one photo to make a PDF.');
 });
