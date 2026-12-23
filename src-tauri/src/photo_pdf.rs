@@ -182,8 +182,9 @@ pub fn page_jpeg(
 fn page_size(width: u32, height: u32) -> Option<(f64, f64)> {
     let (long, short) = (f64::from(width.max(height)), f64::from(width.min(height)));
     let scale = (PAGE_LONG_SIDE / long).max(1.0 / short);
-    let side = |pixels: u32| f64::from(pixels) * scale;
-    (long * scale <= image_pdf::MAX_SIDE).then(|| (side(width), side(height)))
+    // Rounding may leave a side a hair outside what a PDF allows; a real excess is refused.
+    let side = |pixels: u32| (f64::from(pixels) * scale).clamp(1.0, image_pdf::MAX_SIDE);
+    (long * scale <= image_pdf::MAX_SIDE + 0.001).then(|| (side(width), side(height)))
 }
 
 /// Why `limit` cannot be a size limit, if it cannot.
@@ -458,6 +459,26 @@ mod tests {
         // A thin photo keeps its shape on a longer page, as far as a PDF allows one.
         assert_eq!(page_size(10_000, 2), Some((5000.0, 1.0)));
         assert_eq!(page_size(1, 14_400), Some((1.0, 14_400.0)));
+        // Whatever the division rounds to, both sides are ones a PDF allows.
+        for short in 1..=200u32 {
+            for long in [short * 842, short * 843, short * 14_400, 50_000, 65_535] {
+                for (width, height) in [(short, long), (long, short)] {
+                    if let Some((w, h)) = page_size(width, height) {
+                        let allowed = 1.0..=image_pdf::MAX_SIDE;
+                        assert!(
+                            allowed.contains(&w) && allowed.contains(&h),
+                            "{width} {height}"
+                        );
+                        let (wide, tall) = (f64::from(width) * h, f64::from(height) * w);
+                        assert!((wide - tall).abs() <= wide * 1e-9, "{width} {height}");
+                    } else {
+                        assert!(long > short * 14_400, "{width} {height}");
+                    }
+                }
+            }
+        }
+        assert_eq!(page_size(49, 50_000).map(|(w, _)| w), Some(1.0));
+        assert_eq!(page_size(1, 14_401), None);
         assert_eq!(page_size(1, 60_000), None);
         assert_eq!(page_size(60_000, 4), None);
         assert_eq!(check_limit(MIN_LIMIT), Ok(()));
@@ -678,6 +699,22 @@ mod tests {
 
             let message = failed(&[sources[0].clone(), text.clone()], 1_000_000);
             assert!(message.starts_with("notes.jpg: "), "{message}");
+            // A thin photo that a page can still hold is made into one.
+            let strip = temp.0.join("strip.png");
+            DynamicImage::ImageLuma8(GrayImage::new(49, 50_000))
+                .save(&strip)
+                .unwrap();
+            let (end, _) = make(std::slice::from_ref(&strip), 1_000_000, &never());
+            let JobEnd::Finished { output, .. } = end else {
+                panic!("{end:?}")
+            };
+            assert!(
+                String::from_utf8_lossy(&fs::read(&output).unwrap())
+                    .contains("/MediaBox [0 0 1 1020.41]")
+            );
+            fs::remove_file(&output).unwrap();
+            fs::remove_file(&strip).unwrap();
+
             let thin = temp.0.join("thin.png");
             DynamicImage::ImageLuma8(GrayImage::new(1, 20_000))
                 .save(&thin)
