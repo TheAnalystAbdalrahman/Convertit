@@ -116,9 +116,11 @@ fn scaled(image: &DynamicImage, long: u32) -> std::borrow::Cow<'_, DynamicImage>
     std::borrow::Cow::Owned(from.resize_exact(new_width, new_height, FilterType::Lanczos3))
 }
 
-/// `image`, grey or RGB, as a JPEG of at most `budget` bytes: at the largest size, from
-/// what `budget` suggests down to [`MIN_LONG_SIDE`], where the quality is at least
-/// [`GOOD_QUALITY`], or else at the smallest size that fits at all.
+/// `image`, grey or RGB, as a JPEG of at most `budget` bytes. The size is the largest
+/// tried at which the quality is at least [`GOOD_QUALITY`], or else the smallest that fits
+/// at all. Sizes are tried from what `budget` suggests: down to [`MIN_LONG_SIDE`] while the
+/// quality is too low, or up to the photo's own size (at most [`MAX_LONG_SIDE`]) while the
+/// page fits at the highest quality with bytes to spare.
 pub fn page_jpeg(
     image: &DynamicImage,
     budget: usize,
@@ -129,8 +131,11 @@ pub fn page_jpeg(
     let suggested =
         (budget as f64 * 8.0 / START_BITS_PER_PIXEL / pixels).sqrt() * f64::from(longest);
     let floor = MIN_LONG_SIDE.min(longest);
-    let mut long = (suggested as u32).clamp(floor, longest.min(MAX_LONG_SIDE).max(floor));
+    let ceiling = longest.min(MAX_LONG_SIDE).max(floor);
+    let mut long = (suggested as u32).clamp(floor, ceiling);
     let mut best = None;
+    // Whether sizes are being tried upwards: only from a first try at the highest quality.
+    let mut growing = false;
     loop {
         if cancel.load(Ordering::SeqCst) {
             return Err(PageError::Cancelled);
@@ -144,6 +149,18 @@ pub fn page_jpeg(
                     height: page.height(),
                     quality: fitted.quality,
                 };
+                let spare = found.quality == jpeg_fit::MAX_QUALITY && long < ceiling;
+                if spare && (growing || best.is_none()) {
+                    growing = true;
+                    best = Some(found);
+                    long = ((f64::from(long) / SHRINK) as u32).clamp(long + 1, ceiling);
+                    continue;
+                }
+                if growing {
+                    // A larger page is kept unless its quality fell too far.
+                    let larger = Some(found).filter(|found| found.quality >= GOOD_QUALITY);
+                    return larger.or(best).ok_or(PageError::TooSmall);
+                }
                 if found.quality >= GOOD_QUALITY || long <= floor {
                     return Ok(found);
                 }
@@ -152,19 +169,30 @@ pub fn page_jpeg(
             Err(FitError::TooSmall { .. }) => {}
             Err(FitError::Encode) => return Err(PageError::Encode),
         }
-        if long <= floor {
+        if growing || long <= floor {
             return best.ok_or(PageError::TooSmall);
         }
         long = ((f64::from(long) * SHRINK) as u32).max(floor);
     }
 }
 
-/// A page's size in points: its long side an A4 page's, its shape the photo's.
-fn page_size(width: u32, height: u32) -> (f64, f64) {
-    let scale = PAGE_LONG_SIDE / f64::from(width.max(height));
-    // A very long, thin photo still gets a side a PDF allows.
-    let side = |pixels: u32| (f64::from(pixels) * scale).max(1.0);
-    (side(width), side(height))
+/// A page's size in points, in the photo's shape: its long side an A4 page's, or longer
+/// where a thin photo's short side would otherwise be under a point. `None` for a photo so
+/// thin that no page a PDF allows has its shape.
+fn page_size(width: u32, height: u32) -> Option<(f64, f64)> {
+    let (long, short) = (f64::from(width.max(height)), f64::from(width.min(height)));
+    let scale = (PAGE_LONG_SIDE / long).max(1.0 / short);
+    let side = |pixels: u32| f64::from(pixels) * scale;
+    (long * scale <= image_pdf::MAX_SIDE).then(|| (side(width), side(height)))
+}
+
+/// Why `limit` cannot be a size limit, if it cannot.
+pub fn check_limit(limit: u64) -> Result<(), String> {
+    if (MIN_LIMIT..=MAX_LIMIT).contains(&limit) {
+        Ok(())
+    } else {
+        Err("The size limit has to be from 50 KB to 200 MB.".into())
+    }
 }
 
 fn name_of(path: &Path) -> String {
@@ -214,8 +242,8 @@ pub fn run(
             "Up to {MAX_JOIN_FILES} photos can go into one PDF."
         ));
     }
-    if !(MIN_LIMIT..=MAX_LIMIT).contains(&limit) {
-        return stop("The size limit has to be from 50 KB to 200 MB.".into());
+    if let Err(message) = check_limit(limit) {
+        return stop(message);
     }
     let Some(mut left) = image_budget(limit, sources.len()) else {
         return stop(too_small(sources.len()));
@@ -228,8 +256,8 @@ pub fn run(
     }
 
     report(JobUpdate::Merging);
-    // Each page's JPEG, and the photo's own size, which gives the page its shape.
-    let mut pages: Vec<(PageJpeg, (u32, u32))> = Vec::with_capacity(sources.len());
+    // Each page's JPEG, and the page's size in points, in the photo's own shape.
+    let mut pages: Vec<(PageJpeg, (f64, f64))> = Vec::with_capacity(sources.len());
     for (index, source) in sources.iter().enumerate() {
         if cancelled() {
             return JobEnd::Cancelled { cleaned: true };
@@ -252,6 +280,11 @@ pub fn run(
             Ok(decoded) => opaque(decoded.image),
             Err(message) => return stop(named(message)),
         };
+        let Some(size) = page_size(image.width(), image.height()) else {
+            return stop(named(
+                "This photo is too long and thin to be a page.".into(),
+            ));
+        };
         let budget = left / (sources.len() - index) as u64;
         let page = match page_jpeg(
             &image,
@@ -266,7 +299,7 @@ pub fn run(
             }
         };
         left -= page.jpeg.len() as u64;
-        pages.push((page, (image.width(), image.height())));
+        pages.push((page, size));
         report(JobUpdate::Progress(Progress {
             out_seconds: None,
             fraction: Some((index + 1) as f64 / sources.len() as f64),
@@ -277,7 +310,7 @@ pub fn run(
     let layout: Vec<Page<'_>> = pages
         .iter()
         .map(|(page, (width, height))| {
-            let (width, height) = page_size(*width, *height);
+            let (width, height) = (*width, *height);
             Page {
                 width,
                 height,
@@ -383,6 +416,13 @@ mod tests {
         let tiny = DynamicImage::ImageRgb8(photo(40, 30));
         let page = page_jpeg(&tiny, 100_000_000, &never()).unwrap();
         assert_eq!((page.width, page.height), (40, 30));
+        // A photo that fits as it is keeps its size, though a smaller one was tried first.
+        let flat = DynamicImage::ImageLuma8(GrayImage::from_pixel(1600, 1200, image::Luma([90])));
+        let page = page_jpeg(&flat, 47_952, &never()).unwrap();
+        assert_eq!(
+            (page.width, page.height, page.quality),
+            (1600, 1200, jpeg_fit::MAX_QUALITY)
+        );
         // A huge photo is brought down to the largest page size even with room to spare.
         let huge = DynamicImage::ImageLuma8(GrayImage::new(6600, 100));
         let page = page_jpeg(&huge, 100_000_000, &never()).unwrap();
@@ -413,9 +453,16 @@ mod tests {
 
     #[test]
     fn pages_are_an_a4_long_side_and_the_file_text_is_taken_off_the_limit() {
-        assert_eq!(page_size(4000, 3000), (842.0, 631.5));
-        assert_eq!(page_size(3000, 4000), (631.5, 842.0));
-        assert_eq!(page_size(10_000, 2), (842.0, 1.0));
+        assert_eq!(page_size(4000, 3000), Some((842.0, 631.5)));
+        assert_eq!(page_size(3000, 4000), Some((631.5, 842.0)));
+        // A thin photo keeps its shape on a longer page, as far as a PDF allows one.
+        assert_eq!(page_size(10_000, 2), Some((5000.0, 1.0)));
+        assert_eq!(page_size(1, 14_400), Some((1.0, 14_400.0)));
+        assert_eq!(page_size(1, 60_000), None);
+        assert_eq!(page_size(60_000, 4), None);
+        assert_eq!(check_limit(MIN_LIMIT), Ok(()));
+        assert_eq!(check_limit(MAX_LIMIT), Ok(()));
+        assert!(check_limit(MIN_LIMIT - 1).is_err() && check_limit(MAX_LIMIT + 1).is_err());
         let overhead = image_pdf::overhead(3, 3);
         assert_eq!(image_budget(1_000_000, 3), Some(1_000_000 - overhead));
         assert_eq!(image_budget(overhead, 3), None);
@@ -631,6 +678,21 @@ mod tests {
 
             let message = failed(&[sources[0].clone(), text.clone()], 1_000_000);
             assert!(message.starts_with("notes.jpg: "), "{message}");
+            let thin = temp.0.join("thin.png");
+            DynamicImage::ImageLuma8(GrayImage::new(1, 20_000))
+                .save(&thin)
+                .unwrap();
+            let with_thin = names(&temp.0);
+            let (end, _) = make(std::slice::from_ref(&thin), 1_000_000, &never());
+            assert_eq!(
+                end,
+                JobEnd::Failed {
+                    message: "thin.png: This photo is too long and thin to be a page.".into(),
+                    cleaned: true
+                }
+            );
+            assert_eq!(names(&temp.0), with_thin);
+            fs::remove_file(&thin).unwrap();
             let message = failed(&[sources[0].clone(), temp.0.join("gone.jpg")], 1_000_000);
             assert!(message.starts_with("gone.jpg: "), "{message}");
 

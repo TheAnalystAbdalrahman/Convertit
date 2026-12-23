@@ -615,19 +615,9 @@ fn start_merge(
     if window.label() != MAIN_WINDOW {
         return Err("Merging is only available in the main window.".into());
     }
-    let (mut sources, pages, preset) = match size_limit {
-        Some(photos_pdf) => (
-            photo_sources(&selection, generation, &order)?,
-            Vec::new(),
-            job_store::JobPreset::PhotosPdf(job_store::PhotosPdfPreset { photos_pdf }),
-        ),
-        None => {
-            let sources = merge_sources(&selection, generation, &order)?;
-            let pages = merge_pages(&sources, pages)?;
-            let merge = job_store::JobPreset::Merge(job_store::MergePreset::Merge);
-            (sources, pages, merge)
-        }
-    };
+    // Refused here, nothing is claimed, recorded or run.
+    let (mut sources, pages, preset) =
+        merge_plan(&selection, generation, &order, pages, size_limit)?;
     let source = sources.remove(0);
     let slot = jobs.begin(1)?;
     spawn_job(
@@ -721,6 +711,31 @@ fn merge_sources(
         .iter()
         .map(|&index| selection.source(index, generation).map_err(String::from))
         .collect()
+}
+
+/// What a merge of the files at `order` joins, the pages it takes and how: photos into one
+/// PDF of at most `size_limit` bytes, or else files of one kind joined as they are.
+fn merge_plan(
+    selection: &InputSelection,
+    generation: u64,
+    order: &[usize],
+    pages: Option<Vec<String>>,
+    size_limit: Option<u64>,
+) -> Result<(Vec<PathBuf>, Vec<String>, job_store::JobPreset), String> {
+    match size_limit {
+        Some(photos_pdf) => {
+            photo_pdf::check_limit(photos_pdf)?;
+            let sources = photo_sources(selection, generation, order)?;
+            let preset = job_store::PhotosPdfPreset { photos_pdf };
+            Ok((sources, Vec::new(), job_store::JobPreset::PhotosPdf(preset)))
+        }
+        None => {
+            let sources = merge_sources(selection, generation, order)?;
+            let pages = merge_pages(&sources, pages)?;
+            let merge = job_store::JobPreset::Merge(job_store::MergePreset::Merge);
+            Ok((sources, pages, merge))
+        }
+    }
 }
 
 /// The photos to make into one PDF, in order. A photo may appear more than once; none, or
@@ -3027,6 +3042,35 @@ mod tests {
         assert_eq!(
             refused(&oversized, generation),
             "Up to 100 photos can go into one PDF."
+        );
+
+        // A plan with a size limit is for photos; one without is a merge as before. A limit
+        // out of range is refused before a job is claimed or recorded.
+        let photos = job_store::JobPreset::PhotosPdf(job_store::PhotosPdfPreset {
+            photos_pdf: 1_000_000,
+        });
+        assert_eq!(
+            merge_plan(&selection, generation, &[1], None, Some(1_000_000)),
+            Ok((vec![PathBuf::from("b.png")], Vec::new(), photos))
+        );
+        for limit in [0, photo_pdf::MIN_LIMIT - 1, photo_pdf::MAX_LIMIT + 1] {
+            assert_eq!(
+                merge_plan(&selection, generation, &[0, 1], None, Some(limit)),
+                Err("The size limit has to be from 50 KB to 200 MB.".into())
+            );
+        }
+        let merge = job_store::JobPreset::Merge(job_store::MergePreset::Merge);
+        assert_eq!(
+            merge_plan(&selection, generation, &[1, 0], None, None),
+            Ok((
+                vec![PathBuf::from("b.png"), PathBuf::from("a.jpg")],
+                Vec::new(),
+                merge
+            ))
+        );
+        assert_eq!(
+            merge_plan(&selection, generation, &[1], None, None),
+            Err("Choose at least two files to merge.".into())
         );
 
         // The job runs without the media or PDF engine, and names the photo it cannot read.
