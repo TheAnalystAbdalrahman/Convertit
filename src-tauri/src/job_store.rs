@@ -170,7 +170,8 @@ pub struct Details {
 /// `"pdfUnlock"`; a password is never stored. A video converted to MP4 (#23) is stored as
 /// an object with `video`, a subtitle track saved as text (#132) as an object with
 /// `extractSubtitles`, the track's stream index, and a video with subtitles burned in
-/// (#132) as an object with `video` and `burn`.
+/// (#132) as an object with `video` and `burn`. Photos made into one PDF within a size
+/// limit (#259) are stored as an object with `photosPdf`, the limit in bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum JobPreset {
@@ -187,6 +188,15 @@ pub enum JobPreset {
     Video(crate::video_convert::VideoPreset),
     ExtractSubtitles(ExtractSubtitlesPreset),
     Burn(BurnPreset),
+    PhotosPdf(PhotosPdfPreset),
+}
+
+/// Photos made into one PDF of at most `photos_pdf` bytes, stored as
+/// `{"photosPdf":1000000}`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PhotosPdfPreset {
+    pub photos_pdf: u64,
 }
 
 /// Subtitle stream `extract_subtitles` of a video saved as a text file, stored as
@@ -502,6 +512,17 @@ impl JobStore {
             JobPreset::Merge(MergePreset::Merge),
             None,
         )
+    }
+
+    /// Records a new queued PDF of the photos `source` and then `also`, in order, and returns
+    /// its ID.
+    pub fn queue_photos(
+        &mut self,
+        source: Fingerprint,
+        also: Vec<Fingerprint>,
+        preset: PhotosPdfPreset,
+    ) -> Result<String, JobError> {
+        self.queue_job(source, also, Vec::new(), JobPreset::PhotosPdf(preset), None)
     }
 
     /// Records a new queued burn-in of `source`, with the subtitle file it draws, if any,
@@ -1231,6 +1252,35 @@ mod tests {
 
     #[test]
     fn merges_record_every_file_in_order_and_retry_checks_them_all() {
+        let photos = PhotosPdfPreset {
+            photos_pdf: 1_000_000,
+        };
+        let stored = r#"{"photosPdf":1000000}"#;
+        assert_eq!(
+            serde_json::to_string(&JobPreset::PhotosPdf(photos)).unwrap(),
+            stored
+        );
+        assert_eq!(
+            serde_json::from_str::<JobPreset>(stored).unwrap(),
+            JobPreset::PhotosPdf(photos)
+        );
+        assert!(serde_json::from_str::<JobPreset>(r#"{"photosPdf":1,"x":2}"#).is_err());
+        {
+            let dir = Dir::new();
+            let (mut store, _) = dir.store();
+            let (a, b) = (dir.source("a.jpg", "a"), dir.source("b.jpg", "b"));
+            let id = store
+                .queue_photos(a.clone(), vec![b.clone(), a.clone()], photos)
+                .unwrap();
+            // Read back from the file.
+            drop(store);
+            let (store, _) = dir.store();
+            let job = store.get(&id).unwrap();
+            assert_eq!(job.preset, JobPreset::PhotosPdf(photos));
+            assert_eq!((&job.source, &job.also), (&a, &vec![b, a.clone()]));
+            assert!(job.pages.is_empty());
+        }
+
         let merge = JobPreset::Merge(MergePreset::Merge);
         assert_eq!(serde_json::to_string(&merge).unwrap(), r#""merge""#);
         assert_eq!(

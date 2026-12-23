@@ -996,7 +996,7 @@ fn rgb_profile(decoded: &Decoded) -> Option<&Vec<u8>> {
 }
 
 /// The image as 8-bit RGB, with any transparency laid on white.
-fn flatten_on_white(image: &DynamicImage) -> image::RgbImage {
+pub(crate) fn flatten_on_white(image: &DynamicImage) -> image::RgbImage {
     if !image.color().has_alpha() {
         return image.to_rgb8();
     }

@@ -46,6 +46,7 @@ mod pdf_optimize;
 mod pdf_pages;
 mod pdf_password;
 mod pdf_split;
+mod photo_pdf;
 mod portable;
 mod recycle;
 mod rename_apply;
@@ -595,12 +596,18 @@ enum ConvertEvent {
 /// ending with exactly one [`ConvertEnd`]. The job checks that the files can be merged before it writes
 /// anything, and its ending says why it could not. For PDFs, `pages` may give the pages to
 /// take from each file in `order`, as typed (blank: every page); the job checks them.
+///
+/// With `size_limit`, the files are photos and become the pages of one PDF of at most that
+/// many bytes (#259): one photo is enough, and they are encoded again to fit.
+// Each part of a merge is passed separately.
+#[allow(clippy::too_many_arguments)]
 #[tauri::command]
 fn start_merge(
     window: tauri::WebviewWindow,
     generation: u64,
     order: Vec<usize>,
     pages: Option<Vec<String>>,
+    size_limit: Option<u64>,
     channel: Channel<ConvertEvent>,
     selection: tauri::State<'_, InputSelection>,
     jobs: tauri::State<'_, convert_job::ActiveJob>,
@@ -608,8 +615,9 @@ fn start_merge(
     if window.label() != MAIN_WINDOW {
         return Err("Merging is only available in the main window.".into());
     }
-    let mut sources = merge_sources(&selection, generation, &order)?;
-    let pages = merge_pages(&sources, pages)?;
+    // Refused here, nothing is claimed, recorded or run.
+    let (mut sources, pages, preset) =
+        merge_plan(&selection, generation, &order, pages, size_limit)?;
     let source = sources.remove(0);
     let slot = jobs.begin(1)?;
     spawn_job(
@@ -619,7 +627,7 @@ fn start_merge(
             source,
             also: sources,
             pages,
-            preset: job_store::JobPreset::Merge(job_store::MergePreset::Merge),
+            preset,
             track: None,
         },
         channel,
@@ -698,6 +706,53 @@ fn merge_sources(
     }
     if order.len() > media_join::MAX_JOIN_FILES {
         return Err(media_join::JoinError::TooMany.to_string());
+    }
+    order
+        .iter()
+        .map(|&index| selection.source(index, generation).map_err(String::from))
+        .collect()
+}
+
+/// What a merge of the files at `order` joins, the pages it takes and how: photos into one
+/// PDF of at most `size_limit` bytes, or else files of one kind joined as they are.
+fn merge_plan(
+    selection: &InputSelection,
+    generation: u64,
+    order: &[usize],
+    pages: Option<Vec<String>>,
+    size_limit: Option<u64>,
+) -> Result<(Vec<PathBuf>, Vec<String>, job_store::JobPreset), String> {
+    match size_limit {
+        Some(photos_pdf) => {
+            photo_pdf::check_limit(photos_pdf)?;
+            let sources = photo_sources(selection, generation, order)?;
+            let preset = job_store::PhotosPdfPreset { photos_pdf };
+            Ok((sources, Vec::new(), job_store::JobPreset::PhotosPdf(preset)))
+        }
+        None => {
+            let sources = merge_sources(selection, generation, order)?;
+            let pages = merge_pages(&sources, pages)?;
+            let merge = job_store::JobPreset::Merge(job_store::MergePreset::Merge);
+            Ok((sources, pages, merge))
+        }
+    }
+}
+
+/// The photos to make into one PDF, in order. A photo may appear more than once; none, or
+/// more than [`media_join::MAX_JOIN_FILES`], are refused.
+fn photo_sources(
+    selection: &InputSelection,
+    generation: u64,
+    order: &[usize],
+) -> Result<Vec<PathBuf>, String> {
+    if order.is_empty() {
+        return Err("Choose at least one photo.".into());
+    }
+    if order.len() > media_join::MAX_JOIN_FILES {
+        return Err(format!(
+            "Up to {} photos can go into one PDF.",
+            media_join::MAX_JOIN_FILES
+        ));
     }
     order
         .iter()
@@ -1004,6 +1059,19 @@ fn run_preset(
                 cleaned: true,
             },
         },
+        job_store::JobPreset::PhotosPdf(preset) => {
+            let sources: Vec<PathBuf> = std::iter::once(source.to_path_buf())
+                .chain(also.iter().cloned())
+                .collect();
+            photo_pdf::run(
+                &sources,
+                preset.photos_pdf,
+                cancel,
+                reserved,
+                report,
+                heif_engine,
+            )
+        }
         job_store::JobPreset::Merge(_) if inputs::has_pdf_extension(source) => {
             let sources: Vec<PathBuf> = std::iter::once(source.to_path_buf())
                 .chain(also.iter().cloned())
@@ -1300,7 +1368,10 @@ fn batch_sources(
     items: &[BatchItem],
     preset: job_store::JobPreset,
 ) -> Result<Vec<PathBuf>, String> {
-    if matches!(preset, job_store::JobPreset::Merge(_)) {
+    if matches!(
+        preset,
+        job_store::JobPreset::Merge(_) | job_store::JobPreset::PhotosPdf(_)
+    ) {
         return Err("Files are merged from the Merge page, not converted as a batch.".into());
     }
     if matches!(
@@ -1427,23 +1498,27 @@ fn record_start(history: &job_history::JobHistory, plan: Plan) -> Result<Started
             let fingerprint = job_store::Fingerprint::of(&source).map_err(|_| {
                 "The file could not be read. Check it and convert again.".to_string()
             })?;
-            let joined = also
-                .iter()
-                .map(|path| {
-                    job_store::Fingerprint::of(path).map_err(|_| {
-                        let name = path.file_name().unwrap_or_default().to_string_lossy();
-                        let again = match preset {
-                            job_store::JobPreset::Merge(_) => "merge again",
-                            _ => "try again",
-                        };
-                        format!("\"{name}\" could not be read. Check it and {again}.")
+            let joined =
+                also.iter()
+                    .map(|path| {
+                        job_store::Fingerprint::of(path).map_err(|_| {
+                            let name = path.file_name().unwrap_or_default().to_string_lossy();
+                            let again = match preset {
+                                job_store::JobPreset::Merge(_)
+                                | job_store::JobPreset::PhotosPdf(_) => "merge again",
+                                _ => "try again",
+                            };
+                            format!("\"{name}\" could not be read. Check it and {again}.")
+                        })
                     })
-                })
-                .collect::<Result<Vec<_>, _>>()?;
+                    .collect::<Result<Vec<_>, _>>()?;
             history.with(|store| {
                 let id = match preset {
                     job_store::JobPreset::Merge(_) => {
                         store.queue_merge(fingerprint, joined, pages.clone())?
+                    }
+                    job_store::JobPreset::PhotosPdf(photos) => {
+                        store.queue_photos(fingerprint, joined, photos)?
                     }
                     job_store::JobPreset::PdfEdit(_) => {
                         store.queue_pages(fingerprint, pages.clone(), preset)?
@@ -2938,6 +3013,90 @@ mod tests {
         *last.0.lock().unwrap() = Some((2, PathBuf::from("b.mp3")));
         assert_eq!(last.of(1), None);
         assert_eq!(last.of(2), Some(PathBuf::from("b.mp3")));
+    }
+
+    #[test]
+    fn photos_for_a_pdf_are_named_in_order_and_one_is_enough() {
+        let selection = in_convert();
+        let token = selection.begin().expect("begin").expect("in Convert");
+        settle(&selection, token, offer(&["a.jpg", "b.png"]), "chosen");
+        let (_, generation) = selection.snapshot().expect("snapshot");
+        assert_eq!(
+            photo_sources(&selection, generation, &[1, 0, 1]),
+            Ok(vec![
+                PathBuf::from("b.png"),
+                PathBuf::from("a.jpg"),
+                PathBuf::from("b.png")
+            ])
+        );
+        assert_eq!(
+            photo_sources(&selection, generation, &[0]),
+            Ok(vec![PathBuf::from("a.jpg")])
+        );
+        let refused =
+            |order: &[usize], generation| photo_sources(&selection, generation, order).unwrap_err();
+        assert_eq!(refused(&[], generation), "Choose at least one photo.");
+        assert!(refused(&[0, 2], generation).contains("no longer chosen"));
+        assert!(refused(&[0], generation + 1).contains("chosen files changed"));
+        let oversized = vec![0; media_join::MAX_JOIN_FILES + 1];
+        assert_eq!(
+            refused(&oversized, generation),
+            "Up to 100 photos can go into one PDF."
+        );
+
+        // A plan with a size limit is for photos; one without is a merge as before. A limit
+        // out of range is refused before a job is claimed or recorded.
+        let photos = job_store::JobPreset::PhotosPdf(job_store::PhotosPdfPreset {
+            photos_pdf: 1_000_000,
+        });
+        assert_eq!(
+            merge_plan(&selection, generation, &[1], None, Some(1_000_000)),
+            Ok((vec![PathBuf::from("b.png")], Vec::new(), photos))
+        );
+        for limit in [0, photo_pdf::MIN_LIMIT - 1, photo_pdf::MAX_LIMIT + 1] {
+            assert_eq!(
+                merge_plan(&selection, generation, &[0, 1], None, Some(limit)),
+                Err("The size limit has to be from 50 KB to 200 MB.".into())
+            );
+        }
+        let merge = job_store::JobPreset::Merge(job_store::MergePreset::Merge);
+        assert_eq!(
+            merge_plan(&selection, generation, &[1, 0], None, None),
+            Ok((
+                vec![PathBuf::from("b.png"), PathBuf::from("a.jpg")],
+                Vec::new(),
+                merge
+            ))
+        );
+        assert_eq!(
+            merge_plan(&selection, generation, &[1], None, None),
+            Err("Choose at least two files to merge.".into())
+        );
+
+        // The job runs without the media or PDF engine, and names the photo it cannot read.
+        let missing = std::env::temp_dir().join("convertit-no-such-photo.jpg");
+        let end = run_preset(
+            job_store::JobPreset::PhotosPdf(job_store::PhotosPdfPreset {
+                photos_pdf: 1_000_000,
+            }),
+            &missing,
+            &[],
+            &[],
+            None,
+            None,
+            &AtomicBool::new(false),
+            &mut |_| Ok(()),
+            &mut |_| {},
+            &|| panic!("photos do not need the media engine"),
+            &|| panic!("photos do not need the PDF engine"),
+            &|| panic!("these photos do not need the HEIC and AVIF reader"),
+            &NoLedger,
+        );
+        assert!(matches!(
+            end,
+            convert_job::JobEnd::Failed { ref message, cleaned: true }
+                if message.starts_with("convertit-no-such-photo.jpg: ")
+        ));
     }
 
     #[test]

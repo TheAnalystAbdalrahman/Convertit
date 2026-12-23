@@ -8,9 +8,6 @@
 //! A grey image is written with one component. Anything else is written as RGB, without its
 //! alpha: flatten a transparent image first.
 
-// Not called by the app until the tool that uses it is added.
-#![cfg_attr(not(test), allow(dead_code))]
-
 use image::codecs::jpeg::JpegEncoder;
 use image::{DynamicImage, ExtendedColorType};
 
@@ -86,6 +83,7 @@ impl<'a> Pixels<'a> {
 }
 
 /// `image` as a JPEG at `quality`, as [`fit`] would write it.
+#[cfg(test)]
 pub fn encode(image: &DynamicImage, quality: u8) -> Result<Vec<u8>, FitError> {
     Pixels::of(image).encode(quality)
 }
