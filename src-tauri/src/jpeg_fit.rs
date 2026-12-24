@@ -6,9 +6,14 @@
 //! promised to be the highest of all ninety that fits: see [`fit`].
 //!
 //! A grey image is written with one component. Anything else is written in colour, without its
-//! alpha: flatten a transparent image first. Colour is kept at half the size each way (4:2:0)
-//! and the Huffman tables are made for the image, which on photos of documents takes about an
-//! eighth fewer bytes at the same quality than full-size colour with the standard tables.
+//! alpha: flatten a transparent image first. Colour is kept at half the size each way
+//! (4:2:0), which on photos of documents takes about a twelfth fewer bytes at the same
+//! quality than full-size colour.
+//!
+//! The Huffman tables are the standard ones. Tables made for the image would save about a
+//! twentieth more, but this encoder then writes each colour channel as a scan of its own,
+//! a layout so rare that some decoders, the `image` crate's among them, read it wrongly.
+//! Every JPEG here is one scan, the layout every reader of a PDF knows.
 
 use image::DynamicImage;
 use jpeg_encoder::{ChromaSubsamplingMethod, ColorType, Encoder, SamplingFactor};
@@ -80,11 +85,11 @@ impl<'a> Pixels<'a> {
         let (width, height) = (side(self.width)?, side(self.height)?);
         let mut out = Vec::new();
         let mut encoder = Encoder::new(&mut out, quality);
-        // Colour at half the size each way, averaged, and Huffman tables made for this image:
-        // both spend the budget on the detail a reader looks at.
+        // Colour at half the size each way, averaged: the budget goes to the detail a reader
+        // looks at. One scan with the standard tables: see the module's notes.
         encoder.set_sampling_factor(SamplingFactor::R_4_2_0);
         encoder.set_chroma_subsampling_method(ChromaSubsamplingMethod::Average);
-        encoder.set_optimized_huffman_tables(true);
+        encoder.set_optimized_huffman_tables(false);
         encoder
             .encode(&self.data, width, height, self.color)
             .map_err(|_| FitError::Encode)?;
@@ -257,6 +262,28 @@ pub(crate) mod tests {
         let grey = DynamicImage::ImageRgb8(rgb).into_luma8();
         let grey = fit(&DynamicImage::ImageLuma8(grey), usize::MAX).unwrap();
         assert_eq!(sampling(&grey.jpeg), [(1, 1)]);
+    }
+
+    #[test]
+    fn what_is_written_reads_back_as_the_picture_in_one_scan() {
+        // Odd sizes too: colour at half size has part blocks at the edges.
+        for (width, height) in [(160, 120), (65, 47), (428, 309), (1, 1), (17, 8)] {
+            let rgb = photo(width, height);
+            let grey = DynamicImage::ImageRgb8(rgb.clone()).into_luma8();
+            for image in [DynamicImage::ImageRgb8(rgb), DynamicImage::ImageLuma8(grey)] {
+                let jpeg = encode(&image, MAX_QUALITY).unwrap();
+                let scans = jpeg.windows(2).filter(|pair| pair == &[0xff, 0xda]);
+                assert_eq!(scans.count(), 1, "{width} x {height}");
+                let back = image::load_from_memory(&jpeg).unwrap();
+                assert_eq!((back.width(), back.height()), (width, height));
+                let (was, is) = (image.to_rgb8(), back.to_rgb8());
+                let apart = was.as_raw().iter().zip(is.as_raw());
+                let apart: u64 = apart.map(|(a, b)| u64::from(a.abs_diff(*b))).sum();
+                // The noise in the picture costs a few levels a sample; a wrong read, dozens.
+                let mean = apart as f64 / was.as_raw().len() as f64;
+                assert!(mean < 16.0, "{width} x {height}: {mean}");
+            }
+        }
     }
 
     #[test]
