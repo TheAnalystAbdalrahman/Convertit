@@ -4,12 +4,16 @@
 //! the pages by how much fine detail each holds ([`detail`]): a page of print and stamps
 //! gets up to three times what a blank one does, and bytes a page does not use go to the
 //! pages after it. A page is scaled down until a JPEG of it fits its part at a quality
-//! worth reading ([`GOOD_QUALITY`]), or it reaches [`MIN_LONG_SIDE`]. If a page still does
-//! not fit, nothing is written and the job says the limit is too small.
+//! worth reading ([`GOOD_QUALITY`]), or it reaches [`MIN_LONG_SIDE`].
 //!
 //! Where the detail is in a few places (#260), the page is drawn in layers: the whole
 //! photo, strongly compressed, with a sharper crop of each detailed area placed exactly
 //! over it. A crop that would be no sharper than the page under it is left out.
+//!
+//! A photo is read twice: once to find its detail, once to be made into its page, so only
+//! one is held at a time. If sharing by weight leaves some page too little, every page is
+//! made again as the photo alone in equal parts, which reads each a third time; if a page
+//! does not fit then either, nothing is written and the job says the limit is too small.
 //!
 //! Photos are read upright (their orientation applied), transparent ones are put on white,
 //! and colour profiles are not carried over. The sources are only read. The PDF is written
@@ -530,9 +534,14 @@ pub fn run(
     }
     let mut pages: Vec<Made> = Vec::with_capacity(sources.len());
     let whole = left;
-    // By weight first. If a page then has too little, every page is made again in equal
-    // parts, as it was before pages were weighed: weighing never fails a job that equal
-    // parts would finish.
+    // By weight first. If a page then has too little, every page is made again as it was
+    // before pages were weighed or layered: the photo alone, in equal parts. So neither
+    // fails a job that plain pages in equal parts would finish. Making them again reads
+    // each photo a third time.
+    let plain = Detail {
+        areas: Vec::new(),
+        share: 0.0,
+    };
     let mut even = false;
     'pages: loop {
         pages.clear();
@@ -566,6 +575,7 @@ pub fn run(
                 }
                 &again
             };
+            let detail = if even { &plain } else { detail };
             let budget = page_budget(left, &weights[index..]);
             let page = match layered_page(&image, detail, budget, cancel) {
                 Ok(page) => page,
@@ -588,6 +598,9 @@ pub fn run(
             if !even {
                 progress(LOOKING + (1.0 - LOOKING) * (index + 1) as f64 / count);
             }
+        }
+        if even {
+            progress(1.0);
         }
         break;
     }
@@ -1375,6 +1388,11 @@ mod tests {
                 fractions.windows(2).all(|pair| pair[0] <= pair[1]),
                 "{fractions:?}"
             );
+            assert_eq!(fractions.last(), Some(&1.0));
+            // The pages are the photos alone, as plain equal parts make them.
+            let pdf = fs::read(&output).unwrap();
+            let text = String::from_utf8_lossy(&pdf);
+            assert_eq!(text.matches("/Subtype /Image").count(), 40);
         }
 
         /// Run by hand on a folder of real photos, which stay out of the repository: set
