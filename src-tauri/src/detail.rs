@@ -32,6 +32,9 @@ const MIN_NEIGHBOURS: usize = 2;
 /// Two rectangles become one when that covers at most this many hundredths of what they
 /// cover apart.
 const MERGE_PERCENT: u64 = 130;
+/// The longest side searched, in pixels: the longest a JPEG can have. A larger photo is
+/// said to have no detail, as it cannot become a page either.
+const MAX_SIDE: u32 = 65_535;
 /// The most rectangles a page is given. Beyond it the two that waste least are joined.
 pub const MAX_AREAS: usize = 12;
 
@@ -261,21 +264,25 @@ fn marked_cells(grey: &[u8], width: usize) -> Grid {
     }
 }
 
-/// Where `image` holds fine detail. A photo with a side of no pixels has none.
+/// Where `image` holds fine detail. A photo with a side of no pixels, or of more than
+/// [`MAX_SIDE`], has none, and so has one too thin to hold a cell at its working size.
 pub fn find(image: &DynamicImage) -> Detail {
     let (width, height) = (image.width(), image.height());
     let none = Detail {
         areas: Vec::new(),
         share: 0.0,
     };
-    if width == 0 || height == 0 {
+    let longest = width.max(height);
+    if width == 0 || height == 0 || longest > MAX_SIDE {
         return none;
     }
-    let longest = width.max(height);
     let side = |pixels: u32| {
         let scaled = u64::from(pixels) * u64::from(WORK_SIDE) / u64::from(longest);
         (scaled as u32).max(1)
     };
+    if longest > WORK_SIDE && side(width.min(height)) < CELL as u32 {
+        return none;
+    }
     let grey = image.to_luma8();
     let work = if longest > WORK_SIDE {
         imageops::thumbnail(&grey, side(width), side(height))
@@ -481,6 +488,12 @@ pub(crate) mod tests {
         assert_eq!(found(GrayImage::new(15, 400)).areas, []);
         assert_eq!(found(GrayImage::new(0, 0)).areas, []);
         assert_eq!(found(GrayImage::new(1, 60_000)).areas, []);
+        // Nor has one with a side longer than any page's, whatever is on it.
+        let mut long = GrayImage::from_pixel(65_536, 32, Luma([255]));
+        print(&mut long, area(0, 0, 4096, 32));
+        assert_eq!(found(long.clone()), found(GrayImage::new(0, 0)));
+        let widest = imageops::crop_imm(&long, 0, 0, 65_535, 32).to_image();
+        assert_eq!(found(widest).areas, []);
     }
 
     #[test]
