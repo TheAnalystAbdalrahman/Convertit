@@ -637,6 +637,44 @@ fn start_merge(
     )
 }
 
+/// A small picture of a page, as a `data:` URL, and its size in pixels.
+#[derive(Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PagePreview {
+    url: String,
+    width: u32,
+    height: u32,
+}
+
+/// A small picture of chosen photo `index` of selection `generation` as its page will show
+/// it after `turns` quarter turns clockwise, for marking areas to keep sharp (#261). The
+/// photo is only read.
+#[tauri::command]
+async fn photo_preview(
+    window: tauri::WebviewWindow,
+    generation: u64,
+    index: usize,
+    turns: u8,
+) -> Result<PagePreview, String> {
+    if window.label() != MAIN_WINDOW {
+        return Err("Merging is only available in the main window.".into());
+    }
+    let app = window.app_handle().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let source = app.state::<InputSelection>().source(index, generation)?;
+        let shown = photo_pdf::preview(&source, turns, &AtomicBool::new(false), &|| {
+            app.state::<heif_engine::HeifEngineCache>().get()
+        })?;
+        Ok(PagePreview {
+            url: format!("data:image/jpeg;base64,{}", tag_tool::base64(&shown.jpeg)),
+            width: shown.width,
+            height: shown.height,
+        })
+    })
+    .await
+    .map_err(|_| "The photo could not be shown.".to_string())?
+}
+
 /// Starts a subtitle job on chosen file `item` of selection `generation`: a track saved as
 /// text, or subtitles burned into a converted video, from one of its tracks or from the
 /// subtitle file the page names as `subtitle_file`. Returns the job's ID, like [`start_merge`].
@@ -2111,6 +2149,7 @@ fn main() -> Result<(), tauri::Error> {
             unzip_session::start_unzip,
             inspect_inputs,
             start_merge,
+            photo_preview,
             subtitle_session::choose_subtitle_file,
             subtitle_session::subtitle_code_pages,
             start_subtitles,

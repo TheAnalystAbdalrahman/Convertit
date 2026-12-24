@@ -287,6 +287,61 @@ fn turned(image: DynamicImage, turns: u8) -> DynamicImage {
     }
 }
 
+/// The photo `source` as its page shows it: read upright, grey or RGB, a transparent one on
+/// white, and turned clockwise by `turns` quarter turns. `heif` finds the helper that reads
+/// HEIC and AVIF.
+fn read_turned(
+    source: &Path,
+    turns: u8,
+    cancel: &AtomicBool,
+    heif: &dyn Fn() -> Result<HeifEngine, String>,
+) -> Result<DynamicImage, String> {
+    let bytes = image_convert::read_source(source)?;
+    let read = if image_convert::heif_kind(&bytes).is_some() {
+        // The helper reads the file itself.
+        drop(bytes);
+        heif()
+            .and_then(|engine| heif_decode::decode_file(&engine.helper(), source, cancel))
+            .map(|(decoded, _)| decoded)
+    } else {
+        image_convert::decode(&bytes).map_err(|error| error.to_string())
+    };
+    read.map(|decoded| turned(opaque(decoded.image), turns))
+}
+
+/// The long side of a page's preview, in pixels: enough to see what an area holds.
+pub const PREVIEW_SIDE: u32 = 1000;
+
+/// A small picture of a page, for marking areas on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Preview {
+    pub jpeg: Vec<u8>,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// The photo `source` as its page will show it after `turns` quarter turns clockwise, no
+/// longer than [`PREVIEW_SIDE`] on its long side and never scaled up. The file is only read.
+pub fn preview(
+    source: &Path,
+    turns: u8,
+    cancel: &AtomicBool,
+    heif: &dyn Fn() -> Result<HeifEngine, String>,
+) -> Result<Preview, String> {
+    if turns > 3 {
+        return Err("A page can be turned by quarter turns only.".into());
+    }
+    let image = read_turned(source, turns, cancel, heif)?;
+    let small = scaled(&image, PREVIEW_SIDE);
+    let fitted = jpeg_fit::fit(&small, usize::MAX)
+        .map_err(|_| "This photo could not be shown.".to_string())?;
+    Ok(Preview {
+        jpeg: fitted.jpeg,
+        width: small.width(),
+        height: small.height(),
+    })
+}
+
 /// `image`, grey or RGB, as a page of at most `budget` bytes with each of `marked`, areas
 /// of it, drawn sharper over it. The marked areas come first: each has its part by size of
 /// at most [`MOST_FOR_MARKS`] of the bytes, and is made at [`MARK_SCALE`] of the photo's
@@ -727,18 +782,7 @@ pub fn run(
     let named = |source: &Path, message: String| format!("{}: {message}", name_of(source));
     // A photo read upright, grey or RGB.
     let load = |source: &Path, turns: u8| -> Result<DynamicImage, String> {
-        let bytes = image_convert::read_source(source).map_err(|message| named(source, message))?;
-        let read = if image_convert::heif_kind(&bytes).is_some() {
-            // The helper reads the file itself.
-            drop(bytes);
-            heif()
-                .and_then(|engine| heif_decode::decode_file(&engine.helper(), source, cancel))
-                .map(|(decoded, _)| decoded)
-        } else {
-            image_convert::decode(&bytes).map_err(|error| error.to_string())
-        };
-        read.map(|decoded| turned(opaque(decoded.image), turns))
-            .map_err(|message| named(source, message))
+        read_turned(source, turns, cancel, heif).map_err(|message| named(source, message))
     };
     let mut progress = |done: f64| {
         report(JobUpdate::Progress(Progress {
@@ -1964,6 +2008,44 @@ mod tests {
                 let info = crate::pdf_info::page_count(&engine, &output).unwrap();
                 assert_eq!((info.pages, info.repaired), (1, false));
             }
+        }
+
+        #[test]
+        fn a_preview_shows_the_page_as_turned_and_only_reads_the_photo() {
+            let temp = TempDir::new("photo-pdf-preview");
+            let large = temp.0.join("large.png");
+            // A dark top left corner, to see where a turn puts it.
+            let mut page = RgbImage::from_pixel(2400, 1800, image::Rgb([240, 240, 240]));
+            for (x, y) in (0..600).flat_map(|x| (0..450).map(move |y| (x, y))) {
+                page.put_pixel(x, y, image::Rgb([10, 10, 10]));
+            }
+            page.save(&large).unwrap();
+            let before = fs::read(&large).unwrap();
+            let dark = |shown: &Preview, x: u32, y: u32| {
+                let read = image::load_from_memory(&shown.jpeg).unwrap().to_rgb8();
+                assert_eq!((read.width(), read.height()), (shown.width, shown.height));
+                read.get_pixel(x, y).0[0] < 80
+            };
+            let upright = preview(&large, 0, &never(), &no_heif).unwrap();
+            assert_eq!((upright.width, upright.height), (1000, 750));
+            assert!(dark(&upright, 20, 20) && !dark(&upright, 980, 20));
+            // Once clockwise, the top left corner is at the top right.
+            let once = preview(&large, 1, &never(), &no_heif).unwrap();
+            assert_eq!((once.width, once.height), (750, 1000));
+            assert!(dark(&once, 730, 20) && !dark(&once, 20, 20));
+            let thrice = preview(&large, 3, &never(), &no_heif).unwrap();
+            assert!(dark(&thrice, 20, 980) && !dark(&thrice, 730, 20));
+            assert!(preview(&large, 4, &never(), &no_heif).is_err());
+            // A small photo is shown at its own size.
+            let small = temp.0.join("small.png");
+            RgbImage::new(40, 30).save(&small).unwrap();
+            let shown = preview(&small, 1, &never(), &no_heif).unwrap();
+            assert_eq!((shown.width, shown.height), (30, 40));
+            assert!(preview(&temp.0.join("none.png"), 0, &never(), &no_heif).is_err());
+            fs::write(temp.0.join("not.jpg"), b"not a photo").unwrap();
+            assert!(preview(&temp.0.join("not.jpg"), 0, &never(), &no_heif).is_err());
+            assert_eq!(fs::read(&large).unwrap(), before);
+            assert_eq!(names(&temp.0), ["large.png", "not.jpg", "small.png"]);
         }
 
         /// Run by hand on a folder of real photos, which stay out of the repository: set
