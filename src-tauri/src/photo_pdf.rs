@@ -529,54 +529,67 @@ pub fn run(
         size: (f64, f64),
     }
     let mut pages: Vec<Made> = Vec::with_capacity(sources.len());
-    for (index, source) in sources.iter().enumerate() {
-        if cancelled() {
-            return JobEnd::Cancelled { cleaned: true };
+    let whole = left;
+    // By weight first. If a page then has too little, every page is made again in equal
+    // parts, as it was before pages were weighed: weighing never fails a job that equal
+    // parts would finish.
+    let mut even = false;
+    'pages: loop {
+        pages.clear();
+        left = whole;
+        if even {
+            weights.fill(1.0);
         }
-        let image = match load(source) {
-            Ok(image) => image,
-            Err(message) => return stop(message),
-        };
-        let own = (image.width(), image.height());
-        let Some(size) = page_size(own.0, own.1) else {
-            return stop(named(
-                source,
-                "This photo is too long and thin to be a page.".into(),
-            ));
-        };
-        // A photo changed since it was looked at is looked at again, and weighed again.
-        let again;
-        let detail = if details[index].0 == own {
-            &details[index].1
-        } else {
-            again = detail::find(&image);
-            weights[index] = weight(&again);
-            &again
-        };
-        let budget = page_budget(left, &weights[index..]);
-        // A part by weight too small for the page is not the limit being too small: the
-        // page is tried in an equal part of what is left before the job gives up.
-        let equal = left / (sources.len() - index) as u64;
-        let made = match layered_page(&image, detail, budget, cancel) {
-            Err(PageError::TooSmall) if equal > budget => {
-                layered_page(&image, detail, equal, cancel)
+        for (index, source) in sources.iter().enumerate() {
+            if cancelled() {
+                return JobEnd::Cancelled { cleaned: true };
             }
-            made => made,
-        };
-        let page = match made {
-            Ok(page) => page,
-            Err(PageError::Cancelled) => return JobEnd::Cancelled { cleaned: true },
-            Err(PageError::TooSmall) => return stop(too_small(sources.len())),
-            Err(PageError::Encode) => {
+            let image = match load(source) {
+                Ok(image) => image,
+                Err(message) => return stop(message),
+            };
+            let own = (image.width(), image.height());
+            let Some(size) = page_size(own.0, own.1) else {
                 return stop(named(
                     source,
-                    "This photo could not be made into a page.".into(),
+                    "This photo is too long and thin to be a page.".into(),
                 ));
+            };
+            // A photo changed since it was looked at is looked at again, and weighed again.
+            let again;
+            let detail = if details[index].0 == own {
+                &details[index].1
+            } else {
+                again = detail::find(&image);
+                if !even {
+                    weights[index] = weight(&again);
+                }
+                &again
+            };
+            let budget = page_budget(left, &weights[index..]);
+            let page = match layered_page(&image, detail, budget, cancel) {
+                Ok(page) => page,
+                Err(PageError::Cancelled) => return JobEnd::Cancelled { cleaned: true },
+                Err(PageError::TooSmall) if !even => {
+                    even = true;
+                    continue 'pages;
+                }
+                Err(PageError::TooSmall) => return stop(too_small(sources.len())),
+                Err(PageError::Encode) => {
+                    return stop(named(
+                        source,
+                        "This photo could not be made into a page.".into(),
+                    ));
+                }
+            };
+            left = left.saturating_sub(page.bytes());
+            pages.push(Made { page, own, size });
+            // Pages made a second time are not counted a second time.
+            if !even {
+                progress(LOOKING + (1.0 - LOOKING) * (index + 1) as f64 / count);
             }
-        };
-        left = left.saturating_sub(page.bytes());
-        pages.push(Made { page, own, size });
-        progress(LOOKING + (1.0 - LOOKING) * (index + 1) as f64 / count);
+        }
+        break;
     }
 
     let layout: Vec<Page<'_>> = pages
@@ -930,11 +943,12 @@ mod tests {
                 let mut kept: Vec<Area> = page.crops.iter().map(|(around, _)| *around).collect();
                 kept.sort_by_key(|around| u64::from(around.width) * u64::from(around.height));
                 let spent = page.bytes() - page.background.jpeg.len() as u64;
-                let most = crops_part(image, &detail.areas[..detail.areas.len().min(6)], budget);
-                assert!(
-                    spent as f64 <= budget as f64 * most.max(MOST_FOR_CROPS),
-                    "{budget}"
-                );
+                // The pool counted from the six smallest areas, which is what was tried.
+                let mut tried = detail.areas.clone();
+                tried.sort_by_key(|around| u64::from(around.width) * u64::from(around.height));
+                tried.truncate(MOST_CROPS);
+                let pool = budget as f64 * crops_part(image, &tried, budget);
+                assert!(spent as f64 <= pool, "{budget}: {spent} of {pool}");
                 assert!(
                     spent as f64 <= budget as f64 * MOST_FOR_CROPS,
                     "{budget}: {spent}"
@@ -1302,6 +1316,65 @@ mod tests {
                 .collect();
             assert_eq!(lengths.len(), 2, "{lengths:?}");
             assert!(lengths[0] * 10 > lengths[1] * 7, "{lengths:?}");
+        }
+
+        #[test]
+        fn pages_weighed_first_do_not_starve_the_pages_after_them() {
+            // Twenty busy photos, then twenty blank ones: by weight the busy ones take so
+            // much that a blank one has too little for any JPEG, though equal parts fit.
+            let temp = TempDir::new("photo-pdf-starved");
+            let white = temp.0.join("white.png");
+            RgbImage::from_pixel(8, 8, image::Rgb([255, 255, 255]))
+                .save(&white)
+                .unwrap();
+            let checks = temp.0.join("checks.png");
+            RgbImage::from_fn(32, 32, |x, y| {
+                image::Rgb([if (x + y) % 2 == 0 { 0 } else { 255 }; 3])
+            })
+            .save(&checks)
+            .unwrap();
+            let mut sources: Vec<PathBuf> = std::iter::repeat_n(checks, 20).collect();
+            sources.extend(std::iter::repeat_n(white, 20));
+            let limit = 76_000;
+            // What is left for the blank pages after the busy ones are made by weight is
+            // less than a blank page takes.
+            let images: Vec<DynamicImage> = [&sources[0], &sources[20]].map(|s| load_rgb(s)).into();
+            let weights: Vec<f64> = sources
+                .iter()
+                .enumerate()
+                .map(|(at, _)| weight(&detail::find(&images[at / 20])))
+                .collect();
+            let mut left = image_budget(limit, sources.len()).unwrap();
+            for index in 0..20 {
+                let budget = page_budget(left, &weights[index..]);
+                left -= page_jpeg(&images[0], budget as usize, &never())
+                    .unwrap()
+                    .jpeg
+                    .len() as u64;
+            }
+            let part = page_budget(left, &weights[20..]);
+            assert_eq!(
+                page_jpeg(&images[1], part as usize, &never()),
+                Err(PageError::TooSmall),
+                "{part}"
+            );
+            let (end, updates) = make(&sources, limit, &never());
+            let JobEnd::Finished { output, .. } = end else {
+                panic!("{end:?}")
+            };
+            assert!(fs::metadata(&output).unwrap().len() <= limit);
+            // Progress never goes back while the pages are made again.
+            let fractions: Vec<f64> = updates
+                .iter()
+                .filter_map(|update| match update {
+                    JobUpdate::Progress(progress) => progress.fraction,
+                    _ => None,
+                })
+                .collect();
+            assert!(
+                fractions.windows(2).all(|pair| pair[0] <= pair[1]),
+                "{fractions:?}"
+            );
         }
 
         /// Run by hand on a folder of real photos, which stay out of the repository: set
