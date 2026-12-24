@@ -290,15 +290,18 @@ pub fn find(image: &DynamicImage) -> Detail {
         .grown();
     // A cell's edge in the photo's own pixels, never outside it. A working pixel stands for
     // the photo's pixels from its own edge up to the next one's, so an area's near edges
-    // are rounded down and its far edges up: no pixel that marked a cell is left out.
+    // are rounded down and its far edges up. Scaling down works those edges out in its own
+    // way, which can differ by a pixel, so a scaled photo's areas reach one pixel further
+    // each way: no pixel that marked a cell is left out.
+    let spare = u64::from(longest > WORK_SIDE);
     let edge = |cell: usize, work: u32, own: u32, far: bool| {
         let scaled = (cell * CELL) as u64 * u64::from(own);
         let pixels = if far {
-            scaled.div_ceil(u64::from(work))
+            scaled.div_ceil(u64::from(work)) + spare
         } else {
-            scaled / u64::from(work)
+            (scaled / u64::from(work)).saturating_sub(spare)
         };
-        (pixels as u32).min(own)
+        pixels.min(u64::from(own)) as u32
     };
     let across = |cell: usize, far: bool| edge(cell, work_width, width, far);
     let down = |cell: usize, far: bool| edge(cell, work_height, height, far);
@@ -459,11 +462,12 @@ pub(crate) mod tests {
         let big = area(text.x * 4, text.y * 4, text.width * 4, text.height * 4);
         assert!(holds(detail.areas[0], big), "{detail:?}");
         let around = at_work_size[0];
+        // A pixel further each way, for the scaling's own rounding.
         let scaled = area(
-            around.x * 4,
-            around.y * 4,
-            around.width * 4,
-            around.height * 4,
+            around.x * 4 - 1,
+            around.y * 4 - 1,
+            around.width * 4 + 2,
+            around.height * 4 + 2,
         );
         assert_eq!(detail.areas[0], scaled);
 
@@ -501,6 +505,27 @@ pub(crate) mod tests {
             assert!(pixel.0[0] == 255 || inside, "({x}, {y}) outside {around:?}");
         }
         assert!(around.x + around.width <= width && around.y + around.height <= height);
+    }
+
+    #[test]
+    fn an_area_reaches_the_pixels_scaling_down_reads_past_a_cell_s_edge() {
+        // Scaled to 1024 by 1023, working row 1007 reads the photo's rows 1343 and 1344,
+        // one past where the last whole cell ends by plain division.
+        let page = GrayImage::from_fn(1365, 1364, |x, y| {
+            let work_x = x * 1024 / 1365;
+            let print =
+                (320..448).contains(&work_x) && (1280..1345).contains(&y) && (work_x - 320) % 7 < 3;
+            Luma([if print { 40 } else { 255 }])
+        });
+        let detail = found(page.clone());
+        assert_eq!(detail.areas.len(), 1, "{detail:?}");
+        let around = detail.areas[0];
+        assert!(around.y + around.height >= 1345, "{around:?}");
+        for (x, y, pixel) in page.enumerate_pixels() {
+            let inside = (around.x..around.x + around.width).contains(&x)
+                && (around.y..around.y + around.height).contains(&y);
+            assert!(pixel.0[0] == 255 || inside, "({x}, {y}) outside {around:?}");
+        }
     }
 
     #[test]
