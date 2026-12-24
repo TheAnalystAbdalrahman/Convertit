@@ -24,8 +24,10 @@ interface Preview {
   height: number;
 }
 
-/** An area being dragged: which, whether it is moved or sized, and where it began. */
+/** An area being dragged: by which pointer, which area, whether it is moved or sized, and
+ * where it began. */
 interface Drag {
+  pointer: number;
   at: number;
   size: boolean;
   fromX: number;
@@ -106,6 +108,8 @@ export function MarksEditor({
   const chosen = selected !== null && selected < count ? selected : null;
 
   function remove(at: number) {
+    // The areas after it take new places: a drag under way must not follow one of them.
+    drag.current = null;
     onChange(removeMark(marks, at));
     // Focus stays with the areas while there is one, else goes to Add area.
     focus.current = count > 1 ? Math.min(at, count - 2) : 'add';
@@ -135,7 +139,16 @@ export function MarksEditor({
     if (disabled || event.button !== 0) return;
     event.stopPropagation();
     setSelected(at);
-    drag.current = { at, size, fromX: event.clientX, fromY: event.clientY, from: marks.areas[at] };
+    // One drag at a time: a second finger does not take over the first one's area.
+    if (drag.current) return;
+    drag.current = {
+      pointer: event.pointerId,
+      at,
+      size,
+      fromX: event.clientX,
+      fromY: event.clientY,
+      from: marks.areas[at],
+    };
     event.currentTarget.setPointerCapture?.(event.pointerId);
   }
 
@@ -143,7 +156,8 @@ export function MarksEditor({
     if (disabled) drag.current = null;
     const moving = drag.current;
     const box = page.current?.getBoundingClientRect();
-    if (!moving || !box || box.width === 0 || box.height === 0 || moving.at >= count) return;
+    if (!moving || moving.pointer !== event.pointerId) return;
+    if (!box || box.width === 0 || box.height === 0 || moving.at >= count) return;
     const right = ((event.clientX - moving.fromX) / box.width) * UNITS;
     const down = ((event.clientY - moving.fromY) / box.height) * UNITS;
     const { from } = moving;
@@ -157,8 +171,9 @@ export function MarksEditor({
     onChange({ ...marks, areas: marks.areas.map((mark, at) => (at === moving.at ? next : mark)) });
   }
 
-  function endDrag() {
-    drag.current = null;
+  /** Ends the drag when the pointer that began it is let go, cancelled or lost. */
+  function endDrag(event: React.PointerEvent) {
+    if (drag.current?.pointer === event.pointerId) drag.current = null;
   }
 
   const shown = preview && 'url' in preview ? preview : null;

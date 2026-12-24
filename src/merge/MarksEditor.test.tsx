@@ -146,6 +146,38 @@ test('a mouse drags an area, and its corner sizes it', async () => {
   assert.isNull(container.querySelector('.mark'));
 });
 
+test('a drag follows only the pointer that began it, and ends when its area is removed', async () => {
+  await render({
+    turns: 0,
+    areas: [
+      { x: 1000, y: 1000, width: 2000, height: 2000 },
+      { x: 6000, y: 6000, width: 1000, height: 1000 },
+    ],
+  });
+  const page = container.querySelector<HTMLDivElement>('.marks-page')!;
+  page.getBoundingClientRect = () => ({ width: 500, height: 400, left: 0, top: 0 }) as DOMRect;
+  const pointer = (target: Element, type: string, pointerId: number, clientX: number, clientY: number) =>
+    act(() => {
+      const event = new MouseEvent(type, { clientX, clientY, button: 0, bubbles: true, cancelable: true });
+      Object.defineProperty(event, 'pointerId', { value: pointerId });
+      target.dispatchEvent(event);
+    });
+  const both = '0:1000,1000,2000,2000;6000,6000,1000,1000';
+  pointer(areas()[0], 'pointerdown', 1, 100, 100);
+  // Another finger neither moves the area, takes another area, nor ends the drag.
+  pointer(page, 'pointermove', 2, 400, 300);
+  pointer(areas()[1], 'pointerdown', 2, 320, 260);
+  pointer(page, 'pointermove', 2, 400, 300);
+  pointer(page, 'pointerup', 2, 400, 300);
+  assert.equal(marksText(latest), both);
+  pointer(page, 'pointermove', 1, 150, 140);
+  assert.equal(marksText(latest), '0:2000,2000,2000,2000;6000,6000,1000,1000');
+  // Removing the dragged area ends the drag: the other area does not take its place.
+  key(areas()[0], 'Delete');
+  pointer(page, 'pointermove', 1, 200, 180);
+  assert.equal(marksText(latest), '0:6000,6000,1000,1000');
+});
+
 test('a job that starts during a drag stops the drag', async () => {
   const start: PageMarks = { turns: 0, areas: [{ x: 1000, y: 1000, width: 2000, height: 2000 }] };
   function Locking() {
