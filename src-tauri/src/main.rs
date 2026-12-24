@@ -16,6 +16,7 @@ mod batch;
 mod checksum;
 mod checksum_list;
 mod convert_job;
+mod detail;
 mod duplicates;
 mod engine_locator;
 mod engine_process;
