@@ -12,8 +12,6 @@
 //! This is a rule of thumb, not recognition. It misses faint marks, such as a number
 //! punched through the paper, and takes some dark decoration for detail.
 
-#![cfg_attr(not(test), allow(dead_code))]
-
 use image::DynamicImage;
 use image::imageops;
 
