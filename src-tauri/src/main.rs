@@ -811,6 +811,16 @@ fn spawn_job_with_password(
     channel: Channel<ConvertEvent>,
 ) -> Result<u64, String> {
     let id = slot.id;
+    // A PDF made from photos says what the photos take and what it takes.
+    let photos: Option<Vec<PathBuf>> = match &plan {
+        Plan::New {
+            source,
+            also,
+            preset: job_store::JobPreset::PhotosPdf(_),
+            ..
+        } => Some(std::iter::once(source).chain(also).cloned().collect()),
+        _ => None,
+    };
     std::thread::Builder::new()
         .name("convertit-convert".into())
         .spawn(move || {
@@ -831,7 +841,16 @@ fn spawn_job_with_password(
             }
             // Released before the ending is sent, so the page can start the next job at once.
             let close = slot.release();
-            let _ = channel.send(ConvertEvent::End((&end).into()));
+            let mut ending = ConvertEnd::from(&end);
+            if let (
+                Some(photos),
+                ConvertEnd::Finished { sizes, .. },
+                convert_job::JobEnd::Finished { output, .. },
+            ) = (&photos, &mut ending, &end)
+            {
+                *sizes = joined_sizes(photos, output);
+            }
+            let _ = channel.send(ConvertEvent::End(ending));
             if close {
                 let _ = window.close();
             }
@@ -1132,6 +1151,18 @@ enum BatchEvent {
 /// The size of the file at `path` in bytes, if it can be read.
 fn size_of(path: &Path) -> Option<u64> {
     std::fs::metadata(path).ok().map(|metadata| metadata.len())
+}
+
+/// What `sources` take together and what `output`, made from them, takes; `None` if any
+/// cannot be read. A source named twice is counted twice, as it is used twice.
+fn joined_sizes(sources: &[PathBuf], output: &Path) -> Option<Sizes> {
+    let before = sources
+        .iter()
+        .try_fold(0u64, |total, source| total.checked_add(size_of(source)?))?;
+    Some(Sizes {
+        before,
+        after: size_of(output)?,
+    })
 }
 
 /// The files the latest batch converted, by item. Its "Show in folder" opens only these.
@@ -3172,6 +3203,28 @@ mod tests {
             serde_json::to_value(ConvertEnd::from(&skipped)).unwrap(),
             serde_json::json!({"kind": "skipped", "message": "No saving.", "cleaned": true})
         );
+    }
+
+    #[test]
+    fn joined_sizes_add_up_every_source_and_need_every_file() {
+        let dir = pdf_info::test_pdf::TempDir::new("joined-sizes");
+        let (one, two, output) = (
+            dir.0.join("1.jpg"),
+            dir.0.join("2.jpg"),
+            dir.0.join("o.pdf"),
+        );
+        std::fs::write(&one, [0; 700]).unwrap();
+        std::fs::write(&two, [0; 50]).unwrap();
+        std::fs::write(&output, [0; 9]).unwrap();
+        // A photo used twice is counted twice.
+        let sources = [one.clone(), two, one];
+        let sizes = Sizes {
+            before: 1450,
+            after: 9,
+        };
+        assert_eq!(joined_sizes(&sources, &output), Some(sizes));
+        assert_eq!(joined_sizes(&sources, &dir.0.join("none.pdf")), None);
+        assert_eq!(joined_sizes(&[dir.0.join("none.jpg")], &output), None);
     }
 
     #[test]

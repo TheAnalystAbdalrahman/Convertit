@@ -2,7 +2,20 @@ import { Channel, invoke } from '@tauri-apps/api/core';
 import { useId, useLayoutEffect, useRef, useState } from 'react';
 import { describeDetail, type FileDetail } from '../convert/inspection';
 import type { ConvertEvent } from '../convert/job';
-import { initialOrder, keepsType, leaveOut, mergeAdvance, mergeKind, mergeText, move, type MergeState } from './model';
+import { sizeText } from '../compress/model';
+import {
+  DEFAULT_PHOTO_LIMIT,
+  initialOrder,
+  keepsType,
+  leaveOut,
+  limitText,
+  mergeAdvance,
+  mergeKind,
+  mergeText,
+  move,
+  PHOTO_LIMITS,
+  type MergeState,
+} from './model';
 import { StatusLine } from '../StatusLine';
 import { readPages } from './pages';
 import { type Message, say, useI18n } from '../i18n/i18n';
@@ -15,6 +28,7 @@ function errorText(error: unknown, fallback: Message): string | Message {
 /**
  * Joins the chosen files into one, in an order the user sets, without re-encoding. Rust
  * checks that the files can be joined and says why not; nothing is written until then.
+ * Photos are made into one PDF, a page each, no larger than a size limit the user picks.
  */
 export function MergePanel({
   desktop,
@@ -43,6 +57,8 @@ export function MergePanel({
   const [order, setOrder] = useState(() => initialOrder(names.length));
   // The pages typed for each chosen PDF, by its place in the selection. Blank is every page.
   const [pages, setPages] = useState<Record<number, string>>({});
+  // The most a PDF made from photos may take, in bytes. Kept when new files are chosen.
+  const [limit, setLimit] = useState<number>(DEFAULT_PHOTO_LIMIT);
   const [merge, setMerge] = useState<MergeState>({ stage: 'idle' });
   // The native ID of the running merge, once Rust has claimed it. Cancel names it.
   const [job, setJob] = useState<number | null>(null);
@@ -96,7 +112,7 @@ export function MergePanel({
   }
 
   async function start() {
-    if (running || generation === null || order.length < 2 || !pagesReady) return;
+    if (running || generation === null || order.length < least || !pagesReady || unread) return;
     const current = ++runs.current;
     setRun({ selection, names: order.map((index) => names[index]), job: null });
     setNotice('');
@@ -113,7 +129,13 @@ export function MergePanel({
     });
     try {
       const chosen = kind?.kind === 'pdf' ? order.map((index) => pages[index] ?? '') : null;
-      const claimed = await invoke<number>('start_merge', { generation, order, pages: chosen, channel });
+      const claimed = await invoke<number>('start_merge', {
+        generation,
+        order,
+        pages: chosen,
+        ...(photos && { sizeLimit: limit }),
+        channel,
+      });
       // Cancel shows only while the merge runs, so one that already ended ignores this.
       if (current === runs.current) {
         setJob(claimed);
@@ -160,6 +182,13 @@ export function MergePanel({
   const ready = order.every((index) => detailOf(index) !== undefined);
   const kind = mergeKind(order.map(detailOf));
   const mixed = kind?.kind === 'mixed';
+  const photos = kind?.kind === 'photos';
+  // One photo is enough for a PDF; anything else is joined to another file.
+  const least = photos ? 1 : 2;
+  // A file that could not be read is not known to be a photo, so it cannot go into the PDF.
+  const unread = photos
+    ? order.map((index) => ({ index, detail: detailOf(index) })).find(({ detail }) => detail && 'error' in detail)
+    : undefined;
   // Rust writes a joined file only as MP4, M4A or WAV, keeping the files' type.
   const unjoinable =
     kind?.kind === 'media' ? order.map((index) => names[index] ?? '').find((name) => !keepsType(name)) : undefined;
@@ -177,10 +206,20 @@ export function MergePanel({
           return sum + (read && 'count' in read ? read.count : 0);
         }, 0)
       : null;
-  const status =
+  const saved =
     merge.stage === 'ended' && merge.ok && merge.saved && run
       ? t('merge.savedNextTo', { name: merge.saved, first: run.names[0] })
-      : mergeText(merge, t);
+      : null;
+  const status =
+    saved === null
+      ? mergeText(merge, t)
+      : merge.stage === 'ended' && merge.sizes
+        ? t('merge.savedSizes', {
+            saved,
+            before: sizeText(merge.sizes.before),
+            after: sizeText(merge.sizes.after),
+          })
+        : saved;
 
   return (
     <section className="convert-panel merge-panel" aria-labelledby={`${id}-title`}>
@@ -286,6 +325,32 @@ export function MergePanel({
         </div>
       )}
 
+      {!shownRun && photos && (
+        <div className="row">
+          <label className="field">
+            <span>{t('merge.sizeLimit')}</span>
+            <select
+              value={limit}
+              disabled={running}
+              aria-describedby={`${id}-limit`}
+              onChange={(event) => {
+                setLimit(Number(event.target.value));
+                if (merge.stage === 'ended') setMerge({ stage: 'idle' });
+              }}
+            >
+              {PHOTO_LIMITS.map((bytes) => (
+                <option key={bytes} value={bytes}>
+                  {limitText(bytes)}
+                </option>
+              ))}
+            </select>
+          </label>
+          <p className="hint" id={`${id}-limit`}>
+            {t('merge.sizeLimitHint')}
+          </p>
+        </div>
+      )}
+
       <div className="row">
         {running ? (
           <button type="button" className="btn" disabled={job === null || cancelling} onClick={() => void cancel()}>
@@ -298,20 +363,27 @@ export function MergePanel({
             disabled={
               !desktop ||
               generation === null ||
-              order.length < 2 ||
+              order.length < least ||
               !ready ||
               mixed ||
               unjoinable !== undefined ||
+              unread !== undefined ||
               !pagesReady
             }
             onClick={() => void start()}
           >
-            {t('merge.start')}
+            {t(photos ? 'merge.startPhotos' : 'merge.start')}
           </button>
         )}
-        {!running && order.length < 2 && <p className="hint">{t('merge.chooseTwo')}</p>}
+        {!running && order.length < least && <p className="hint">{t('merge.chooseTwo')}</p>}
         {!running && order.length >= 2 && mixed && (
-          <p className="hint">{t('merge.mixed')}</p>
+          <p className="hint">{t(kind.photos ? 'merge.mixedPhotos' : 'merge.mixed')}</p>
+        )}
+        {!running && unread !== undefined && (
+          <p className="hint">{t('merge.notAPhoto', { name: names[unread.index] ?? '' })}</p>
+        )}
+        {!running && photos && ready && unread === undefined && (
+          <p className="hint">{t('merge.photoPages', { count: order.length })}</p>
         )}
         {!running && order.length >= 2 && unjoinable !== undefined && (
           <p className="hint">{t('merge.notJoinable', { name: unjoinable })}</p>

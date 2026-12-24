@@ -243,6 +243,8 @@ test('image jobs name their format and quality', () => {
   assert.strictEqual(describeJob(job({ preset: 'mp3Small', state: 'failed', message: 'Damaged.' }), t), 'MP3, smaller · Failed. Damaged.');
   const merged = job({ preset: 'merge', also: 2, output: 'clip joined.mp4' });
   assert.strictEqual(describeJob(merged, t), 'Merge with 2 more files · Merged to clip joined.mp4');
+  const photos = job({ name: '1.jpg', preset: { photosPdf: 1_000_000 }, also: 25, output: '1 joined.pdf' });
+  assert.strictEqual(describeJob(photos, t), 'Photos to PDF, up to 1 MB · Saved to 1 joined.pdf');
   assert.strictEqual(
     describeJob(job({ preset: 'merge', also: 1, state: 'failed', output: null, message: 'Different sizes.' }), t),
     'Merge with 1 more file · Failed. Different sizes.',

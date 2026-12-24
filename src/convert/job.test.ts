@@ -2,6 +2,7 @@ import { assert, test } from 'vitest';
 import type { FileDetail } from './inspection';
 import { advance, blocker, clock, endingText, type JobState, presetLabel, runningText } from './job';
 import { batchStatus, type Row, rowStatus } from './queue';
+import { ar } from '../i18n/ar';
 import { createI18n, isolate, say } from '../i18n/i18n';
 import { t } from '../testing/english';
 
@@ -160,6 +161,10 @@ test('images take image formats, and media files take audio formats', () => {
   assert.strictEqual(presetLabel('flac', t), 'FLAC');
   assert.strictEqual(presetLabel(webp, t), 'WebP, small size');
   assert.strictEqual(presetLabel('merge', t), 'Merge');
+  assert.strictEqual(presetLabel({ photosPdf: 1_000_000 }, t), 'Photos to PDF, up to 1 MB');
+  assert.strictEqual(presetLabel({ photosPdf: 500_000 }, t), 'Photos to PDF, up to 500 KB');
+  const arabic = presetLabel({ photosPdf: 2_500_000 }, createI18n('ar', ar).t);
+  assert.strictEqual(arabic.replace(/[\u2066-\u2069]/g, ''), 'صور إلى PDF، بحد أقصى 2.5 MB');
   assert.strictEqual(presetLabel('pdfOptimize', t), 'Optimize PDF');
   const part = { startMs: 2_500, endMs: 4_500 };
   assert.strictEqual(presetLabel({ part, cut: 'fast' }, t), 'Split 0:02.5 to 0:04.5, fast');
