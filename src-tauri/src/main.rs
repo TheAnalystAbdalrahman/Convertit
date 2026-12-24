@@ -648,7 +648,8 @@ struct PagePreview {
 
 /// A small picture of chosen photo `index` of selection `generation` as its page will show
 /// it after `turns` quarter turns clockwise, for marking areas to keep sharp (#261). The
-/// photo is only read.
+/// photo is only read. Only the latest preview asked for is made, one at a time: an older
+/// one still waiting is refused.
 #[tauri::command]
 async fn photo_preview(
     window: tauri::WebviewWindow,
@@ -660,15 +661,19 @@ async fn photo_preview(
         return Err("Merging is only available in the main window.".into());
     }
     let app = window.app_handle().clone();
+    // One photo is read at a time, and only for the latest preview asked for.
+    let asked = app.state::<photo_pdf::PreviewGate>().ask();
     tauri::async_runtime::spawn_blocking(move || {
-        let source = app.state::<InputSelection>().source(index, generation)?;
-        let shown = photo_pdf::preview(&source, turns, &AtomicBool::new(false), &|| {
-            app.state::<heif_engine::HeifEngineCache>().get()
-        })?;
-        Ok(PagePreview {
-            url: format!("data:image/jpeg;base64,{}", tag_tool::base64(&shown.jpeg)),
-            width: shown.width,
-            height: shown.height,
+        app.state::<photo_pdf::PreviewGate>().latest(asked, || {
+            let source = app.state::<InputSelection>().source(index, generation)?;
+            let shown = photo_pdf::preview(&source, turns, &AtomicBool::new(false), &|| {
+                app.state::<heif_engine::HeifEngineCache>().get()
+            })?;
+            Ok(PagePreview {
+                url: format!("data:image/jpeg;base64,{}", tag_tool::base64(&shown.jpeg)),
+                width: shown.width,
+                height: shown.height,
+            })
         })
     })
     .await
@@ -2101,6 +2106,7 @@ fn main() -> Result<(), tauri::Error> {
         .manage(media_inspect::EngineCache::default())
         .manage(pdf_engine::PdfEngineCache::default())
         .manage(heif_engine::HeifEngineCache::default())
+        .manage(photo_pdf::PreviewGate::default())
         .manage(convert_job::ActiveJob::default())
         .manage(LastOutput::default())
         .manage(BatchOutputs::default())

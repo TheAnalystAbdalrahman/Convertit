@@ -309,6 +309,36 @@ fn read_turned(
     read.map(|decoded| turned(opaque(decoded.image), turns))
 }
 
+/// Lets one page preview be made at a time, and only the latest asked for: a photo is read
+/// at its full size to be shown small, so previews asked for in a hurry must not pile up.
+#[derive(Debug, Default)]
+pub struct PreviewGate {
+    asked: std::sync::atomic::AtomicU64,
+    making: std::sync::Mutex<()>,
+}
+
+impl PreviewGate {
+    /// Asks for a preview, replacing any asked for before, and returns its number.
+    pub fn ask(&self) -> u64 {
+        self.asked.fetch_add(1, Ordering::AcqRel) + 1
+    }
+
+    /// Runs `make` for the preview asked for as `asked`, once no other is being made,
+    /// unless a newer one was asked for by then: then it is dropped without being made.
+    pub fn latest<T>(
+        &self,
+        asked: u64,
+        make: impl FnOnce() -> Result<T, String>,
+    ) -> Result<T, String> {
+        // A preview that panicked leaves nothing behind to protect.
+        let _making = self.making.lock().unwrap_or_else(|held| held.into_inner());
+        if self.asked.load(Ordering::Acquire) != asked {
+            return Err("A newer preview was asked for.".into());
+        }
+        make()
+    }
+}
+
 /// The long side of a page's preview, in pixels: enough to see what an area holds.
 pub const PREVIEW_SIDE: u32 = 1000;
 
@@ -321,7 +351,9 @@ pub struct Preview {
 }
 
 /// The photo `source` as its page will show it after `turns` quarter turns clockwise, no
-/// longer than [`PREVIEW_SIDE`] on its long side and never scaled up. The file is only read.
+/// longer than [`PREVIEW_SIDE`] on its long side and never scaled up. The photo is only
+/// read; a HEIC or AVIF photo's helper uses a temporary folder of its own, as when the PDF
+/// is made.
 pub fn preview(
     source: &Path,
     turns: u8,
@@ -2008,6 +2040,65 @@ mod tests {
                 let info = crate::pdf_info::page_count(&engine, &output).unwrap();
                 assert_eq!((info.pages, info.repaired), (1, false));
             }
+        }
+
+        #[test]
+        fn only_the_latest_preview_asked_for_is_made_and_one_at_a_time() {
+            let gate = PreviewGate::default();
+            let (first, second) = (gate.ask(), gate.ask());
+            assert_ne!(first, second);
+            // The older one is dropped without being made.
+            let mut made = 0;
+            let mut make = || {
+                made += 1;
+                Ok(())
+            };
+            assert!(gate.latest(first, &mut make).is_err());
+            assert_eq!(gate.latest(second, &mut make), Ok(()));
+            assert_eq!(made, 1);
+            // A preview being made holds the others back; those replaced meanwhile are
+            // dropped when their turn comes.
+            let gate = std::sync::Arc::new(PreviewGate::default());
+            let running = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let most = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let threads: Vec<_> = (0..8)
+                .map(|_| {
+                    let (gate, running, most) = (gate.clone(), running.clone(), most.clone());
+                    let asked = gate.ask();
+                    std::thread::spawn(move || {
+                        gate.latest(asked, || {
+                            let now = running.fetch_add(1, Ordering::SeqCst) + 1;
+                            most.fetch_max(now, Ordering::SeqCst);
+                            std::thread::sleep(std::time::Duration::from_millis(5));
+                            running.fetch_sub(1, Ordering::SeqCst);
+                            Ok(())
+                        })
+                        .is_ok()
+                    })
+                })
+                .collect();
+            let made = threads
+                .into_iter()
+                .filter(|_| true)
+                .map(|thread| thread.join().unwrap());
+            let made = made.filter(|&made| made).count();
+            assert_eq!(most.load(Ordering::SeqCst), 1);
+            // All eight were asked for before any could finish: only the last is made.
+            assert_eq!(made, 1);
+            // A preview that fails, or panics, does not stop the next.
+            let asked = gate.ask();
+            assert_eq!(
+                gate.latest(asked, || Err::<(), _>("no".to_string())),
+                Err("no".into())
+            );
+            let held = gate.clone();
+            let asked = gate.ask();
+            let _ = std::thread::spawn(move || {
+                held.latest(asked, || -> Result<(), String> { panic!("made") })
+            })
+            .join();
+            let asked = gate.ask();
+            assert_eq!(gate.latest(asked, || Ok(7)), Ok(7));
         }
 
         #[test]
