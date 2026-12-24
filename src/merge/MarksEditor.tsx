@@ -24,6 +24,14 @@ interface Preview {
   height: number;
 }
 
+// The number of the last preview asked for. Rust makes only the latest, by this number, so
+// each is higher than the last, also after the page is loaded again.
+let lastRequest = 0;
+function nextRequest(): number {
+  lastRequest = Math.max(lastRequest + 1, Date.now());
+  return lastRequest;
+}
+
 /** An area being dragged: by which pointer, which area, whether it is moved or sized, and
  * where it began. */
 interface Drag {
@@ -73,8 +81,10 @@ export function MarksEditor({
   const { turns } = marks;
   useEffect(() => {
     let current = true;
+    // A drag begun on the page as it was does not go on over another photo or turn.
+    drag.current = null;
     setPreview(undefined);
-    invoke<Preview>('photo_preview', { generation, index, turns })
+    invoke<Preview>('photo_preview', { generation, index, turns, request: nextRequest() })
       .then((shown) => {
         if (current) setPreview(shown);
       })

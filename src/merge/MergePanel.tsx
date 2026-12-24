@@ -352,6 +352,7 @@ export function MergePanel({
       )}
       {!shownRun && photos && generation !== null && marking !== null && order.includes(marking) && (
         <MarksEditor
+          key={marking}
           generation={generation}
           index={marking}
           name={names[marking] ?? ''}

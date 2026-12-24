@@ -408,7 +408,9 @@ test('a photo can be turned and marked, and its marks go to Rust in the order se
   render({ names: ['1.jpg', '2.jpg'], details: [photo, photo] });
   assert.isNull(container.querySelector('.marks-editor'));
   await act(async () => button('Turn 2.jpg or mark areas of it')!.click());
-  assert.deepEqual(invoke.mock.calls.at(-1), ['photo_preview', { generation: 7, index: 1, turns: 0 }]);
+  const [command, { request, ...asked }] = invoke.mock.calls.at(-1) as [string, Record<string, unknown>];
+  assert.deepEqual([command, asked], ['photo_preview', { generation: 7, index: 1, turns: 0 }]);
+  assert.isNumber(request);
   assert.equal(button('Turn 2.jpg or mark areas of it')!.getAttribute('aria-expanded'), 'true');
   await act(async () => button('Turn right')!.click());
   click('Add area');
@@ -437,6 +439,11 @@ test('the page being marked closes when its photo is left out, and media rows ha
   render({ names: ['1.jpg', '2.jpg'], details: [photo, photo] });
   await act(async () => button('Turn 1.jpg or mark areas of it')!.click());
   assert.isNotNull(container.querySelector('.marks-editor'));
+  // Another photo's page takes the editor's place whole, with nothing of the first's.
+  await act(async () => button('Turn 2.jpg or mark areas of it')!.click());
+  assert.equal(container.querySelector('.marks-editor')!.getAttribute('aria-label'), 'Areas to keep sharp on 2.jpg');
+  assert.equal(button('Turn 1.jpg or mark areas of it')!.getAttribute('aria-expanded'), 'false');
+  await act(async () => button('Turn 1.jpg or mark areas of it')!.click());
   click('Leave 1.jpg out');
   assert.isNull(container.querySelector('.marks-editor'));
   // Bringing the photo back does not bring its editor back.

@@ -54,6 +54,11 @@ const button = (label: string) =>
     (item) => item.textContent === label || item.getAttribute('aria-label') === label,
   )!;
 const click = (label: string) => act(() => button(label).click());
+/** What preview call `at` asked for, without its request number. */
+const asked = (at: number) => {
+  const [command, { request: _, ...rest }] = invoke.mock.calls.at(at) as [string, Record<string, unknown>];
+  return [command, rest];
+};
 const areas = () => [...container.querySelectorAll<HTMLButtonElement>('button.area-mark')];
 const status = () => container.querySelector('.job-status')?.textContent;
 const key = (target: Element, name: string, shiftKey = false) =>
@@ -63,14 +68,17 @@ const key = (target: Element, name: string, shiftKey = false) =>
 
 test('shows the page as turned, and turning asks for it again with its areas turned too', async () => {
   await render({ turns: 0, areas: [{ x: 500, y: 250, width: 3000, height: 800 }] });
-  assert.deepEqual(invoke.mock.calls[0], ['photo_preview', { generation: 7, index: 2, turns: 0 }]);
+  assert.deepEqual(asked(0), ['photo_preview', { generation: 7, index: 2, turns: 0 }]);
   const picture = container.querySelector('img')!;
   assert.equal(picture.getAttribute('alt'), 'The page made from scan.jpg');
   assert.equal(areas()[0].style.left, '5%');
   assert.equal(areas()[0].style.width, '30%');
 
   await act(async () => button('Turn right').click());
-  assert.deepEqual(invoke.mock.calls.at(-1), ['photo_preview', { generation: 7, index: 2, turns: 1 }]);
+  assert.deepEqual(asked(-1), ['photo_preview', { generation: 7, index: 2, turns: 1 }]);
+  // Each request is numbered higher than the last, so Rust knows the latest.
+  const numbers = invoke.mock.calls.map((call) => (call[1] as { request: number }).request);
+  assert.isTrue(numbers.every((number, at) => Number.isSafeInteger(number) && (at === 0 || number > numbers[at - 1])));
   assert.equal(marksText(latest), '1:8950,500,800,3000');
   await act(async () => button('Turn left').click());
   assert.equal(marksText(latest), '0:500,250,3000,800');
@@ -176,6 +184,29 @@ test('a drag follows only the pointer that began it, and ends when its area is r
   key(areas()[0], 'Delete');
   pointer(page, 'pointermove', 1, 200, 180);
   assert.equal(marksText(latest), '0:6000,6000,1000,1000');
+});
+
+test('a drag does not go on over the page once it is turned', async () => {
+  await render({ turns: 0, areas: [{ x: 1000, y: 1000, width: 2000, height: 2000 }] });
+  const box = () => ({ width: 500, height: 400, left: 0, top: 0 }) as DOMRect;
+  const pointer = (target: Element, type: string, clientX: number, clientY: number) =>
+    act(() => {
+      const event = new MouseEvent(type, { clientX, clientY, button: 0, bubbles: true, cancelable: true });
+      Object.defineProperty(event, 'pointerId', { value: 1 });
+      target.dispatchEvent(event);
+    });
+  container.querySelector<HTMLDivElement>('.marks-page')!.getBoundingClientRect = box;
+  pointer(areas()[0], 'pointerdown', 100, 100);
+  await act(async () => button('Turn right').click());
+  assert.equal(marksText(latest), '1:7000,1000,2000,2000');
+  // The page was drawn again, and the pointer's capture went with the old one.
+  const page = container.querySelector<HTMLDivElement>('.marks-page')!;
+  page.getBoundingClientRect = box;
+  act(() => {
+    document.dispatchEvent(new Event('lostpointercapture'));
+  });
+  pointer(page, 'pointermove', 150, 140);
+  assert.equal(marksText(latest), '1:7000,1000,2000,2000');
 });
 
 test('a job that starts during a drag stops the drag', async () => {
