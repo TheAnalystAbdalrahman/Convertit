@@ -2056,35 +2056,56 @@ mod tests {
             assert!(gate.latest(first, &mut make).is_err());
             assert_eq!(gate.latest(second, &mut make), Ok(()));
             assert_eq!(made, 1);
-            // A preview being made holds the others back; those replaced meanwhile are
-            // dropped when their turn comes.
-            let gate = std::sync::Arc::new(PreviewGate::default());
-            let running = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-            let most = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-            let threads: Vec<_> = (0..8)
-                .map(|_| {
+            // While one preview is being made, three more are asked for. The one being made
+            // finishes; of those that waited, only the latest is made, and never two at once.
+            use std::sync::atomic::AtomicUsize;
+            use std::sync::{Arc, mpsc};
+            let gate = Arc::new(PreviewGate::default());
+            let (running, most) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+            let work = |gate: &PreviewGate, running: &AtomicUsize, most: &AtomicUsize| {
+                let now = running.fetch_add(1, Ordering::SeqCst) + 1;
+                most.fetch_max(now, Ordering::SeqCst);
+                running.fetch_sub(1, Ordering::SeqCst);
+                let _ = gate;
+                Ok(())
+            };
+            let (started, has_started) = mpsc::channel();
+            let (go_on, may_go_on) = mpsc::channel::<()>();
+            let asked = gate.ask();
+            let held = {
+                let (gate, running, most) = (gate.clone(), running.clone(), most.clone());
+                std::thread::spawn(move || {
+                    gate.latest(asked, || {
+                        running.fetch_add(1, Ordering::SeqCst);
+                        most.fetch_max(1, Ordering::SeqCst);
+                        started.send(()).unwrap();
+                        may_go_on.recv().unwrap();
+                        running.fetch_sub(1, Ordering::SeqCst);
+                        Ok(())
+                    })
+                    .is_ok()
+                })
+            };
+            has_started.recv().unwrap();
+            // All three are asked for before any of them can look at the gate.
+            let numbers = [gate.ask(), gate.ask(), gate.ask()];
+            let waiting: Vec<_> = numbers
+                .into_iter()
+                .map(|asked| {
                     let (gate, running, most) = (gate.clone(), running.clone(), most.clone());
-                    let asked = gate.ask();
                     std::thread::spawn(move || {
-                        gate.latest(asked, || {
-                            let now = running.fetch_add(1, Ordering::SeqCst) + 1;
-                            most.fetch_max(now, Ordering::SeqCst);
-                            std::thread::sleep(std::time::Duration::from_millis(5));
-                            running.fetch_sub(1, Ordering::SeqCst);
-                            Ok(())
-                        })
-                        .is_ok()
+                        gate.latest(asked, || work(&gate, &running, &most)).is_ok()
                     })
                 })
                 .collect();
-            let made = threads
+            go_on.send(()).unwrap();
+            assert!(held.join().unwrap());
+            let made: Vec<bool> = waiting
                 .into_iter()
-                .filter(|_| true)
-                .map(|thread| thread.join().unwrap());
-            let made = made.filter(|&made| made).count();
+                .map(|thread| thread.join().unwrap())
+                .collect();
+            assert_eq!(made, [false, false, true]);
             assert_eq!(most.load(Ordering::SeqCst), 1);
-            // All eight were asked for before any could finish: only the last is made.
-            assert_eq!(made, 1);
             // A preview that fails, or panics, does not stop the next.
             let asked = gate.ask();
             assert_eq!(
