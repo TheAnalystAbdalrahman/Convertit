@@ -5,7 +5,7 @@
 //! cells of [`CELL`] pixels. In each cell a pixel is ink when it is much darker than the
 //! paper near it, and a cell is marked when ink crosses its rows and columns as strokes
 //! do: a line of text gives many crossings, while a shadow, the page's edge or a pale
-//! printed pattern gives few. Marked cells with no marked neighbours are dropped as noise,
+//! printed pattern gives few. Marked cells with fewer than two marked neighbours are dropped as noise,
 //! the rest grow by a cell so a stroke at a cell's edge is whole, and the result is covered
 //! with a few rectangles.
 //!
@@ -219,7 +219,7 @@ fn marked_cells(grey: &[u8], width: usize) -> Grid {
             let mut below = 0;
             let level = counts.iter().position(|&count| {
                 below += count;
-                below > PAPER_RANK
+                below >= PAPER_RANK
             });
             paper[cell_y * across + cell_x] = level.unwrap_or(255) as u8;
         }
@@ -283,25 +283,32 @@ pub fn find(image: &DynamicImage) -> Detail {
         grey
     };
     let (work_width, work_height) = (work.width(), work.height());
-    let grid = marked_cells(work.as_raw(), work_width as usize)
+    // A buffer may hold more bytes than its pixels take.
+    let pixels = &work.as_raw()[..work_width as usize * work_height as usize];
+    let grid = marked_cells(pixels, work_width as usize)
         .without_noise()
         .grown();
-    // A cell's edge in the photo's own pixels, never outside it.
-    let across = |cell: usize| {
-        let pixels = (cell * CELL) as u64 * u64::from(width) / u64::from(work_width);
-        (pixels as u32).min(width)
+    // A cell's edge in the photo's own pixels, never outside it. A working pixel stands for
+    // the photo's pixels from its own edge up to the next one's, so an area's near edges
+    // are rounded down and its far edges up: no pixel that marked a cell is left out.
+    let edge = |cell: usize, work: u32, own: u32, far: bool| {
+        let scaled = (cell * CELL) as u64 * u64::from(own);
+        let pixels = if far {
+            scaled.div_ceil(u64::from(work))
+        } else {
+            scaled / u64::from(work)
+        };
+        (pixels as u32).min(own)
     };
-    let down = |cell: usize| {
-        let pixels = (cell * CELL) as u64 * u64::from(height) / u64::from(work_height);
-        (pixels as u32).min(height)
-    };
+    let across = |cell: usize, far: bool| edge(cell, work_width, width, far);
+    let down = |cell: usize, far: bool| edge(cell, work_height, height, far);
     let areas = merged(grid.cover(), MAX_AREAS)
         .into_iter()
         .map(|cells| Area {
-            x: across(cells.x0),
-            y: down(cells.y0),
-            width: across(cells.x1) - across(cells.x0),
-            height: down(cells.y1) - down(cells.y0),
+            x: across(cells.x0, false),
+            y: down(cells.y0, false),
+            width: across(cells.x1, true) - across(cells.x0, false),
+            height: down(cells.y1, true) - down(cells.y0, false),
         })
         .filter(|area| area.width > 0 && area.height > 0)
         .collect();
@@ -470,6 +477,55 @@ pub(crate) mod tests {
         assert_eq!(found(GrayImage::new(15, 400)).areas, []);
         assert_eq!(found(GrayImage::new(0, 0)).areas, []);
         assert_eq!(found(GrayImage::new(1, 60_000)).areas, []);
+    }
+
+    #[test]
+    fn an_area_holds_every_pixel_of_the_photo_that_marked_its_cells() {
+        // A photo a hair larger than the working size: its pixels and the working pixels
+        // do not line up, and the print ends where the last whole cell does.
+        let (width, height) = (1025u32, 1000u32);
+        let at_work = |x: u32, y: u32| (x * 1024 / width, y * 999 / height);
+        let page = GrayImage::from_fn(width, height, |x, y| {
+            let (work_x, work_y) = at_work(x, y);
+            let print = (320..448).contains(&work_x)
+                && (944..992).contains(&work_y)
+                && (work_x - 320) % 7 < 3;
+            Luma([if print { 40 } else { 255 }])
+        });
+        let detail = found(page.clone());
+        assert_eq!(detail.areas.len(), 1, "{detail:?}");
+        let around = detail.areas[0];
+        for (x, y, pixel) in page.enumerate_pixels() {
+            let inside = (around.x..around.x + around.width).contains(&x)
+                && (around.y..around.y + around.height).contains(&y);
+            assert!(pixel.0[0] == 255 || inside, "({x}, {y}) outside {around:?}");
+        }
+        assert!(around.x + around.width <= width && around.y + around.height <= height);
+    }
+
+    #[test]
+    fn paper_is_the_brightness_230_of_a_cell_s_pixels_do_not_exceed() {
+        // 230 dark pixels and 26 bright ones in every cell: the paper is the dark, so
+        // nothing is ink. One more bright pixel and the bright is the paper.
+        let cell = |bright: u32| {
+            GrayImage::from_fn(48, 48, move |x, y| {
+                let (x, y) = (x % 16, y % 16);
+                let light = (1..14).contains(&x) && (y == 1 || y == 3) || (y == 5 && x < bright);
+                Luma([if light { 255 } else { 40 }])
+            })
+        };
+        assert_eq!(found(cell(0)).share, 0.0);
+        assert!(found(cell(1)).share > 0.0);
+    }
+
+    #[test]
+    fn a_buffer_with_spare_bytes_is_read_as_its_pixels() {
+        let mut bytes = vec![255u8; 256];
+        bytes.extend((0..768).map(|at| if at % 16 % 7 < 3 { 40 } else { 255 }));
+        let padded = GrayImage::from_raw(16, 16, bytes.clone()).unwrap();
+        bytes.truncate(256);
+        let exact = GrayImage::from_raw(16, 16, bytes).unwrap();
+        assert_eq!(found(padded), found(exact));
     }
 
     #[test]
