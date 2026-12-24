@@ -3,6 +3,8 @@ import { useId, useLayoutEffect, useRef, useState } from 'react';
 import { describeDetail, type FileDetail } from '../convert/inspection';
 import type { ConvertEvent } from '../convert/job';
 import { sizeText } from '../compress/model';
+import { MarksEditor } from './MarksEditor';
+import { marksText, NO_MARKS, type PageMarks } from './marks';
 import {
   DEFAULT_PHOTO_LIMIT,
   initialOrder,
@@ -59,6 +61,10 @@ export function MergePanel({
   const [pages, setPages] = useState<Record<number, string>>({});
   // The most a PDF made from photos may take, in bytes. Kept when new files are chosen.
   const [limit, setLimit] = useState<number>(DEFAULT_PHOTO_LIMIT);
+  // The turns and marked areas of each chosen photo, by its place in the selection, and the
+  // photo whose page is being marked.
+  const [marks, setMarks] = useState<Record<number, PageMarks>>({});
+  const [marking, setMarking] = useState<number | null>(null);
   const [merge, setMerge] = useState<MergeState>({ stage: 'idle' });
   // The native ID of the running merge, once Rust has claimed it. Cancel names it.
   const [job, setJob] = useState<number | null>(null);
@@ -81,12 +87,16 @@ export function MergePanel({
     setShownSelection(selection);
     setOrder(initialOrder(names.length));
     setPages({});
+    setMarks({});
+    setMarking(null);
     if (!running) setMerge({ stage: 'idle' });
   }
 
   function reorder(next: number[], focus: typeof focusNext.current = null) {
     focusNext.current = focus;
     setOrder(next);
+    // A photo left out is no longer being marked, also if it is brought back.
+    if (marking !== null && !next.includes(marking)) setMarking(null);
     if (merge.stage === 'ended') setMerge({ stage: 'idle' });
   }
 
@@ -128,7 +138,14 @@ export function MergePanel({
       }
     });
     try {
-      const chosen = kind?.kind === 'pdf' ? order.map((index) => pages[index] ?? '') : null;
+      // For photos, each one's turns and marked areas go where a PDF's pages do.
+      const marked = order.map((index) => marksText(marks[index]));
+      const chosen =
+        kind?.kind === 'pdf'
+          ? order.map((index) => pages[index] ?? '')
+          : photos && marked.some((text) => text !== '')
+            ? marked
+            : null;
       const claimed = await invoke<number>('start_merge', {
         generation,
         order,
@@ -210,6 +227,12 @@ export function MergePanel({
     merge.stage === 'ended' && merge.ok && merge.saved && run
       ? t('merge.savedNextTo', { name: merge.saved, first: run.names[0] })
       : null;
+  // What a photo's row says of its marks: "Turned", "2 areas marked" or both.
+  const rowMarks = (set: PageMarks) => {
+    const areas = t('marks.rowAreas', { count: set.areas.length });
+    if (set.areas.length === 0) return t('marks.rowTurned');
+    return set.turns === 0 ? areas : t('marks.rowBoth', { areas });
+  };
   const status =
     saved === null
       ? mergeText(merge, t)
@@ -236,7 +259,8 @@ export function MergePanel({
       ) : (
         <ol ref={list} className="files merge-order" tabIndex={0} aria-label={t('merge.order', { count: order.length })}>
           {order.map((index, at) => {
-            const name = names[index];
+            // While new files replace the old, the order can still name a file that is gone.
+            const name = names[index] ?? '';
             const detail = detailOf(index);
             return (
               <li key={index}>
@@ -273,7 +297,23 @@ export function MergePanel({
                     })()}
                   </span>
                 )}
+                {photos && marksText(marks[index]) !== '' && (
+                  <span className="file-detail">{rowMarks(marks[index] ?? NO_MARKS)}</span>
+                )}
                 <span className="merge-moves">
+                  {photos && (
+                    <button
+                      type="button"
+                      className="btn btn-quiet"
+                      disabled={running || generation === null}
+                      data-action="mark"
+                      aria-label={t('marks.openNamed', { name })}
+                      aria-expanded={marking === index}
+                      onClick={() => setMarking(marking === index ? null : index)}
+                    >
+                      {t('marks.open')}
+                    </button>
+                  )}
                   <button
                     type="button"
                     className="btn btn-quiet"
@@ -309,6 +349,21 @@ export function MergePanel({
             );
           })}
         </ol>
+      )}
+      {!shownRun && photos && generation !== null && marking !== null && order.includes(marking) && (
+        <MarksEditor
+          key={marking}
+          generation={generation}
+          index={marking}
+          name={names[marking] ?? ''}
+          marks={marks[marking] ?? NO_MARKS}
+          disabled={running}
+          onChange={(next) => {
+            setMarks((current) => ({ ...current, [marking]: next }));
+            if (merge.stage === 'ended') setMerge({ stage: 'idle' });
+          }}
+          onClose={() => setMarking(null)}
+        />
       )}
       {!shownRun && left > 0 && (
         <div className="row">

@@ -396,3 +396,60 @@ test('a file that could not be read keeps photos from becoming a PDF until it is
   click('Leave 1.jpg out');
   assert.include(container.textContent, 'Choose at least two files to merge, or one photo to make a PDF.');
 });
+
+test('a photo can be turned and marked, and its marks go to Rust in the order set', async () => {
+  invoke.mockImplementation(async (command: string) =>
+    command === 'start_merge'
+      ? 9
+      : command === 'photo_preview'
+        ? { url: 'data:image/gif;base64,R0lGODlhAQABAAAAACwAAAAAAQABAAA=', width: 1000, height: 750 }
+        : undefined,
+  );
+  render({ names: ['1.jpg', '2.jpg'], details: [photo, photo] });
+  assert.isNull(container.querySelector('.marks-editor'));
+  await act(async () => button('Turn 2.jpg or mark areas of it')!.click());
+  const [command, { request, ...asked }] = invoke.mock.calls.at(-1) as [string, Record<string, unknown>];
+  assert.deepEqual([command, asked], ['photo_preview', { generation: 7, index: 1, turns: 0 }]);
+  assert.isNumber(request);
+  assert.equal(button('Turn 2.jpg or mark areas of it')!.getAttribute('aria-expanded'), 'true');
+  await act(async () => button('Turn right')!.click());
+  click('Add area');
+  assert.include(container.textContent, 'Turned · 1 area marked');
+  click('Done');
+  assert.isNull(container.querySelector('.marks-editor'));
+  assert.include(container.textContent, 'Turned · 1 area marked');
+
+  click('Move 2.jpg up');
+  await act(async () => button('Make PDF')!.click());
+  assert.deepEqual({ ...startMerge(), channel: undefined }, {
+    generation: 7,
+    order: [1, 0],
+    pages: ['1:3500,4250,3000,1500', ''],
+    sizeLimit: 1_000_000,
+    channel: undefined,
+  });
+  // New files start with no marks.
+  send({ kind: 'cancelled', cleaned: true });
+  render({ names: ['3.jpg'], details: [photo], selection: 2 });
+  assert.notInclude(container.textContent, 'area marked');
+});
+
+test('the page being marked closes when its photo is left out, and media rows have no marks', async () => {
+  invoke.mockResolvedValue({ url: 'data:image/gif;base64,R0lGODlhAQABAAAAACwAAAAAAQABAAA=', width: 10, height: 10 });
+  render({ names: ['1.jpg', '2.jpg'], details: [photo, photo] });
+  await act(async () => button('Turn 1.jpg or mark areas of it')!.click());
+  assert.isNotNull(container.querySelector('.marks-editor'));
+  // Another photo's page takes the editor's place whole, with nothing of the first's.
+  await act(async () => button('Turn 2.jpg or mark areas of it')!.click());
+  assert.equal(container.querySelector('.marks-editor')!.getAttribute('aria-label'), 'Areas to keep sharp on 2.jpg');
+  assert.equal(button('Turn 1.jpg or mark areas of it')!.getAttribute('aria-expanded'), 'false');
+  await act(async () => button('Turn 1.jpg or mark areas of it')!.click());
+  click('Leave 1.jpg out');
+  assert.isNull(container.querySelector('.marks-editor'));
+  // Bringing the photo back does not bring its editor back.
+  click('Use all files again');
+  assert.isNull(container.querySelector('.marks-editor'));
+  assert.equal(button('Turn 1.jpg or mark areas of it')!.getAttribute('aria-expanded'), 'false');
+  render({ selection: 3 });
+  assert.isUndefined(button('Mark areas'));
+});
