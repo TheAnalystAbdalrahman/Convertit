@@ -245,12 +245,21 @@ fn sized_jpeg(
 }
 
 /// How much of `image` the areas of `detail` cover, from 0 to 1.
-fn covered(image: &DynamicImage, detail: &Detail) -> f64 {
-    let areas = detail.areas.iter();
+fn covered(image: &DynamicImage, areas: &[Area]) -> f64 {
+    let areas = areas.iter();
     let pixels: f64 = areas
         .map(|area| f64::from(area.width) * f64::from(area.height))
         .sum();
     pixels / (f64::from(image.width()) * f64::from(image.height())).max(1.0)
+}
+
+/// The part of a layered page's `budget` its crops of `areas` are given: each crop's fixed
+/// cost, and [`CROP_GAIN`] times the part of the page the areas cover; at most
+/// [`MOST_FOR_CROPS`].
+fn crops_part(image: &DynamicImage, areas: &[Area], budget: u64) -> f64 {
+    let fixed = (CROP_OVERHEAD + CROP_START) * areas.len() as u64;
+    let starts = fixed as f64 / (budget as f64).max(1.0);
+    (starts + covered(image, areas) * CROP_GAIN).min(MOST_FOR_CROPS)
 }
 
 /// `image`, grey or RGB, as a page of at most `budget` bytes, in layers where `detail`,
@@ -272,8 +281,7 @@ pub fn layered_page(
             crops: Vec::new(),
         })
     };
-    let covered = covered(image, detail);
-    if detail.areas.is_empty() || covered > MOST_COVERED {
+    if detail.areas.is_empty() || covered(image, &detail.areas) > MOST_COVERED {
         return alone(cancel);
     }
     // The smallest areas first: a page number costs little, and what is left when a large
@@ -284,8 +292,8 @@ pub fn layered_page(
     areas.truncate(MOST_CROPS);
     // What every crop takes whatever its size.
     let fixed = CROP_OVERHEAD + CROP_START;
-    let starts = (fixed * areas.len() as u64) as f64 / (budget as f64).max(1.0);
-    let for_crops = (starts + covered * CROP_GAIN).min(MOST_FOR_CROPS);
+    // Counted from the areas that can become crops, not from those left out.
+    let for_crops = crops_part(image, &areas, budget);
     let background = match page_jpeg(
         image,
         bytes((budget as f64 * (1.0 - for_crops)) as u64),
@@ -303,7 +311,10 @@ pub fn layered_page(
     // How many of the page's pixels stand for one of the photo's, along a side.
     let scale = f64::from(background.width.max(background.height))
         / f64::from(image.width().max(image.height()));
-    let mut left = budget.saturating_sub(background.jpeg.len() as u64);
+    // The crops have their part and no more: what the page did not use goes to later pages.
+    let mut left = budget
+        .saturating_sub(background.jpeg.len() as u64)
+        .min((budget as f64 * for_crops) as u64);
     // Too little for every crop's fixed cost: the largest areas go without.
     while left < fixed * areas.len() as u64 && areas.pop().is_some() {}
     let mut pixels_left: u64 = areas.iter().map(size).sum();
@@ -507,7 +518,7 @@ pub fn run(
         details.push(((image.width(), image.height()), detail::find(&image)));
         progress(LOOKING * (index + 1) as f64 / count);
     }
-    let weights: Vec<f64> = details.iter().map(|(_, detail)| weight(detail)).collect();
+    let mut weights: Vec<f64> = details.iter().map(|(_, detail)| weight(detail)).collect();
 
     // Each page's layers, and the page's size in points, in the photo's own shape.
     struct Made {
@@ -533,16 +544,26 @@ pub fn run(
                 "This photo is too long and thin to be a page.".into(),
             ));
         };
-        // A photo changed since it was looked at is looked at again.
+        // A photo changed since it was looked at is looked at again, and weighed again.
         let again;
         let detail = if details[index].0 == own {
             &details[index].1
         } else {
             again = detail::find(&image);
+            weights[index] = weight(&again);
             &again
         };
         let budget = page_budget(left, &weights[index..]);
-        let page = match layered_page(&image, detail, budget, cancel) {
+        // A part by weight too small for the page is not the limit being too small: the
+        // page is tried in an equal part of what is left before the job gives up.
+        let equal = left / (sources.len() - index) as u64;
+        let made = match layered_page(&image, detail, budget, cancel) {
+            Err(PageError::TooSmall) if equal > budget => {
+                layered_page(&image, detail, equal, cancel)
+            }
+            made => made,
+        };
+        let page = match made {
             Ok(page) => page,
             Err(PageError::Cancelled) => return JobEnd::Cancelled { cleaned: true },
             Err(PageError::TooSmall) => return stop(too_small(sources.len())),
@@ -635,10 +656,18 @@ pub fn run(
 mod tests {
     use super::*;
     use crate::jpeg_fit::tests::photo;
-    use image::{GrayImage, Rgba, RgbaImage};
+    use image::{GrayImage, RgbImage, Rgba, RgbaImage};
 
     fn never() -> AtomicBool {
         AtomicBool::new(false)
+    }
+
+    fn load_rgb(path: &Path) -> DynamicImage {
+        opaque(
+            image_convert::decode(&fs::read(path).unwrap())
+                .unwrap()
+                .image,
+        )
     }
 
     /// The page as a reader draws it, at the photo's own size: the background stretched
@@ -823,7 +852,7 @@ mod tests {
 
         let full = document(1600, 1200, &[area(0, 0, 1600, 1200)]);
         let all = detail::find(&full);
-        assert!(covered(&full, &all) > MOST_COVERED, "{all:?}");
+        assert!(covered(&full, &all.areas) > MOST_COVERED, "{all:?}");
         let page = layered_page(&full, &all, 30_000, &never()).unwrap();
         assert_eq!(page.crops, []);
         assert_eq!(page.background, page_jpeg(&full, 30_000, &never()).unwrap());
@@ -870,6 +899,51 @@ mod tests {
         widths.sort_unstable();
         for (around, _) in &page.crops {
             assert!(around.width <= widths[MOST_CROPS - 1], "{around:?}");
+        }
+    }
+
+    #[test]
+    fn the_crops_part_is_counted_from_the_areas_kept_and_is_all_they_spend() {
+        // Six small areas and six large: only the small can become crops, and only they
+        // take bytes from the page.
+        let image = document(1600, 1200, &[]);
+        let small: Vec<Area> = (0..6).map(|at| area(40 + at * 100, 40, 40, 40)).collect();
+        let large: Vec<Area> = (0..6)
+            .map(|at| area(40 + at * 250, 400, 200, 200))
+            .collect();
+        let part = crops_part(&image, &small, 100_000);
+        assert!((part * 100_000.0 - 8772.0).abs() < 1.0, "{part}");
+        assert_eq!(crops_part(&image, &[], 100_000), 0.0);
+        assert_eq!(crops_part(&image, &large, 10_000), MOST_FOR_CROPS);
+        assert_eq!(crops_part(&image, &small, 0), MOST_FOR_CROPS);
+        let both = Detail {
+            areas: small.iter().chain(&large).copied().collect(),
+            share: 0.2,
+        };
+        // Whatever the page leaves over, the crops stay within their part of the budget.
+        let patches = [area(136, 104, 264, 114), area(1136, 904, 264, 114)];
+        let printed = document(1600, 1200, &patches);
+        let detail = detail::find(&printed);
+        for (image, detail) in [(&image, &both), (&printed, &detail)] {
+            for budget in [8_000u64, 30_000, 200_000] {
+                let page = layered_page(image, detail, budget, &never()).unwrap();
+                let mut kept: Vec<Area> = page.crops.iter().map(|(around, _)| *around).collect();
+                kept.sort_by_key(|around| u64::from(around.width) * u64::from(around.height));
+                let spent = page.bytes() - page.background.jpeg.len() as u64;
+                let most = crops_part(image, &detail.areas[..detail.areas.len().min(6)], budget);
+                assert!(
+                    spent as f64 <= budget as f64 * most.max(MOST_FOR_CROPS),
+                    "{budget}"
+                );
+                assert!(
+                    spent as f64 <= budget as f64 * MOST_FOR_CROPS,
+                    "{budget}: {spent}"
+                );
+                assert!(
+                    kept.iter()
+                        .all(|around| around.width <= 40 || image == &printed)
+                );
+            }
         }
     }
 
@@ -1087,7 +1161,10 @@ mod tests {
             document(1600, 1200, &[]).save(&plain).unwrap();
             document(1600, 1200, &patches).save(&printed).unwrap();
             let limit = 50_000;
-            let (end, _) = make(&[plain.clone(), printed, plain], limit, &never());
+            // Four plain pages beside the printed one keep its part of the limit tight, where
+            // crops pay.
+            let sources = [&plain, &printed, &plain, &plain, &plain].map(Clone::clone);
+            let (end, _) = make(&sources, limit, &never());
             let JobEnd::Finished { output, .. } = end else {
                 panic!("{end:?}")
             };
@@ -1095,12 +1172,12 @@ mod tests {
             assert!(pdf.len() as u64 <= limit, "{}", pdf.len());
             assert!(pdf.len() as u64 > limit / 2, "{}", pdf.len());
             let text = String::from_utf8_lossy(&pdf);
-            assert!(text.contains("/Count 3 /Kids"));
+            assert!(text.contains("/Count 5 /Kids"));
             // A plain page is one image; the printed one is the photo and a crop or two,
             // each drawn where its area is on a page 842 by 631.5 points, measured from the
             // bottom.
             let images = text.matches("/Subtype /Image").count();
-            assert!(images == 4 || images == 5, "{images}");
+            assert!(images == 6 || images == 7, "{images}");
             let draws: Vec<&str> = text
                 .lines()
                 .filter(|line| line.ends_with(" Do Q"))
@@ -1125,7 +1202,7 @@ mod tests {
                 ]
             };
             assert_eq!(detail.areas.len(), 2);
-            for at in 2..images - 1 {
+            for at in 2..images - 3 {
                 let crop = placed(at);
                 let matches = |around: &Area| {
                     let expected = over(around);
@@ -1141,8 +1218,90 @@ mod tests {
             }
             if let Some(engine) = test_pdf::engine() {
                 let info = crate::pdf_info::page_count(&engine, &output).unwrap();
-                assert_eq!((info.pages, info.repaired), (3, false));
+                assert_eq!((info.pages, info.repaired), (5, false));
             }
+        }
+
+        #[test]
+        fn a_small_part_by_weight_does_not_fail_a_job_an_equal_part_would_finish() {
+            // A blank photo first, then nineteen busy ones: by weight the first gets too
+            // little for any JPEG, though an equal part is enough.
+            let temp = TempDir::new("photo-pdf-parts");
+            let white = temp.0.join("white.png");
+            RgbImage::from_pixel(8, 8, image::Rgb([255, 255, 255]))
+                .save(&white)
+                .unwrap();
+            let checks = temp.0.join("checks.png");
+            RgbImage::from_fn(32, 32, |x, y| {
+                image::Rgb([if (x + y) % 2 == 0 { 0 } else { 255 }; 3])
+            })
+            .save(&checks)
+            .unwrap();
+            let mut sources = vec![white];
+            sources.extend(std::iter::repeat_n(checks, 19));
+            let limit = 50_000;
+            let left = image_budget(limit, sources.len()).unwrap();
+            let mut weights = vec![1.5; 20];
+            weights[0] = 0.5;
+            let by_weight = page_budget(left, &weights);
+            let smallest = page_jpeg(&load_rgb(&sources[0]), 100_000, &never()).unwrap();
+            assert!((by_weight as usize) < smallest.jpeg.len(), "{by_weight}");
+            let (end, _) = make(&sources, limit, &never());
+            let JobEnd::Finished { output, .. } = end else {
+                panic!("{end:?}")
+            };
+            assert!(fs::metadata(&output).unwrap().len() <= limit);
+        }
+
+        #[test]
+        fn a_photo_replaced_between_the_two_readings_is_weighed_as_it_now_is() {
+            let temp = TempDir::new("photo-pdf-replaced");
+            let patches = [area(0, 0, 1600, 1200)];
+            let (first, second) = (temp.0.join("1.png"), temp.0.join("2.png"));
+            document(1600, 1200, &[]).save(&first).unwrap();
+            document(1600, 1200, &patches).save(&second).unwrap();
+            // The first photo, blank when looked at, is a larger printed one when made
+            // into its page.
+            let busy = temp.0.join("busy.png");
+            document(1760, 1320, &[area(0, 0, 1760, 1320)])
+                .save(&busy)
+                .unwrap();
+            let sources = [first.clone(), second];
+            let mut swapped = false;
+            let end = run(
+                &sources,
+                120_000,
+                &never(),
+                &mut |_| Ok(()),
+                &mut |update| {
+                    let looked = matches!(&update, JobUpdate::Progress(progress)
+                        if progress.fraction == Some(LOOKING));
+                    if looked && !swapped {
+                        fs::copy(&busy, &first).unwrap();
+                        swapped = true;
+                    }
+                },
+                &no_heif,
+            );
+            let JobEnd::Finished { output, .. } = end else {
+                panic!("{end:?}")
+            };
+            assert!(swapped);
+            let pdf = fs::read(&output).unwrap();
+            assert!(pdf.len() <= 120_000);
+            // Two pages alike in detail take alike parts: by its old weight the first
+            // would have had a quarter of the bytes.
+            let text = String::from_utf8_lossy(&pdf);
+            let lengths: Vec<u64> = text
+                .match_indices("/Filter /DCTDecode /Length ")
+                .map(|(at, found)| {
+                    let digits = &text[at + found.len()..];
+                    let end = digits.find(' ').unwrap();
+                    digits[..end].parse().unwrap()
+                })
+                .collect();
+            assert_eq!(lengths.len(), 2, "{lengths:?}");
+            assert!(lengths[0] * 10 > lengths[1] * 7, "{lengths:?}");
         }
 
         /// Run by hand on a folder of real photos, which stay out of the repository: set
