@@ -95,6 +95,8 @@ export function MergePanel({
   function reorder(next: number[], focus: typeof focusNext.current = null) {
     focusNext.current = focus;
     setOrder(next);
+    // A photo left out is no longer being marked, also if it is brought back.
+    if (marking !== null && !next.includes(marking)) setMarking(null);
     if (merge.stage === 'ended') setMerge({ stage: 'idle' });
   }
 

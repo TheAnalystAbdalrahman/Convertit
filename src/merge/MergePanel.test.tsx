@@ -439,6 +439,10 @@ test('the page being marked closes when its photo is left out, and media rows ha
   assert.isNotNull(container.querySelector('.marks-editor'));
   click('Leave 1.jpg out');
   assert.isNull(container.querySelector('.marks-editor'));
+  // Bringing the photo back does not bring its editor back.
+  click('Use all files again');
+  assert.isNull(container.querySelector('.marks-editor'));
+  assert.equal(button('Turn 1.jpg or mark areas of it')!.getAttribute('aria-expanded'), 'false');
   render({ selection: 3 });
   assert.isUndefined(button('Mark areas'));
 });

@@ -54,7 +54,7 @@ const button = (label: string) =>
     (item) => item.textContent === label || item.getAttribute('aria-label') === label,
   )!;
 const click = (label: string) => act(() => button(label).click());
-const areas = () => [...container.querySelectorAll<HTMLButtonElement>('button.mark')];
+const areas = () => [...container.querySelectorAll<HTMLButtonElement>('button.area-mark')];
 const status = () => container.querySelector('.job-status')?.textContent;
 const key = (target: Element, name: string, shiftKey = false) =>
   act(() => {
@@ -130,10 +130,61 @@ test('a mouse drags an area, and its corner sizes it', async () => {
   // Moving with no button held changes nothing.
   pointer(page, 'pointermove', 300, 300);
   assert.equal(marksText(latest), '0:2000,2000,2000,2000');
-  pointer(container.querySelector('.mark-size')!, 'pointerdown', 200, 200);
+  pointer(container.querySelector('.area-mark-size')!, 'pointerdown', 200, 200);
   pointer(page, 'pointermove', 250, 160);
   pointer(page, 'pointerup', 250, 160);
   assert.equal(marksText(latest), '0:2000,2000,3000,1000');
+
+  // A drag whose pointer is lost, as when it is let go outside the window, is over.
+  pointer(areas()[0], 'pointerdown', 100, 100);
+  act(() => {
+    areas()[0].dispatchEvent(new Event('lostpointercapture', { bubbles: true }));
+  });
+  pointer(page, 'pointermove', 300, 300);
+  assert.equal(marksText(latest), '0:2000,2000,3000,1000');
+  // The areas are the editor's own: the logo's class is not theirs.
+  assert.isNull(container.querySelector('.mark'));
+});
+
+test('a job that starts during a drag stops the drag', async () => {
+  const start: PageMarks = { turns: 0, areas: [{ x: 1000, y: 1000, width: 2000, height: 2000 }] };
+  function Locking() {
+    const [marks, setMarks] = useState(start);
+    const [locked, setLocked] = useState(false);
+    latest = marks;
+    return (
+      <>
+        <button type="button" onClick={() => setLocked(true)}>
+          lock
+        </button>
+        <MarksEditor generation={7} index={0} name="scan.jpg" marks={marks} disabled={locked} onChange={setMarks} onClose={closed} />
+      </>
+    );
+  }
+  await act(async () => root.render(<Locking />));
+  const page = container.querySelector<HTMLDivElement>('.marks-page')!;
+  page.getBoundingClientRect = () => ({ width: 500, height: 400, left: 0, top: 0 }) as DOMRect;
+  const pointer = (target: Element, type: string, clientX: number, clientY: number) =>
+    act(() => {
+      target.dispatchEvent(new MouseEvent(type, { clientX, clientY, button: 0, bubbles: true, cancelable: true }));
+    });
+  pointer(areas()[0], 'pointerdown', 100, 100);
+  click('lock');
+  pointer(page, 'pointermove', 150, 140);
+  assert.equal(marksText(latest), '0:1000,1000,2000,2000');
+});
+
+test('an area added while the page loads is focused once the page is shown', async () => {
+  let show: (preview: { url: string; width: number; height: number }) => void = () => {};
+  invoke.mockReturnValue(new Promise((resolve) => (show = resolve)));
+  await render();
+  assert.include(container.textContent, 'Loading the page…');
+  click('Add area');
+  assert.lengthOf(areas(), 0);
+  assert.equal(marksText(latest), '0:3500,4250,3000,1500');
+  await act(async () => show({ url: PIXEL, width: 1000, height: 750 }));
+  assert.lengthOf(areas(), 1);
+  assert.equal(document.activeElement, areas()[0]);
 });
 
 test('a page that cannot be shown says why, and a running job locks the areas', async () => {

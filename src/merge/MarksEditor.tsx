@@ -88,9 +88,19 @@ export function MarksEditor({
     const target = focus.current;
     focus.current = null;
     if (target === null) return;
-    if (target === 'add') add.current?.focus();
-    else page.current?.querySelectorAll<HTMLButtonElement>('button.mark')[target]?.focus();
+    const found =
+      target === 'add'
+        ? add.current
+        : page.current?.querySelectorAll<HTMLButtonElement>('button.area-mark')[target];
+    // An area asked for while the page's picture loads is focused once it is drawn.
+    if (found && !found.disabled) found.focus();
+    else if (target !== 'add' || !add.current) focus.current = target;
   });
+
+  // A job that starts while an area is dragged leaves the area where it was sent.
+  useEffect(() => {
+    if (disabled) drag.current = null;
+  }, [disabled]);
 
   const count = marks.areas.length;
   const chosen = selected !== null && selected < count ? selected : null;
@@ -130,6 +140,7 @@ export function MarksEditor({
   }
 
   function onDrag(event: React.PointerEvent) {
+    if (disabled) drag.current = null;
     const moving = drag.current;
     const box = page.current?.getBoundingClientRect();
     if (!moving || !box || box.width === 0 || box.height === 0 || moving.at >= count) return;
@@ -217,13 +228,14 @@ export function MarksEditor({
           onPointerMove={onDrag}
           onPointerUp={endDrag}
           onPointerCancel={endDrag}
+          onLostPointerCapture={endDrag}
         >
           <img src={shown.url} alt={t('marks.pageOf', { name })} draggable={false} />
           {marks.areas.map((mark, at) => (
             <button
               type="button"
               key={at}
-              className="mark"
+              className="area-mark"
               data-selected={at === chosen || undefined}
               disabled={disabled}
               aria-label={t('marks.area', { at: at + 1, count })}
@@ -238,7 +250,7 @@ export function MarksEditor({
               onPointerDown={(event) => startDrag(event, at, false)}
             >
               <span aria-hidden="true">{at + 1}</span>
-              <span className="mark-size" aria-hidden="true" onPointerDown={(event) => startDrag(event, at, true)} />
+              <span className="area-mark-size" aria-hidden="true" onPointerDown={(event) => startDrag(event, at, true)} />
             </button>
           ))}
         </div>

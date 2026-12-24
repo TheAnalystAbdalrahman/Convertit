@@ -749,7 +749,7 @@ button {
   height: 100%;
 }
 
-.mark {
+.area-mark {
   position: absolute;
   box-sizing: border-box;
   min-width: 0;
@@ -762,42 +762,49 @@ button {
   line-height: 1;
 }
 
-.mark > span:first-child {
+.area-mark > span:first-child {
   display: inline-block;
   padding: 0.125rem 0.25rem;
   background: var(--paper);
   font-weight: 700;
 }
 
-.mark[data-selected] {
+.area-mark[data-selected] {
   border: 3px solid var(--ember);
 }
 
-.mark:focus-visible {
+.area-mark:focus-visible {
   outline: 3px solid var(--ink);
   outline-offset: 2px;
 }
 
-.mark-size {
+.area-mark-size {
   position: absolute;
-  /* The page is laid out left to right, so this is its right, in every language. */
-  inset-inline-end: -2px;
-  inset-block-end: -2px;
-  box-sizing: border-box;
-  width: 0.875rem;
-  height: 0.875rem;
-  border: 2px solid var(--ink);
-  background: var(--paper);
+  /* The page is laid out left to right, so this is its right, in every language. A corner
+     large enough to take hold of, with a smaller square drawn in it. */
+  inset-inline-end: -0.5rem;
+  inset-block-end: -0.5rem;
+  width: 1.5rem;
+  height: 1.5rem;
   cursor: nwse-resize;
 }
 
+.area-mark-size::after {
+  content: '';
+  position: absolute;
+  inset: 0.375rem;
+  box-sizing: border-box;
+  border: 2px solid var(--ink);
+  background: var(--paper);
+}
+
 @media (forced-colors: active) {
-  .mark {
+  .area-mark {
     border-color: CanvasText;
     background: transparent;
   }
 
-  .mark[data-selected] {
+  .area-mark[data-selected] {
     border-color: Highlight;
   }
 }
