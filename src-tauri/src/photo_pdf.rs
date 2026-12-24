@@ -15,6 +15,11 @@
 //! made again as the photo alone in equal parts, which reads each a third time; if a page
 //! does not fit then either, nothing is written and the job says the limit is too small.
 //!
+//! The user can turn a page and mark areas of it to keep sharp (#261, [`PageMarks`]). A
+//! marked page is its marked areas, drawn first and sharper, over the photo; it is given
+//! a larger part of the limit, also when pages are made again, and if its areas still do
+//! not fit the job says which photo they are on.
+//!
 //! Photos are read upright (their orientation applied), transparent ones are put on white,
 //! and colour profiles are not carried over. The sources are only read. The PDF is written
 //! to a temporary file next to the first photo, checked against the limit, and then named
@@ -139,6 +144,14 @@ const MOST_FOR_MARKS: f64 = 0.7;
 const MARK_SCALE: f64 = 0.5;
 /// What a page with marked areas weighs beyond its detail when the limit is shared out.
 const MARKED_WEIGHT: f64 = 1.0;
+/// The longest text marks can be written in: a turn, a colon, and [`MOST_MARKS`] areas of
+/// four numbers of up to five digits, with their commas and semicolons.
+const MARKS_TEXT: usize = 2 + MOST_MARKS * 24;
+/// The longest side a JPEG can have, in pixels.
+const JPEG_SIDE: u32 = 65_535;
+/// The smallest side an image can be drawn at on a page, in points, as the PDF writer
+/// allows.
+const SMALLEST_DRAWN: f64 = 0.01;
 /// What a page's side counts as when an area is marked on it: an area's place and size are
 /// in ten-thousandths of the page.
 const MARK_UNITS: u32 = 10_000;
@@ -170,6 +183,10 @@ impl PageMarks {
     pub fn parse(text: &str) -> Option<Self> {
         if text.is_empty() {
             return Some(Self::default());
+        }
+        // Longer than any marks can be written: refused before it is read through.
+        if text.len() > MARKS_TEXT {
+            return None;
         }
         let (turns, areas) = text
             .split_once(':')
@@ -297,8 +314,13 @@ pub fn marked_page(
         let part = fixed + (shared as f64 * size(&area) as f64 / pixels.max(1) as f64) as u64;
         let longest = area.width.max(area.height);
         let floor = ((f64::from(longest) * MARK_SCALE).ceil() as u32).clamp(1, longest);
+        // No larger than a JPEG can be; an area whose smallest size is larger cannot be kept.
+        let ceiling = longest.min(JPEG_SIDE);
+        if floor > ceiling {
+            return Err(PageError::Marks);
+        }
         let crop = image.crop_imm(area.x, area.y, area.width, area.height);
-        let kept = match sized_jpeg(&crop, bytes(part - CROP_OVERHEAD), floor, longest, cancel) {
+        let kept = match sized_jpeg(&crop, bytes(part - CROP_OVERHEAD), floor, ceiling, cancel) {
             Ok(kept) if kept.quality >= GOOD_QUALITY => kept,
             Err(PageError::Cancelled) => return Err(PageError::Cancelled),
             Err(PageError::Encode) => return Err(PageError::Encode),
@@ -861,13 +883,17 @@ pub fn run(
             }];
             // A crop goes exactly over the part of the photo it shows; a page is measured
             // from its lower left corner.
-            images.extend(page.crops.iter().map(|(area, crop)| Placed {
+            let drawn = page.crops.iter().map(|(area, crop)| Placed {
                 jpeg: &crop.jpeg,
                 x: across(area.x),
                 y: height - down(area.y + area.height),
                 width: across(area.width),
                 height: down(area.height),
-            }));
+            });
+            // On a page far longer than it is wide, a thin area can be too small to draw:
+            // the page under it shows it.
+            let drawn = drawn.filter(|placed| placed.width.min(placed.height) >= SMALLEST_DRAWN);
+            images.extend(drawn);
             Page {
                 width,
                 height,
@@ -1272,6 +1298,18 @@ mod tests {
             assert_eq!(PageMarks::parse(wrong), None, "{wrong:?}");
         }
         assert_eq!(PageMarks::parse(&format!("0:{most};1,1,1,1")), None);
+        // The longest marks there can be are read; anything longer is not read through.
+        let longest = format!("3:{}", ["10000,10000,10000,10000"; MOST_MARKS].join(";"));
+        assert!(longest.len() <= MARKS_TEXT && longest.len() + 2 > MARKS_TEXT);
+        assert_eq!(
+            PageMarks::parse(&longest.replace("10000,10000,", "0,0,"))
+                .map(|marks| marks.areas.len()),
+            Some(MOST_MARKS)
+        );
+        let endless = format!("0:{}", "0,0,1,1;".repeat(2_000_000));
+        let started = std::time::Instant::now();
+        assert_eq!(PageMarks::parse(&endless), None);
+        assert!(started.elapsed().as_millis() < 50);
 
         // What the page sends: nothing kept when no photo is turned or marked.
         let texts = |texts: &[&str]| Some(texts.iter().map(|text| text.to_string()).collect());
@@ -1365,6 +1403,17 @@ mod tests {
         // With room for the photo as it is, a crop would only be softer: it is left out.
         let roomy = marked_page(&image, &marked, 50_000_000, &never()).unwrap();
         assert_eq!((roomy.crops.len(), roomy.background.width), (0, 1600));
+        // A mark longer than a JPEG can be is made at a size one can be.
+        let long = DynamicImage::ImageLuma8(GrayImage::from_pixel(70_000, 10, image::Luma([255])));
+        let page = marked_page(&long, &[area(0, 0, 70_000, 10)], 1_000_000, &never()).unwrap();
+        assert!(page.bytes() <= 1_000_000);
+        for (_, crop) in &page.crops {
+            assert!(
+                crop.width <= JPEG_SIDE && crop.width >= 35_000,
+                "{}",
+                crop.width
+            );
+        }
         // Marks that overlap, or reach the photo's edge, are each drawn.
         let over = [
             area(100, 80, 300, 150),
@@ -1894,6 +1943,27 @@ mod tests {
                 );
             }
             assert_eq!(names(&temp.0), ["noisy.png", "plain.png", "printed.png"]);
+        }
+
+        #[test]
+        fn an_area_too_thin_to_draw_on_a_long_page_does_not_fail_the_job() {
+            // A photo 500 times as long as it is tall: a page 7,000 points by 14, on which
+            // an area one ten-thousandth of the page tall is under a hundredth of a point.
+            let temp = TempDir::new("photo-pdf-thin");
+            let long = temp.0.join("long.png");
+            GrayImage::from_pixel(60_000, 120, image::Luma([255]))
+                .save(&long)
+                .unwrap();
+            let (end, _) = make_marked(&[long], &["0:0,0,1000,1"], 1_000_000, &never());
+            let JobEnd::Finished { output, .. } = end else {
+                panic!("{end:?}")
+            };
+            let pdf = fs::read(&output).unwrap();
+            assert!(String::from_utf8_lossy(&pdf).contains("/Count 1 /Kids"));
+            if let Some(engine) = test_pdf::engine() {
+                let info = crate::pdf_info::page_count(&engine, &output).unwrap();
+                assert_eq!((info.pages, info.repaired), (1, false));
+            }
         }
 
         /// Run by hand on a folder of real photos, which stay out of the repository: set

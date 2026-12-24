@@ -327,7 +327,9 @@ pub struct JobRecord {
     pub also: Vec<Fingerprint>,
     /// The pages a PDF merge takes from each file, `source` first, as typed: blank is every
     /// page. Empty when every page of every file is merged. For a change to a PDF's pages,
-    /// the one page list it changes. Empty for other jobs.
+    /// the one page list it changes. For photos made into a PDF, each photo's turns and
+    /// marked areas, as `photo_pdf::PageMarks` are written, or empty when none is turned
+    /// or marked. Empty for other jobs.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pages: Vec<String>,
     pub preset: JobPreset,
