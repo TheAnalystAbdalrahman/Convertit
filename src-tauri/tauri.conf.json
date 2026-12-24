@@ -57,6 +57,7 @@
             "allow-conversion-limits",
             "allow-start-batch",
             "allow-start-merge",
+            "allow-photo-preview",
             "allow-start-split",
             "allow-start-pdf-split",
             "allow-start-pdf-edit",

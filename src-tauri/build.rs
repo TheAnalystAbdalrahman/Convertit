@@ -39,6 +39,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "conversion_limits",
             "start_batch",
             "start_merge",
+            "photo_preview",
             "start_split",
             "start_pdf_split",
             "start_pdf_edit",

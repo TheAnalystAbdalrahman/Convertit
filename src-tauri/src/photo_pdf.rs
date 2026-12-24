@@ -287,6 +287,94 @@ fn turned(image: DynamicImage, turns: u8) -> DynamicImage {
     }
 }
 
+/// The photo `source` as its page shows it: read upright, grey or RGB, a transparent one on
+/// white, and turned clockwise by `turns` quarter turns. `heif` finds the helper that reads
+/// HEIC and AVIF.
+fn read_turned(
+    source: &Path,
+    turns: u8,
+    cancel: &AtomicBool,
+    heif: &dyn Fn() -> Result<HeifEngine, String>,
+) -> Result<DynamicImage, String> {
+    let bytes = image_convert::read_source(source)?;
+    let read = if image_convert::heif_kind(&bytes).is_some() {
+        // The helper reads the file itself.
+        drop(bytes);
+        heif()
+            .and_then(|engine| heif_decode::decode_file(&engine.helper(), source, cancel))
+            .map(|(decoded, _)| decoded)
+    } else {
+        image_convert::decode(&bytes).map_err(|error| error.to_string())
+    };
+    read.map(|decoded| turned(opaque(decoded.image), turns))
+}
+
+/// Lets one page preview be made at a time, and only the latest asked for: a photo is read
+/// at its full size to be shown small, so previews asked for in a hurry must not pile up.
+#[derive(Debug, Default)]
+pub struct PreviewGate {
+    asked: std::sync::atomic::AtomicU64,
+    making: std::sync::Mutex<()>,
+}
+
+impl PreviewGate {
+    /// Notes that preview `asked` was asked for. The page numbers its requests, each higher
+    /// than the last, so which is the latest does not depend on the order they get here in.
+    pub fn ask(&self, asked: u64) {
+        self.asked.fetch_max(asked, Ordering::AcqRel);
+    }
+
+    /// Runs `make` for the preview asked for as `asked`, once no other is being made,
+    /// unless a newer one was asked for by then: then it is dropped without being made.
+    pub fn latest<T>(
+        &self,
+        asked: u64,
+        make: impl FnOnce() -> Result<T, String>,
+    ) -> Result<T, String> {
+        // A preview that panicked leaves nothing behind to protect.
+        let _making = self.making.lock().unwrap_or_else(|held| held.into_inner());
+        if self.asked.load(Ordering::Acquire) != asked {
+            return Err("A newer preview was asked for.".into());
+        }
+        make()
+    }
+}
+
+/// The long side of a page's preview, in pixels: enough to see what an area holds.
+pub const PREVIEW_SIDE: u32 = 1000;
+
+/// A small picture of a page, for marking areas on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Preview {
+    pub jpeg: Vec<u8>,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// The photo `source` as its page will show it after `turns` quarter turns clockwise, no
+/// longer than [`PREVIEW_SIDE`] on its long side and never scaled up. The photo is only
+/// read; a HEIC or AVIF photo's helper uses a temporary folder of its own, as when the PDF
+/// is made.
+pub fn preview(
+    source: &Path,
+    turns: u8,
+    cancel: &AtomicBool,
+    heif: &dyn Fn() -> Result<HeifEngine, String>,
+) -> Result<Preview, String> {
+    if turns > 3 {
+        return Err("A page can be turned by quarter turns only.".into());
+    }
+    let image = read_turned(source, turns, cancel, heif)?;
+    let small = scaled(&image, PREVIEW_SIDE);
+    let fitted = jpeg_fit::fit(&small, usize::MAX)
+        .map_err(|_| "This photo could not be shown.".to_string())?;
+    Ok(Preview {
+        jpeg: fitted.jpeg,
+        width: small.width(),
+        height: small.height(),
+    })
+}
+
 /// `image`, grey or RGB, as a page of at most `budget` bytes with each of `marked`, areas
 /// of it, drawn sharper over it. The marked areas come first: each has its part by size of
 /// at most [`MOST_FOR_MARKS`] of the bytes, and is made at [`MARK_SCALE`] of the photo's
@@ -727,18 +815,7 @@ pub fn run(
     let named = |source: &Path, message: String| format!("{}: {message}", name_of(source));
     // A photo read upright, grey or RGB.
     let load = |source: &Path, turns: u8| -> Result<DynamicImage, String> {
-        let bytes = image_convert::read_source(source).map_err(|message| named(source, message))?;
-        let read = if image_convert::heif_kind(&bytes).is_some() {
-            // The helper reads the file itself.
-            drop(bytes);
-            heif()
-                .and_then(|engine| heif_decode::decode_file(&engine.helper(), source, cancel))
-                .map(|(decoded, _)| decoded)
-        } else {
-            image_convert::decode(&bytes).map_err(|error| error.to_string())
-        };
-        read.map(|decoded| turned(opaque(decoded.image), turns))
-            .map_err(|message| named(source, message))
+        read_turned(source, turns, cancel, heif).map_err(|message| named(source, message))
     };
     let mut progress = |done: f64| {
         report(JobUpdate::Progress(Progress {
@@ -1964,6 +2041,137 @@ mod tests {
                 let info = crate::pdf_info::page_count(&engine, &output).unwrap();
                 assert_eq!((info.pages, info.repaired), (1, false));
             }
+        }
+
+        /// Asks `gate` for a preview numbered one past the latest, as the page does.
+        fn ask_next(gate: &PreviewGate) -> u64 {
+            let asked = gate.asked.load(Ordering::SeqCst) + 1;
+            gate.ask(asked);
+            asked
+        }
+
+        #[test]
+        fn only_the_latest_preview_asked_for_is_made_and_one_at_a_time() {
+            // Requests that get here out of order: the higher number is still the latest.
+            let gate = PreviewGate::default();
+            gate.ask(6);
+            gate.ask(5);
+            assert!(gate.latest(5, || Ok(())).is_err());
+            assert_eq!(gate.latest(6, || Ok(())), Ok(()));
+            let gate = PreviewGate::default();
+            let (first, second) = (ask_next(&gate), ask_next(&gate));
+            assert_ne!(first, second);
+            // The older one is dropped without being made.
+            let mut made = 0;
+            let mut make = || {
+                made += 1;
+                Ok(())
+            };
+            assert!(gate.latest(first, &mut make).is_err());
+            assert_eq!(gate.latest(second, &mut make), Ok(()));
+            assert_eq!(made, 1);
+            // While one preview is being made, three more are asked for. The one being made
+            // finishes; of those that waited, only the latest is made, and never two at once.
+            use std::sync::atomic::AtomicUsize;
+            use std::sync::{Arc, mpsc};
+            let gate = Arc::new(PreviewGate::default());
+            let (running, most) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+            let work = |gate: &PreviewGate, running: &AtomicUsize, most: &AtomicUsize| {
+                let now = running.fetch_add(1, Ordering::SeqCst) + 1;
+                most.fetch_max(now, Ordering::SeqCst);
+                running.fetch_sub(1, Ordering::SeqCst);
+                let _ = gate;
+                Ok(())
+            };
+            let (started, has_started) = mpsc::channel();
+            let (go_on, may_go_on) = mpsc::channel::<()>();
+            let asked = ask_next(&gate);
+            let held = {
+                let (gate, running, most) = (gate.clone(), running.clone(), most.clone());
+                std::thread::spawn(move || {
+                    gate.latest(asked, || {
+                        running.fetch_add(1, Ordering::SeqCst);
+                        most.fetch_max(1, Ordering::SeqCst);
+                        started.send(()).unwrap();
+                        may_go_on.recv().unwrap();
+                        running.fetch_sub(1, Ordering::SeqCst);
+                        Ok(())
+                    })
+                    .is_ok()
+                })
+            };
+            has_started.recv().unwrap();
+            // All three are asked for before any of them can look at the gate.
+            let numbers = [ask_next(&gate), ask_next(&gate), ask_next(&gate)];
+            let waiting: Vec<_> = numbers
+                .into_iter()
+                .map(|asked| {
+                    let (gate, running, most) = (gate.clone(), running.clone(), most.clone());
+                    std::thread::spawn(move || {
+                        gate.latest(asked, || work(&gate, &running, &most)).is_ok()
+                    })
+                })
+                .collect();
+            go_on.send(()).unwrap();
+            assert!(held.join().unwrap());
+            let made: Vec<bool> = waiting
+                .into_iter()
+                .map(|thread| thread.join().unwrap())
+                .collect();
+            assert_eq!(made, [false, false, true]);
+            assert_eq!(most.load(Ordering::SeqCst), 1);
+            // A preview that fails, or panics, does not stop the next.
+            let asked = ask_next(&gate);
+            assert_eq!(
+                gate.latest(asked, || Err::<(), _>("no".to_string())),
+                Err("no".into())
+            );
+            let held = gate.clone();
+            let asked = ask_next(&gate);
+            let _ = std::thread::spawn(move || {
+                held.latest(asked, || -> Result<(), String> { panic!("made") })
+            })
+            .join();
+            let asked = ask_next(&gate);
+            assert_eq!(gate.latest(asked, || Ok(7)), Ok(7));
+        }
+
+        #[test]
+        fn a_preview_shows_the_page_as_turned_and_only_reads_the_photo() {
+            let temp = TempDir::new("photo-pdf-preview");
+            let large = temp.0.join("large.png");
+            // A dark top left corner, to see where a turn puts it.
+            let mut page = RgbImage::from_pixel(2400, 1800, image::Rgb([240, 240, 240]));
+            for (x, y) in (0..600).flat_map(|x| (0..450).map(move |y| (x, y))) {
+                page.put_pixel(x, y, image::Rgb([10, 10, 10]));
+            }
+            page.save(&large).unwrap();
+            let before = fs::read(&large).unwrap();
+            let dark = |shown: &Preview, x: u32, y: u32| {
+                let read = image::load_from_memory(&shown.jpeg).unwrap().to_rgb8();
+                assert_eq!((read.width(), read.height()), (shown.width, shown.height));
+                read.get_pixel(x, y).0[0] < 80
+            };
+            let upright = preview(&large, 0, &never(), &no_heif).unwrap();
+            assert_eq!((upright.width, upright.height), (1000, 750));
+            assert!(dark(&upright, 20, 20) && !dark(&upright, 980, 20));
+            // Once clockwise, the top left corner is at the top right.
+            let once = preview(&large, 1, &never(), &no_heif).unwrap();
+            assert_eq!((once.width, once.height), (750, 1000));
+            assert!(dark(&once, 730, 20) && !dark(&once, 20, 20));
+            let thrice = preview(&large, 3, &never(), &no_heif).unwrap();
+            assert!(dark(&thrice, 20, 980) && !dark(&thrice, 730, 20));
+            assert!(preview(&large, 4, &never(), &no_heif).is_err());
+            // A small photo is shown at its own size.
+            let small = temp.0.join("small.png");
+            RgbImage::new(40, 30).save(&small).unwrap();
+            let shown = preview(&small, 1, &never(), &no_heif).unwrap();
+            assert_eq!((shown.width, shown.height), (30, 40));
+            assert!(preview(&temp.0.join("none.png"), 0, &never(), &no_heif).is_err());
+            fs::write(temp.0.join("not.jpg"), b"not a photo").unwrap();
+            assert!(preview(&temp.0.join("not.jpg"), 0, &never(), &no_heif).is_err());
+            assert_eq!(fs::read(&large).unwrap(), before);
+            assert_eq!(names(&temp.0), ["large.png", "not.jpg", "small.png"]);
         }
 
         /// Run by hand on a folder of real photos, which stay out of the repository: set
