@@ -327,7 +327,9 @@ pub struct JobRecord {
     pub also: Vec<Fingerprint>,
     /// The pages a PDF merge takes from each file, `source` first, as typed: blank is every
     /// page. Empty when every page of every file is merged. For a change to a PDF's pages,
-    /// the one page list it changes. Empty for other jobs.
+    /// the one page list it changes. For photos made into a PDF, each photo's turns and
+    /// marked areas, as `photo_pdf::PageMarks` are written, or empty when none is turned
+    /// or marked. Empty for other jobs.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pages: Vec<String>,
     pub preset: JobPreset,
@@ -515,14 +517,16 @@ impl JobStore {
     }
 
     /// Records a new queued PDF of the photos `source` and then `also`, in order, and returns
-    /// its ID.
+    /// its ID. `marks` is empty, or holds each photo's turns and marked areas, kept in the
+    /// job's `pages`.
     pub fn queue_photos(
         &mut self,
         source: Fingerprint,
         also: Vec<Fingerprint>,
+        marks: Vec<String>,
         preset: PhotosPdfPreset,
     ) -> Result<String, JobError> {
-        self.queue_job(source, also, Vec::new(), JobPreset::PhotosPdf(preset), None)
+        self.queue_job(source, also, marks, JobPreset::PhotosPdf(preset), None)
     }
 
     /// Records a new queued burn-in of `source`, with the subtitle file it draws, if any,
@@ -1270,7 +1274,11 @@ mod tests {
             let (mut store, _) = dir.store();
             let (a, b) = (dir.source("a.jpg", "a"), dir.source("b.jpg", "b"));
             let id = store
-                .queue_photos(a.clone(), vec![b.clone(), a.clone()], photos)
+                .queue_photos(a.clone(), vec![b.clone(), a.clone()], Vec::new(), photos)
+                .unwrap();
+            let marks = vec!["1".to_string(), String::new(), "0:0,0,5000,5000".into()];
+            let marked = store
+                .queue_photos(a.clone(), vec![b.clone(), a.clone()], marks.clone(), photos)
                 .unwrap();
             // Read back from the file.
             drop(store);
@@ -1279,6 +1287,7 @@ mod tests {
             assert_eq!(job.preset, JobPreset::PhotosPdf(photos));
             assert_eq!((&job.source, &job.also), (&a, &vec![b, a.clone()]));
             assert!(job.pages.is_empty());
+            assert_eq!(store.get(&marked).unwrap().pages, marks);
         }
 
         let merge = JobPreset::Merge(MergePreset::Merge);
