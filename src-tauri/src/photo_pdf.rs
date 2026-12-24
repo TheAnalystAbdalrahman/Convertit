@@ -127,6 +127,199 @@ pub enum PageError {
     Cancelled,
     /// The page cannot be written as a JPEG.
     Encode,
+    /// The areas marked on the page do not fit its part of the limit beside the page.
+    Marks,
+}
+
+/// The most areas that can be marked on one page.
+pub const MOST_MARKS: usize = 12;
+/// What a page's marked areas are given of its bytes, at most.
+const MOST_FOR_MARKS: f64 = 0.7;
+/// A marked area is drawn at this much of the photo's own size or more, along a side.
+const MARK_SCALE: f64 = 0.5;
+/// What a page with marked areas weighs beyond its detail when the limit is shared out.
+const MARKED_WEIGHT: f64 = 1.0;
+/// What a page's side counts as when an area is marked on it: an area's place and size are
+/// in ten-thousandths of the page.
+const MARK_UNITS: u32 = 10_000;
+
+/// An area the user marked to keep sharp, in ten-thousandths of the page as it is shown,
+/// after its turns, from its top left corner.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Mark {
+    pub x: u16,
+    pub y: u16,
+    pub width: u16,
+    pub height: u16,
+}
+
+/// What the user set for one photo: quarter turns clockwise, and areas to keep sharp.
+///
+/// Written as text, so a job keeps it with its files: the turns, then, if any area is
+/// marked, a colon and each area's `x,y,width,height`, with semicolons between areas:
+/// `1:500,250,3000,800;6000,9000,1500,500`. Blank is no turn and no area.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct PageMarks {
+    pub turns: u8,
+    pub areas: Vec<Mark>,
+}
+
+impl PageMarks {
+    /// What `text` says, or `None` if it is not written as [`PageMarks`] are: a turn over
+    /// 3, more than [`MOST_MARKS`] areas, or an area that is empty or leaves the page.
+    pub fn parse(text: &str) -> Option<Self> {
+        if text.is_empty() {
+            return Some(Self::default());
+        }
+        let (turns, areas) = text
+            .split_once(':')
+            .map_or((text, None), |(t, a)| (t, Some(a)));
+        let turns = match turns {
+            "0" => 0,
+            "1" => 1,
+            "2" => 2,
+            "3" => 3,
+            _ => return None,
+        };
+        let Some(areas) = areas else {
+            return Some(Self {
+                turns,
+                areas: Vec::new(),
+            });
+        };
+        let areas: Vec<Mark> = areas
+            .split(';')
+            .map(|area| {
+                let mut parts = area.split(',').map(|part| {
+                    // Digits only: no sign, no blank, nothing a number parser lets by.
+                    let plain = !part.is_empty() && part.len() <= 5;
+                    let plain = plain && part.bytes().all(|byte| byte.is_ascii_digit());
+                    plain.then(|| part.parse::<u32>().ok()).flatten()
+                });
+                let mut next = || parts.next().flatten();
+                let (x, y, width, height) = (next()?, next()?, next()?, next()?);
+                let inside =
+                    width > 0 && height > 0 && x + width <= MARK_UNITS && y + height <= MARK_UNITS;
+                (inside && parts.next().is_none()).then_some(Mark {
+                    x: x as u16,
+                    y: y as u16,
+                    width: width as u16,
+                    height: height as u16,
+                })
+            })
+            .collect::<Option<_>>()?;
+        (areas.len() <= MOST_MARKS).then_some(Self { turns, areas })
+    }
+
+    /// The marked areas in the pixels of a photo `width` by `height` as it is shown, each
+    /// at least a pixel and inside the photo.
+    pub fn areas_in(&self, width: u32, height: u32) -> Vec<Area> {
+        let along = |part: u16, side: u32, up: bool| {
+            let scaled = u64::from(part) * u64::from(side);
+            let pixels = if up {
+                scaled.div_ceil(u64::from(MARK_UNITS))
+            } else {
+                scaled / u64::from(MARK_UNITS)
+            };
+            pixels.min(u64::from(side)) as u32
+        };
+        self.areas
+            .iter()
+            .filter_map(|mark| {
+                let (x, y) = (along(mark.x, width, false), along(mark.y, height, false));
+                let right = along(mark.x + mark.width, width, true);
+                let bottom = along(mark.y + mark.height, height, true);
+                (right > x && bottom > y).then_some(Area {
+                    x,
+                    y,
+                    width: right - x,
+                    height: bottom - y,
+                })
+            })
+            .collect()
+    }
+}
+
+/// The marks of each of `photos` photos as a job keeps them, from what the page sent:
+/// nothing when no photo is turned or marked, else one text a photo. Refused if they are
+/// not one a photo or any is not written as [`PageMarks`] are.
+pub fn check_marks(marks: Option<Vec<String>>, photos: usize) -> Result<Vec<String>, String> {
+    let marks = marks.unwrap_or_default();
+    let unread = || "The marked areas could not be read. Mark them again.".to_string();
+    if marks.iter().all(String::is_empty) {
+        return Ok(Vec::new());
+    }
+    if marks.len() != photos {
+        return Err(unread());
+    }
+    let plain = PageMarks::default();
+    let mut any = false;
+    for text in &marks {
+        any |= PageMarks::parse(text).ok_or_else(unread)? != plain;
+    }
+    Ok(if any { marks } else { Vec::new() })
+}
+
+/// `image` turned clockwise by `turns` quarter turns.
+fn turned(image: DynamicImage, turns: u8) -> DynamicImage {
+    match turns % 4 {
+        1 => image.rotate90(),
+        2 => image.rotate180(),
+        3 => image.rotate270(),
+        _ => image,
+    }
+}
+
+/// `image`, grey or RGB, as a page of at most `budget` bytes with each of `marked`, areas
+/// of it, drawn sharper over it. The marked areas come first: each has its part by size of
+/// at most [`MOST_FOR_MARKS`] of the bytes, and is made at [`MARK_SCALE`] of the photo's
+/// own size or more, at a quality worth reading; the photo is then made in what is left.
+/// If an area or the photo does not fit so, that is [`PageError::Marks`]. An area that
+/// would be no sharper than the photo under it is left out.
+pub fn marked_page(
+    image: &DynamicImage,
+    marked: &[Area],
+    budget: u64,
+    cancel: &AtomicBool,
+) -> Result<Layered, PageError> {
+    let bytes = |budget: u64| usize::try_from(budget).unwrap_or(usize::MAX);
+    let fixed = CROP_OVERHEAD + CROP_START;
+    let count = marked.len() as u64;
+    let pool = (budget as f64 * MOST_FOR_MARKS) as u64;
+    let Some(shared) = pool.checked_sub(fixed.saturating_mul(count)) else {
+        return Err(PageError::Marks);
+    };
+    let size = |area: &Area| u64::from(area.width) * u64::from(area.height);
+    let pixels: u64 = marked.iter().map(size).sum();
+    let mut spent = 0u64;
+    let mut crops = Vec::with_capacity(marked.len());
+    for &area in marked {
+        let part = fixed + (shared as f64 * size(&area) as f64 / pixels.max(1) as f64) as u64;
+        let longest = area.width.max(area.height);
+        let floor = ((f64::from(longest) * MARK_SCALE).ceil() as u32).clamp(1, longest);
+        let crop = image.crop_imm(area.x, area.y, area.width, area.height);
+        let kept = match sized_jpeg(&crop, bytes(part - CROP_OVERHEAD), floor, longest, cancel) {
+            Ok(kept) if kept.quality >= GOOD_QUALITY => kept,
+            Err(PageError::Cancelled) => return Err(PageError::Cancelled),
+            Err(PageError::Encode) => return Err(PageError::Encode),
+            _ => return Err(PageError::Marks),
+        };
+        spent += kept.jpeg.len() as u64 + CROP_OVERHEAD;
+        crops.push((area, kept));
+    }
+    let background = match page_jpeg(image, bytes(budget.saturating_sub(spent)), cancel) {
+        Ok(background) => background,
+        Err(PageError::TooSmall) => return Err(PageError::Marks),
+        Err(error) => return Err(error),
+    };
+    // With room for the photo nearly as it is, a crop can be the softer of the two.
+    let scale = f64::from(background.width.max(background.height))
+        / f64::from(image.width().max(image.height()));
+    crops.retain(|(area, crop)| {
+        let own = f64::from(area.width.max(area.height));
+        f64::from(crop.width.max(crop.height)) / own > scale
+    });
+    Ok(Layered { background, crops })
 }
 
 /// The bytes the pages' JPEGs may take together in a file of `limit` bytes with `pages`
@@ -440,10 +633,13 @@ pub fn too_small(photos: usize) -> String {
 }
 
 /// Makes one PDF of `sources`, a page each in that order, of at most `limit` bytes.
+/// `marks` is empty, or holds each photo's [`PageMarks`] as text: its turns, and the areas
+/// to keep sharp on it.
 /// `reserved` is told about the temporary output before anything is written to it, so a
 /// crash leaves it recorded for cleanup. `heif` finds the helper that reads HEIC and AVIF.
 pub fn run(
     sources: &[PathBuf],
+    marks: &[String],
     limit: u64,
     cancel: &AtomicBool,
     reserved: &mut dyn FnMut(&ReservedOutput) -> Result<(), String>,
@@ -482,10 +678,33 @@ pub fn run(
         return stop(message);
     }
 
+    // What the user set for each photo: none, or one a photo.
+    let unread = || "The marked areas could not be read. Mark them again.".to_string();
+    let marks: Vec<PageMarks> = if marks.is_empty() {
+        vec![PageMarks::default(); sources.len()]
+    } else if marks.len() == sources.len() {
+        let read: Option<Vec<PageMarks>> =
+            marks.iter().map(|text| PageMarks::parse(text)).collect();
+        match read {
+            Some(read) => read,
+            None => return stop(unread()),
+        }
+    } else {
+        return stop(unread());
+    };
+    // A page with marked areas has more to carry than its detail says.
+    let marked_weight = |index: usize| {
+        if marks[index].areas.is_empty() {
+            0.0
+        } else {
+            MARKED_WEIGHT
+        }
+    };
+
     report(JobUpdate::Merging);
     let named = |source: &Path, message: String| format!("{}: {message}", name_of(source));
     // A photo read upright, grey or RGB.
-    let load = |source: &Path| -> Result<DynamicImage, String> {
+    let load = |source: &Path, turns: u8| -> Result<DynamicImage, String> {
         let bytes = image_convert::read_source(source).map_err(|message| named(source, message))?;
         let read = if image_convert::heif_kind(&bytes).is_some() {
             // The helper reads the file itself.
@@ -496,7 +715,7 @@ pub fn run(
         } else {
             image_convert::decode(&bytes).map_err(|error| error.to_string())
         };
-        read.map(|decoded| opaque(decoded.image))
+        read.map(|decoded| turned(opaque(decoded.image), turns))
             .map_err(|message| named(source, message))
     };
     let mut progress = |done: f64| {
@@ -515,14 +734,18 @@ pub fn run(
         if cancelled() {
             return JobEnd::Cancelled { cleaned: true };
         }
-        let image = match load(source) {
+        let image = match load(source, marks[index].turns) {
             Ok(image) => image,
             Err(message) => return stop(message),
         };
         details.push(((image.width(), image.height()), detail::find(&image)));
         progress(LOOKING * (index + 1) as f64 / count);
     }
-    let mut weights: Vec<f64> = details.iter().map(|(_, detail)| weight(detail)).collect();
+    let mut weights: Vec<f64> = details
+        .iter()
+        .enumerate()
+        .map(|(index, (_, detail))| weight(detail) + marked_weight(index))
+        .collect();
 
     // Each page's layers, and the page's size in points, in the photo's own shape.
     struct Made {
@@ -537,7 +760,8 @@ pub fn run(
     // By weight first. If a page then has too little, every page is made again as it was
     // before pages were weighed or layered: the photo alone, in equal parts. So neither
     // fails a job that plain pages in equal parts would finish. Making them again reads
-    // each photo a third time.
+    // each photo a third time. Marked areas are kept then too, with a larger part for
+    // their pages: only if they still do not fit does the job say so.
     let plain = Detail {
         areas: Vec::new(),
         share: 0.0,
@@ -547,13 +771,15 @@ pub fn run(
         pages.clear();
         left = whole;
         if even {
-            weights.fill(1.0);
+            for (index, weight) in weights.iter_mut().enumerate() {
+                *weight = 1.0 + marked_weight(index);
+            }
         }
         for (index, source) in sources.iter().enumerate() {
             if cancelled() {
                 return JobEnd::Cancelled { cleaned: true };
             }
-            let image = match load(source) {
+            let image = match load(source, marks[index].turns) {
                 Ok(image) => image,
                 Err(message) => return stop(message),
             };
@@ -571,20 +797,35 @@ pub fn run(
             } else {
                 again = detail::find(&image);
                 if !even {
-                    weights[index] = weight(&again);
+                    weights[index] = weight(&again) + marked_weight(index);
                 }
                 &again
             };
             let detail = if even { &plain } else { detail };
             let budget = page_budget(left, &weights[index..]);
-            let page = match layered_page(&image, detail, budget, cancel) {
+            // Areas the user marked are the page's layers; else those found on it.
+            let marked = marks[index].areas_in(own.0, own.1);
+            let made = if marked.is_empty() {
+                layered_page(&image, detail, budget, cancel)
+            } else {
+                marked_page(&image, &marked, budget, cancel)
+            };
+            let page = match made {
                 Ok(page) => page,
                 Err(PageError::Cancelled) => return JobEnd::Cancelled { cleaned: true },
-                Err(PageError::TooSmall) if !even => {
+                Err(PageError::TooSmall | PageError::Marks) if !even => {
                     even = true;
                     continue 'pages;
                 }
                 Err(PageError::TooSmall) => return stop(too_small(sources.len())),
+                Err(PageError::Marks) => {
+                    return stop(named(
+                        source,
+                        "The areas marked on this photo need more than the size limit \
+                         allows. Choose a larger limit, or mark less."
+                            .into(),
+                    ));
+                }
                 Err(PageError::Encode) => {
                     return stop(named(
                         source,
@@ -975,6 +1216,170 @@ mod tests {
     }
 
     #[test]
+    fn marks_are_read_from_their_text_and_anything_else_is_refused() {
+        let mark = |x, y, width, height| Mark {
+            x,
+            y,
+            width,
+            height,
+        };
+        let marks = |turns, areas: &[Mark]| {
+            Some(PageMarks {
+                turns,
+                areas: areas.to_vec(),
+            })
+        };
+        assert_eq!(PageMarks::parse(""), marks(0, &[]));
+        assert_eq!(PageMarks::parse("0"), marks(0, &[]));
+        assert_eq!(PageMarks::parse("3"), marks(3, &[]));
+        assert_eq!(
+            PageMarks::parse("1:500,250,3000,800;0,0,10000,10000"),
+            marks(1, &[mark(500, 250, 3000, 800), mark(0, 0, 10_000, 10_000)])
+        );
+        assert_eq!(
+            PageMarks::parse("0:9999,9999,1,1"),
+            marks(0, &[mark(9999, 9999, 1, 1)])
+        );
+        let most = ["1,1,1,1"; MOST_MARKS].join(";");
+        assert_eq!(
+            PageMarks::parse(&format!("0:{most}")).unwrap().areas.len(),
+            MOST_MARKS
+        );
+        for wrong in [
+            "4",
+            "-1",
+            "01",
+            " 1",
+            "1 ",
+            "x",
+            "1:",
+            ":1,1,1,1",
+            "1:1,1,1",
+            "1:1,1,1,1,1",
+            "1:1,1,1,1;",
+            "1:1,1,0,1",
+            "1:1,1,1,0",
+            "1:9999,0,2,1",
+            "1:0,9999,1,2",
+            "1:+1,1,1,1",
+            "1:1,1,1,1.0",
+            "1:1, 1,1,1",
+            "1:100000,1,1,1",
+            "1:1,1,1,-1",
+            "1:٣,1,1,1",
+            "1:1,1,1,1:2",
+        ] {
+            assert_eq!(PageMarks::parse(wrong), None, "{wrong:?}");
+        }
+        assert_eq!(PageMarks::parse(&format!("0:{most};1,1,1,1")), None);
+
+        // What the page sends: nothing kept when no photo is turned or marked.
+        let texts = |texts: &[&str]| Some(texts.iter().map(|text| text.to_string()).collect());
+        assert_eq!(check_marks(None, 3), Ok(Vec::new()));
+        assert_eq!(check_marks(texts(&["", "", ""]), 3), Ok(Vec::new()));
+        assert_eq!(check_marks(texts(&["0", "", "0"]), 3), Ok(Vec::new()));
+        assert_eq!(check_marks(texts(&["", ""]), 3), Ok(Vec::new()));
+        let kept = check_marks(texts(&["", "2", "0:1,1,1,1"]), 3).unwrap();
+        assert_eq!(kept, ["", "2", "0:1,1,1,1"]);
+        assert!(check_marks(texts(&["1", ""]), 3).is_err());
+        assert!(check_marks(texts(&["1", "", "x"]), 3).is_err());
+    }
+
+    #[test]
+    fn marked_areas_are_in_the_photo_s_pixels_and_never_outside_it() {
+        let marks =
+            PageMarks::parse("0:500,2500,3000,1000;0,0,10000,10000;9999,9999,1,1;3333,3333,1,1")
+                .unwrap();
+        assert_eq!(
+            marks.areas_in(1600, 1200),
+            [
+                area(80, 300, 480, 120),
+                area(0, 0, 1600, 1200),
+                area(1599, 1199, 1, 1),
+                area(533, 399, 1, 2)
+            ]
+        );
+        // On a photo of a few pixels every area is still at least one of them.
+        for around in marks.areas_in(3, 2) {
+            assert!(around.width >= 1 && around.height >= 1);
+            assert!(around.x + around.width <= 3 && around.y + around.height <= 2);
+        }
+        assert_eq!(PageMarks::default().areas_in(1600, 1200), []);
+        // A turn swaps the sides before areas are placed.
+        let wide = DynamicImage::ImageLuma8(GrayImage::from_fn(4, 2, |x, y| {
+            image::Luma([(x + y * 4) as u8])
+        }));
+        let once = turned(wide.clone(), 1);
+        assert_eq!((once.width(), once.height()), (2, 4));
+        // The top left pixel goes to the top right.
+        assert_eq!(once.to_luma8().get_pixel(1, 0).0, [0]);
+        assert_eq!(turned(wide.clone(), 2).to_luma8().get_pixel(3, 1).0, [0]);
+        assert_eq!(turned(wide.clone(), 3).to_luma8().get_pixel(0, 3).0, [0]);
+        assert_eq!(turned(wide.clone(), 0), wide);
+    }
+
+    #[test]
+    fn a_marked_area_is_drawn_sharper_than_the_same_page_shows_it_unmarked() {
+        // Print the detector is not asked about: the mark alone decides.
+        let print = area(136, 104, 264, 114);
+        let image = document(1600, 1200, &[print, area(1136, 904, 264, 114)]);
+        let marked = [area(120, 90, 300, 150)];
+        let budget = 9_000;
+        let page = marked_page(&image, &marked, budget, &never()).unwrap();
+        assert!(page.bytes() <= budget, "{}", page.bytes());
+        assert_eq!(page.crops.len(), 1);
+        let (around, crop) = &page.crops[0];
+        assert_eq!(*around, marked[0]);
+        assert!(
+            crop.quality >= GOOD_QUALITY && crop.width >= 150,
+            "{crop:?}"
+        );
+        let plain = Layered {
+            background: page_jpeg(&image, budget as usize, &never()).unwrap(),
+            crops: Vec::new(),
+        };
+        let (with, without) = (
+            error(&image, &shown(&image, &page), print),
+            error(&image, &shown(&image, &plain), print),
+        );
+        assert!(with < without * 0.8, "{with} against {without}");
+
+        // Marks that cannot fit beside the page are said to be the reason.
+        let whole = [area(0, 0, 1600, 1200)];
+        assert_eq!(
+            marked_page(&image, &whole, 3_000, &never()),
+            Err(PageError::Marks)
+        );
+        assert_eq!(
+            marked_page(&image, &marked, 1_000, &never()),
+            Err(PageError::Marks)
+        );
+        assert_eq!(
+            marked_page(&image, &marked, 0, &never()),
+            Err(PageError::Marks)
+        );
+        assert_eq!(
+            marked_page(&image, &marked, budget, &AtomicBool::new(true)),
+            Err(PageError::Cancelled)
+        );
+        // With room for the photo as it is, a crop would only be softer: it is left out.
+        let roomy = marked_page(&image, &marked, 50_000_000, &never()).unwrap();
+        assert_eq!((roomy.crops.len(), roomy.background.width), (0, 1600));
+        // Marks that overlap, or reach the photo's edge, are each drawn.
+        let over = [
+            area(100, 80, 300, 150),
+            area(250, 150, 300, 150),
+            area(1300, 1050, 300, 150),
+        ];
+        let page = marked_page(&image, &over, 30_000, &never()).unwrap();
+        assert!(
+            page.bytes() <= 30_000 && page.crops.len() == 3,
+            "{}",
+            page.crops.len()
+        );
+    }
+
+    #[test]
     fn a_page_of_detail_is_given_more_of_the_limit_than_a_blank_one() {
         let of = |share: f64| Detail {
             areas: Vec::new(),
@@ -1082,9 +1487,20 @@ mod tests {
         }
 
         fn make(sources: &[PathBuf], limit: u64, cancel: &AtomicBool) -> (JobEnd, Vec<JobUpdate>) {
+            make_marked(sources, &[], limit, cancel)
+        }
+
+        fn make_marked(
+            sources: &[PathBuf],
+            marks: &[&str],
+            limit: u64,
+            cancel: &AtomicBool,
+        ) -> (JobEnd, Vec<JobUpdate>) {
+            let marks: Vec<String> = marks.iter().map(|text| text.to_string()).collect();
             let mut updates = Vec::new();
             let end = run(
                 sources,
+                &marks,
                 limit,
                 cancel,
                 &mut |_| Ok(()),
@@ -1297,6 +1713,7 @@ mod tests {
             let mut swapped = false;
             let end = run(
                 &sources,
+                &[],
                 120_000,
                 &never(),
                 &mut |_| Ok(()),
@@ -1393,6 +1810,90 @@ mod tests {
             let pdf = fs::read(&output).unwrap();
             let text = String::from_utf8_lossy(&pdf);
             assert_eq!(text.matches("/Subtype /Image").count(), 40);
+        }
+
+        #[test]
+        fn a_turned_page_and_its_marked_area_are_written_where_they_are_shown() {
+            let temp = TempDir::new("photo-pdf-marks");
+            let print = area(136, 104, 264, 114);
+            let (plain, printed) = (temp.0.join("plain.png"), temp.0.join("printed.png"));
+            document(1600, 1200, &[]).save(&plain).unwrap();
+            document(1600, 1200, &[print]).save(&printed).unwrap();
+            let sources = [&plain, &printed, &plain, &plain, &plain].map(Clone::clone);
+            // The printed photo is turned once clockwise: it is shown 1200 by 1600, and the
+            // mark is the top left tenth by a fifth of it as shown.
+            let marks = ["", "1:0,0,1000,2000", "", "", "2"];
+            let limit = 50_000;
+            let (end, _) = make_marked(&sources, &marks, limit, &never());
+            let JobEnd::Finished { output, .. } = end else {
+                panic!("{end:?}")
+            };
+            let pdf = fs::read(&output).unwrap();
+            assert!(pdf.len() as u64 <= limit, "{}", pdf.len());
+            let text = String::from_utf8_lossy(&pdf);
+            let boxes: Vec<&str> = text
+                .match_indices("/MediaBox [")
+                .map(|(at, _)| &text[at..at + 28])
+                .collect();
+            assert_eq!(boxes.len(), 5);
+            assert!(
+                boxes[0].starts_with("/MediaBox [0 0 842 631.5]"),
+                "{boxes:?}"
+            );
+            assert!(
+                boxes[1].starts_with("/MediaBox [0 0 631.5 842]"),
+                "{boxes:?}"
+            );
+            // Half a turn keeps the page's shape.
+            assert!(
+                boxes[4].starts_with("/MediaBox [0 0 842 631.5]"),
+                "{boxes:?}"
+            );
+            // The marked page is the only one in layers: its photo, and the mark drawn
+            // over the top left of it, a tenth of 631.5 points wide and a fifth of 842 tall.
+            assert_eq!(text.matches("/Subtype /Image").count(), 6);
+            let draws: Vec<&str> = text
+                .lines()
+                .filter(|line| line.ends_with(" Do Q"))
+                .collect();
+            let placed: Vec<f64> = draws[2]
+                .split(' ')
+                .filter_map(|word| word.parse().ok())
+                .collect();
+            let expected = [63.15, 0.0, 0.0, 168.4, 0.0, 842.0 - 168.4];
+            for (is, should) in placed.iter().zip(expected) {
+                assert!((is - should).abs() < 0.01, "{placed:?}");
+            }
+            if let Some(engine) = test_pdf::engine() {
+                let info = crate::pdf_info::page_count(&engine, &output).unwrap();
+                assert_eq!((info.pages, info.repaired), (5, false));
+            }
+            fs::remove_file(&output).unwrap();
+
+            // A mark over the whole of a grainy photo cannot fit at this limit: the job
+            // names the photo and keeps nothing; marks not written as marks are refused.
+            let noisy = temp.0.join("noisy.png");
+            DynamicImage::ImageRgb8(photo(1600, 1200))
+                .save(&noisy)
+                .unwrap();
+            let hard = [&plain, &noisy, &plain, &plain, &plain].map(Clone::clone);
+            let whole = ["", "0:0,0,10000,10000", "", "", ""];
+            let (end, _) = make_marked(&hard, &whole, limit, &never());
+            let JobEnd::Failed { message, cleaned } = end else {
+                panic!("{end:?}")
+            };
+            assert!(
+                cleaned && message.starts_with("noisy.png: The areas marked on this photo"),
+                "{message}"
+            );
+            for wrong in [vec!["1"], vec!["", "x", "", "", ""]] {
+                let (end, _) = make_marked(&sources, &wrong, limit, &never());
+                assert!(
+                    matches!(&end, JobEnd::Failed { message, .. } if message.contains("could not be read")),
+                    "{end:?}"
+                );
+            }
+            assert_eq!(names(&temp.0), ["noisy.png", "plain.png", "printed.png"]);
         }
 
         /// Run by hand on a folder of real photos, which stay out of the repository: set

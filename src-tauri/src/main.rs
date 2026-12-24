@@ -599,7 +599,9 @@ enum ConvertEvent {
 /// take from each file in `order`, as typed (blank: every page); the job checks them.
 ///
 /// With `size_limit`, the files are photos and become the pages of one PDF of at most that
-/// many bytes (#259): one photo is enough, and they are encoded again to fit.
+/// many bytes (#259): one photo is enough, and they are encoded again to fit. `pages` then
+/// holds, for each photo, its turns and the areas marked to keep sharp (#261), written as
+/// `photo_pdf::PageMarks` are.
 // Each part of a merge is passed separately.
 #[allow(clippy::too_many_arguments)]
 #[tauri::command]
@@ -727,8 +729,10 @@ fn merge_plan(
         Some(photos_pdf) => {
             photo_pdf::check_limit(photos_pdf)?;
             let sources = photo_sources(selection, generation, order)?;
+            // For photos, `pages` holds each one's turns and marked areas.
+            let marks = photo_pdf::check_marks(pages, sources.len())?;
             let preset = job_store::PhotosPdfPreset { photos_pdf };
-            Ok((sources, Vec::new(), job_store::JobPreset::PhotosPdf(preset)))
+            Ok((sources, marks, job_store::JobPreset::PhotosPdf(preset)))
         }
         None => {
             let sources = merge_sources(selection, generation, order)?;
@@ -1085,6 +1089,7 @@ fn run_preset(
                 .collect();
             photo_pdf::run(
                 &sources,
+                pages,
                 preset.photos_pdf,
                 cancel,
                 reserved,
@@ -1550,7 +1555,7 @@ fn record_start(history: &job_history::JobHistory, plan: Plan) -> Result<Started
                         store.queue_merge(fingerprint, joined, pages.clone())?
                     }
                     job_store::JobPreset::PhotosPdf(photos) => {
-                        store.queue_photos(fingerprint, joined, photos)?
+                        store.queue_photos(fingerprint, joined, pages.clone(), photos)?
                     }
                     job_store::JobPreset::PdfEdit(_) => {
                         store.queue_pages(fingerprint, pages.clone(), preset)?
