@@ -318,9 +318,10 @@ pub struct PreviewGate {
 }
 
 impl PreviewGate {
-    /// Asks for a preview, replacing any asked for before, and returns its number.
-    pub fn ask(&self) -> u64 {
-        self.asked.fetch_add(1, Ordering::AcqRel) + 1
+    /// Notes that preview `asked` was asked for. The page numbers its requests, each higher
+    /// than the last, so which is the latest does not depend on the order they get here in.
+    pub fn ask(&self, asked: u64) {
+        self.asked.fetch_max(asked, Ordering::AcqRel);
     }
 
     /// Runs `make` for the preview asked for as `asked`, once no other is being made,
@@ -2042,10 +2043,23 @@ mod tests {
             }
         }
 
+        /// Asks `gate` for a preview numbered one past the latest, as the page does.
+        fn ask_next(gate: &PreviewGate) -> u64 {
+            let asked = gate.asked.load(Ordering::SeqCst) + 1;
+            gate.ask(asked);
+            asked
+        }
+
         #[test]
         fn only_the_latest_preview_asked_for_is_made_and_one_at_a_time() {
+            // Requests that get here out of order: the higher number is still the latest.
             let gate = PreviewGate::default();
-            let (first, second) = (gate.ask(), gate.ask());
+            gate.ask(6);
+            gate.ask(5);
+            assert!(gate.latest(5, || Ok(())).is_err());
+            assert_eq!(gate.latest(6, || Ok(())), Ok(()));
+            let gate = PreviewGate::default();
+            let (first, second) = (ask_next(&gate), ask_next(&gate));
             assert_ne!(first, second);
             // The older one is dropped without being made.
             let mut made = 0;
@@ -2071,7 +2085,7 @@ mod tests {
             };
             let (started, has_started) = mpsc::channel();
             let (go_on, may_go_on) = mpsc::channel::<()>();
-            let asked = gate.ask();
+            let asked = ask_next(&gate);
             let held = {
                 let (gate, running, most) = (gate.clone(), running.clone(), most.clone());
                 std::thread::spawn(move || {
@@ -2088,7 +2102,7 @@ mod tests {
             };
             has_started.recv().unwrap();
             // All three are asked for before any of them can look at the gate.
-            let numbers = [gate.ask(), gate.ask(), gate.ask()];
+            let numbers = [ask_next(&gate), ask_next(&gate), ask_next(&gate)];
             let waiting: Vec<_> = numbers
                 .into_iter()
                 .map(|asked| {
@@ -2107,18 +2121,18 @@ mod tests {
             assert_eq!(made, [false, false, true]);
             assert_eq!(most.load(Ordering::SeqCst), 1);
             // A preview that fails, or panics, does not stop the next.
-            let asked = gate.ask();
+            let asked = ask_next(&gate);
             assert_eq!(
                 gate.latest(asked, || Err::<(), _>("no".to_string())),
                 Err("no".into())
             );
             let held = gate.clone();
-            let asked = gate.ask();
+            let asked = ask_next(&gate);
             let _ = std::thread::spawn(move || {
                 held.latest(asked, || -> Result<(), String> { panic!("made") })
             })
             .join();
-            let asked = gate.ask();
+            let asked = ask_next(&gate);
             assert_eq!(gate.latest(asked, || Ok(7)), Ok(7));
         }
 

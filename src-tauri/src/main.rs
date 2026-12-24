@@ -649,22 +649,25 @@ struct PagePreview {
 /// A small picture of chosen photo `index` of selection `generation` as its page will show
 /// it after `turns` quarter turns clockwise, for marking areas to keep sharp (#261). The
 /// photo is only read. Only the latest preview asked for is made, one at a time: an older
-/// one still waiting is refused.
+/// one still waiting is refused. `request` numbers the page's requests, each higher than
+/// the last.
 #[tauri::command]
 async fn photo_preview(
     window: tauri::WebviewWindow,
     generation: u64,
     index: usize,
     turns: u8,
+    request: u64,
 ) -> Result<PagePreview, String> {
     if window.label() != MAIN_WINDOW {
         return Err("Merging is only available in the main window.".into());
     }
     let app = window.app_handle().clone();
-    // One photo is read at a time, and only for the latest preview asked for.
-    let asked = app.state::<photo_pdf::PreviewGate>().ask();
+    // One photo is read at a time, and only for the latest preview asked for: `request`,
+    // the page's own count, says which that is, in whatever order requests get here.
+    app.state::<photo_pdf::PreviewGate>().ask(request);
     tauri::async_runtime::spawn_blocking(move || {
-        app.state::<photo_pdf::PreviewGate>().latest(asked, || {
+        app.state::<photo_pdf::PreviewGate>().latest(request, || {
             let source = app.state::<InputSelection>().source(index, generation)?;
             let shown = photo_pdf::preview(&source, turns, &AtomicBool::new(false), &|| {
                 app.state::<heif_engine::HeifEngineCache>().get()
